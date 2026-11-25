@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="160" viewBox="0 0 760 160" role="img" aria-labelledby="banner-title banner-desc">
+  <title id="banner-title">VIKit</title>
+  <desc id="banner-desc">VIKit pure typographic banner for the Windows D3D12 compatibility runtime.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#131922"/>
+    </linearGradient>
+    <linearGradient id="vi-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF5F6D"/>
+      <stop offset="55%" stop-color="#E84393"/>
+      <stop offset="100%" stop-color="#7C4DFF"/>
+    </linearGradient>
+    <linearGradient id="rule-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF5F6D" stop-opacity="0"/>
+      <stop offset="20%" stop-color="#FF5F6D"/>
+      <stop offset="65%" stop-color="#E84393"/>
+      <stop offset="100%" stop-color="#7C4DFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="758" height="158" rx="14" fill="url(#bg)" stroke="#21262D" stroke-width="1.5"/>
+
+  <text x="380" y="92" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="74" letter-spacing="-2.5">
+    <tspan fill="url(#vi-grad)" font-weight="900" font-style="italic">VI</tspan><tspan fill="#F0F6FC" font-weight="300" letter-spacing="2">KIT</tspan>
+  </text>
+
+  <rect x="230" y="106" width="300" height="2" rx="1" fill="url(#rule-grad)"/>
+
+  <text x="380" y="132" text-anchor="middle" font-family="ui-monospace, 'Cascadia Code', Consolas, monospace" font-size="11.5" font-weight="500" letter-spacing="2.8" fill="#8B949E">XBOX SERIES · WINDOWS D3D12 RUNTIME</text>
+</svg>

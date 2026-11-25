@@ -1,0 +1,21 @@
+name: Feature / evidence request
+description: A decoder, shader, asset, runtime or verification improvement.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What becomes measurable or runnable?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence / command
+      description: The command, held-out sample or proof that would settle it.
+  - type: textarea
+    id: limits
+    attributes:
+      label: What remains unsupported or substituted

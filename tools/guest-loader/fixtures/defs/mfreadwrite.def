@@ -1,0 +1,4 @@
+LIBRARY MFReadWrite.dll
+EXPORTS
+  MFCreateSourceReaderFromMediaSource
+  MFCreateSourceReaderFromByteStream

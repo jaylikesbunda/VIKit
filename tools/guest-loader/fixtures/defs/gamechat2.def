@@ -1,0 +1,3 @@
+LIBRARY GameChat2.dll
+EXPORTS
+  GameChatFailFastWithInform

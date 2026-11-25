@@ -1,0 +1,10 @@
+LIBRARY XGameRuntime.dll
+EXPORTS
+  XGameRuntimeInitialize
+  XGameRuntimeUninitialize
+  XGameRuntimeIsInitialized
+  XGameGetXboxTitleId
+  XPackageMount
+  XPackageGetMountPath
+  XPackageCloseMountHandle
+  XPackageUnmount

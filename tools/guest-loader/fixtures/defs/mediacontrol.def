@@ -1,0 +1,3 @@
+LIBRARY Windows.Media.MediaControl.DLL
+EXPORTS
+  CreateRenderAudioStateMonitorForCategoryAndDeviceRole

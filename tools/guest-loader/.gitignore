@@ -1,0 +1,4 @@
+build/
+fixtures/bin/
+tests/_selftest_out/
+out/

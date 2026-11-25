@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="88" viewBox="0 0 360 88" role="img" aria-labelledby="wm-title wm-desc">
+  <title id="wm-title">VIKit</title>
+  <desc id="wm-desc">VIKit pure typographic wordmark.</desc>
+  <defs>
+    <linearGradient id="vi-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF5F6D"/>
+      <stop offset="55%" stop-color="#E84393"/>
+      <stop offset="100%" stop-color="#7C4DFF"/>
+    </linearGradient>
+    <linearGradient id="rule-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF5F6D" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#FF5F6D"/>
+      <stop offset="65%" stop-color="#E84393"/>
+      <stop offset="100%" stop-color="#7C4DFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <text x="180" y="58" text-anchor="middle" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="64" letter-spacing="-2.5">
+    <tspan fill="url(#vi-grad)" font-weight="900" font-style="italic">VI</tspan><tspan fill="#7D8590" font-weight="300" letter-spacing="1.5">KIT</tspan>
+  </text>
+
+  <rect x="64" y="72" width="232" height="2" rx="1" fill="url(#rule-grad)"/>
+</svg>

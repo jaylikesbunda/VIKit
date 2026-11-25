@@ -1,0 +1,34 @@
+{
+  "schema": "guest-loader/module-policy/1",
+  "description": "Module policy shared by tools/guest-loader (compiled into src/bind_tables.h by gen_tables.py) and tools/exe-arrival (deterministic module-policy classification). Names are matched case-insensitively on the basename.",
+  "host_native": [
+    "kernel32.dll", "kernelbase.dll", "ntdll.dll", "ucrtbase.dll",
+    "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
+    "concrt140.dll", "vccorlib140.dll", "vcomp140.dll",
+    "advapi32.dll", "bcrypt.dll", "crypt32.dll", "combase.dll",
+    "dbghelp.dll", "dwmapi.dll", "gdi32.dll", "imm32.dll",
+    "iphlpapi.dll", "dnsapi.dll", "ole32.dll", "oleaut32.dll",
+    "powrprof.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll",
+    "setupapi.dll", "shell32.dll", "shlwapi.dll", "user32.dll",
+    "userenv.dll", "uxtheme.dll", "version.dll", "winhttp.dll",
+    "wininet.dll", "winmm.dll", "ws2_32.dll", "urlmon.dll",
+    "d3d12.dll", "dxgi.dll",
+    "mfplat.dll", "mfreadwrite.dll", "windows.media.mediacontrol.dll"
+  ],
+  "host_native_prefixes": ["api-ms-win-", "ext-ms-"],
+  "console_only": [
+    "d3d12_xs.dll", "xmem.dll", "xg_xs.dll", "AcpHal.dll", "xapu.dll",
+    "XCRDAPI.dll", "dxcompiler_xs.dll", "gameplatformservices.dll",
+    "GameChat2.dll"
+  ],
+  "console_only_unless_hosted": ["XAudio2_9.dll"],
+  "network": [
+    "winhttp.dll", "wininet.dll", "ws2_32.dll", "urlmon.dll", "dnsapi.dll",
+    "iphlpapi.dll", "mswsock.dll", "httpapi.dll", "webservices.dll"
+  ],
+  "provider_modules": {
+    "xgameruntime.dll": "gdkhost_rt_get_proc"
+  }
+}

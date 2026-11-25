@@ -1,0 +1,3 @@
+LIBRARY d3d12_xs.dll
+EXPORTS
+IID_ID3D12Device DATA

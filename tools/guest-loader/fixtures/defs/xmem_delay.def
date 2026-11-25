@@ -1,0 +1,3 @@
+LIBRARY xmem.dll
+EXPORTS
+  XMemVirtualQuery

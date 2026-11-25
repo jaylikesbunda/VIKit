@@ -1,0 +1,53 @@
+# Third-Party Notices
+
+This repository contains clean-room runtime code, shader/texture tooling, and
+synthetic test fixtures. It contains no third-party software binaries, game
+files, copyrighted assets, keys, or DRM bypasses.
+
+Copyright (C) 2026 VIKit contributors.
+
+VIKit is licensed under **GPL-3.0** (see `LICENSE`). Per-file origin,
+modification notices, and the GPL-3.0 §5(a) statements for adapted files are in
+`LICENSES/PROVENANCE.md`.
+
+## Integrated GPL-3.0 Component
+
+- **XValkyrie** (<https://github.com/sammwyy/xvalkyrie>), GPL-3.0. Adapted into
+  `tools/gdk-host` (`src/acphal.c`) and `tools/devicex-proxy`
+  (`devicex_xdesc`, `devicex_cpuup`). Those files stay **GPL-3.0-or-later** and
+  carry dated GPL-3.0 §5(a) modification notices in their headers and in
+  `LICENSES/PROVENANCE.md`.
+
+## Included Dependencies and Reference Data (MIT / Permissive)
+
+- **AMD AddrLib** (GPUOpen-Drivers/pal): GFX10 swizzle patterns (MIT). Ported
+  in `tools/detile` and `tools/texture-boot`; see `tools/detile/NOTICE.md` and
+  `tools/texture-boot/NOTICE.md`.
+- **Mesa3D**: GFX10 resource-descriptor format mapping used as reference data
+  (MIT). <https://gitlab.freedesktop.org/mesa/mesa>
+- **LLVM / AMDGPU**: External disassembler used for decoder cross-checks
+  (Apache License 2.0 with LLVM exceptions). <https://llvm.org/>
+
+## Prior Art and ABI References (No Code Integrated)
+
+The projects below were consulted for published Xbox Series / GDK ABI facts,
+vtable layouts, and shader semantics. **No source code from these projects is
+copied or redistributed in this repository.**
+
+- **VIctory** (<https://github.com/Marvisak/VIctory>), GPL-3.0-or-later.
+  Consulted for console runtime ABI facts (`QueryApiImpl` GUIDs, offline
+  `XUser` / `XNetworking` / `GameInput` / `DirectStorage` slot maps and
+  layouts, deferred PSO compilation). Reimplemented VIKit files are
+  GPL-3.0-or-later and listed in `LICENSES/PROVENANCE.md`.
+- **xcl** (<https://github.com/ivall/xcl>), GPL-2.0-only. Consulted for
+  console device/list layout documentation. Not integrated.
+- **ScarlettX** (<https://github.com/Freminet/ScarlettX>). Consulted for
+  published ABI documentation (`QueryApiImpl`, `d3d12_xs` surface). Not
+  integrated.
+
+## Not Included
+
+- Any third-party game executables, assets, audio, video, textures, or screenshots.
+- Microsoft GDK binaries, headers, or keys.
+- AMD proprietary binaries or shader compiler blobs.
+- Any DRM, entitlement, online identity, Store, or ERA/GameOS bypass.

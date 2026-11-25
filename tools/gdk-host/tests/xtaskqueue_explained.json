@@ -1,0 +1,20 @@
+{
+  "schema": "vikit/xtaskqueue-explained/1",
+  "note": "Documented, intentional disagreements between gdk-host and the libHttpClient task-queue oracle. Each entry names the exact oracle and gdk-host trace lines.",
+  "explained": [
+    {
+      "scenario": "create_invalid",
+      "oracle": "create(bad,manual) S_OK",
+      "gdkhost": "create(bad,manual) E_INVALIDARG",
+      "reason": "XTaskQueueDispatchMode defines exactly four values (Manual, ThreadPool, SerializedThreadPool, Immediate). The oracle accepts mode 7 and creates a queue whose port behaviour is undefined; gdk-host refuses with E_INVALIDARG so an out-of-range enum can never reach dispatch.",
+      "citation": "Microsoft Learn: XTaskQueueDispatchMode enumeration; XTaskQueueCreate (workDispatchMode/completionDispatchMode take an XTaskQueueDispatchMode)"
+    },
+    {
+      "scenario": "create_invalid",
+      "oracle": "create(manual,bad) S_OK",
+      "gdkhost": "create(manual,bad) E_INVALIDARG",
+      "reason": "Same as above for the completion port mode.",
+      "citation": "Microsoft Learn: XTaskQueueDispatchMode enumeration; XTaskQueueCreate"
+    }
+  ]
+}

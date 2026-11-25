@@ -1,0 +1,13 @@
+LIBRARY MFPlat.DLL
+EXPORTS
+  MFStartup
+  MFPutWorkItem2
+  MFCreateAsyncResult
+  MFllMulDiv
+  MFCreateWaveFormatExFromMFMediaType
+  MFCreateFile
+  MFShutdown
+  MFCreateAttributes
+  MFCreateSourceResolver
+  MFCreateMediaType
+  MFInvokeCallback

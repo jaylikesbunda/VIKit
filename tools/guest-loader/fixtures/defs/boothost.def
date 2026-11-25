@@ -1,0 +1,15 @@
+LIBRARY boothost.dll
+EXPORTS
+  gdkhost_xmem_alloc_ex
+  gdkhost_xmem_free
+  gdkhost_xmem_last_error
+  gdkhost_xmem_error_string
+  gdkhost_xmem_get_stats
+  gdkhost_xmem_gpu_init
+  gdkhost_xmem_gpu_shutdown
+  gdkhost_xmem_gpu_set_auto_init
+  gdkhost_xmem_gpu_resolve
+  gdkhost_xmem_gpu_flush
+  gdkhost_xmem_gpu_refresh
+  gdkhost_xmem_gpu_set_state
+  gdkhost_xpackage_get_mount_count

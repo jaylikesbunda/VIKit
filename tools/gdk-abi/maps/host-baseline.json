@@ -1,0 +1,1008 @@
+{
+  "available": true,
+  "os": "Windows",
+  "probe_flags": "LOAD_LIBRARY_SEARCH_SYSTEM32",
+  "modules": {
+    "ADVAPI32.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "EventRegister": true,
+        "EventSetInformation": true,
+        "EventUnregister": true,
+        "EventWriteTransfer": true,
+        "RegCloseKey": true,
+        "RegOpenKeyExW": true,
+        "RegOpenKeyW": true,
+        "RegQueryValueExW": true
+      }
+    },
+    "api-ms-win-core-com-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CoAddRefServerProcess": true,
+        "CoCreateFreeThreadedMarshaler": true,
+        "CoCreateGuid": true,
+        "CoCreateInstance": true,
+        "CoGetApartmentType": true,
+        "CoGetContextToken": true,
+        "CoGetInterfaceAndReleaseStream": true,
+        "CoGetObjectContext": true,
+        "CoMarshalInterThreadInterfaceInStream": true,
+        "CoReleaseServerProcess": true,
+        "CoTaskMemAlloc": true,
+        "CoTaskMemFree": true,
+        "PropVariantClear": true
+      }
+    },
+    "api-ms-win-core-console-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "WriteConsoleW": true
+      }
+    },
+    "api-ms-win-core-console-l2-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetConsoleScreenBufferInfo": true
+      }
+    },
+    "api-ms-win-core-console-l3-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetConsoleWindow": true
+      }
+    },
+    "api-ms-win-core-debug-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "DebugBreak": true,
+        "IsDebuggerPresent": true,
+        "OutputDebugStringA": true,
+        "OutputDebugStringW": true
+      }
+    },
+    "api-ms-win-core-errorhandling-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetLastError": true,
+        "RaiseException": true,
+        "SetLastError": true,
+        "SetUnhandledExceptionFilter": true,
+        "UnhandledExceptionFilter": true
+      }
+    },
+    "api-ms-win-core-errorhandling-l1-1-1.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "AddVectoredExceptionHandler": true,
+        "RemoveVectoredExceptionHandler": true
+      }
+    },
+    "api-ms-win-core-errorhandling-l1-1-2.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "RaiseFailFastException": true
+      }
+    },
+    "api-ms-win-core-fibers-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "FlsAlloc": true,
+        "FlsFree": true,
+        "FlsGetValue": true,
+        "FlsSetValue": true
+      }
+    },
+    "api-ms-win-core-file-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CreateDirectoryW": true,
+        "CreateFileW": true,
+        "FindClose": true,
+        "FindFirstFileExW": true,
+        "FindFirstFileW": true,
+        "FindNextFileW": true,
+        "GetDiskFreeSpaceExW": true,
+        "GetFileAttributesExW": true,
+        "GetFileAttributesW": true,
+        "GetFileInformationByHandle": true,
+        "GetFileSizeEx": true,
+        "ReadFile": true,
+        "SetEndOfFile": true,
+        "SetFileAttributesW": true,
+        "SetFilePointerEx": true,
+        "SetFileTime": true,
+        "WriteFile": true
+      }
+    },
+    "api-ms-win-core-file-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CreateFile2": true,
+        "GetTempPathW": true
+      }
+    },
+    "api-ms-win-core-file-l2-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CopyFile2": true,
+        "CreateHardLinkW": true,
+        "CreateSymbolicLinkW": true
+      }
+    },
+    "api-ms-win-core-handle-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CloseHandle": true,
+        "DuplicateHandle": true
+      }
+    },
+    "api-ms-win-core-heap-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetProcessHeap": true,
+        "HeapAlloc": true,
+        "HeapFree": true,
+        "HeapReAlloc": true
+      }
+    },
+    "api-ms-win-core-heap-l2-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "LocalAlloc": true,
+        "LocalFree": true
+      }
+    },
+    "api-ms-win-core-interlocked-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "InitializeSListHead": true,
+        "InterlockedFlushSList": true,
+        "InterlockedPopEntrySList": true,
+        "InterlockedPushEntrySList": true,
+        "QueryDepthSList": true
+      }
+    },
+    "api-ms-win-core-libraryloader-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "DisableThreadLibraryCalls": true,
+        "FindResourceExW": true,
+        "FreeLibrary": true,
+        "GetModuleFileNameW": true,
+        "GetModuleHandleA": true,
+        "GetModuleHandleExW": true,
+        "GetModuleHandleW": true,
+        "GetProcAddress": true,
+        "LoadLibraryExA": true,
+        "LoadLibraryExW": true,
+        "LoadResource": true
+      }
+    },
+    "api-ms-win-core-libraryloader-l1-2-1.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "LoadLibraryA": true,
+        "LoadLibraryW": true
+      }
+    },
+    "api-ms-win-core-localization-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "FormatMessageA": true,
+        "FormatMessageW": true,
+        "GetCPInfo": true,
+        "GetLocaleInfoEx": true,
+        "LCMapStringEx": true
+      }
+    },
+    "api-ms-win-core-localization-obsolete-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetUserDefaultUILanguage": true
+      }
+    },
+    "api-ms-win-core-processenvironment-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetEnvironmentVariableA": true,
+        "GetEnvironmentVariableW": true,
+        "GetStdHandle": true,
+        "SetEnvironmentVariableA": true
+      }
+    },
+    "api-ms-win-core-processthreads-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CreateRemoteThreadEx": true,
+        "CreateThread": true,
+        "DeleteProcThreadAttributeList": true,
+        "ExitProcess": true,
+        "FlushProcessWriteBuffers": true,
+        "GetCurrentProcess": true,
+        "GetCurrentProcessId": true,
+        "GetCurrentThread": true,
+        "GetCurrentThreadId": true,
+        "GetExitCodeThread": true,
+        "GetThreadPriority": true,
+        "InitializeProcThreadAttributeList": true,
+        "ResumeThread": true,
+        "SetThreadPriority": true,
+        "SwitchToThread": true,
+        "TerminateProcess": true,
+        "TlsAlloc": true,
+        "TlsFree": true,
+        "TlsGetValue": true,
+        "TlsSetValue": true,
+        "UpdateProcThreadAttribute": true
+      }
+    },
+    "api-ms-win-core-processthreads-l1-1-1.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "IsProcessorFeaturePresent": true,
+        "SetThreadIdealProcessorEx": true
+      }
+    },
+    "api-ms-win-core-processtopology-obsolete-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "SetThreadAffinityMask": true
+      }
+    },
+    "api-ms-win-core-profile-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "QueryPerformanceCounter": true,
+        "QueryPerformanceFrequency": true
+      }
+    },
+    "api-ms-win-core-psm-appnotify-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "RegisterAppStateChangeNotification": true,
+        "UnregisterAppStateChangeNotification": true
+      }
+    },
+    "api-ms-win-core-registry-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "RegCloseKey": true,
+        "RegOpenKeyExW": true,
+        "RegQueryValueExW": true
+      }
+    },
+    "api-ms-win-core-registry-l2-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "RegOpenKeyW": true
+      }
+    },
+    "api-ms-win-core-rtlsupport-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "RtlCaptureContext": true,
+        "RtlCaptureStackBackTrace": true,
+        "RtlLookupFunctionEntry": true,
+        "RtlPcToFileHeader": true,
+        "RtlUnwind": true,
+        "RtlUnwindEx": true,
+        "RtlVirtualUnwind": true
+      }
+    },
+    "api-ms-win-core-string-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CompareStringEx": true,
+        "GetStringTypeExW": true,
+        "GetStringTypeW": true,
+        "MultiByteToWideChar": true,
+        "WideCharToMultiByte": true
+      }
+    },
+    "api-ms-win-core-string-obsolete-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "lstrcmpiW": true,
+        "lstrlenW": true
+      }
+    },
+    "api-ms-win-core-synch-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "AcquireSRWLockExclusive": true,
+        "AcquireSRWLockShared": true,
+        "CreateEventExW": true,
+        "CreateEventW": true,
+        "CreateMutexW": true,
+        "CreateSemaphoreExW": true,
+        "DeleteCriticalSection": true,
+        "EnterCriticalSection": true,
+        "InitializeCriticalSection": true,
+        "InitializeCriticalSectionAndSpinCount": true,
+        "InitializeCriticalSectionEx": true,
+        "InitializeSRWLock": true,
+        "LeaveCriticalSection": true,
+        "ReleaseMutex": true,
+        "ReleaseSRWLockExclusive": true,
+        "ReleaseSRWLockShared": true,
+        "ReleaseSemaphore": true,
+        "ResetEvent": true,
+        "SetEvent": true,
+        "TryAcquireSRWLockExclusive": true,
+        "TryAcquireSRWLockShared": true,
+        "TryEnterCriticalSection": true,
+        "WaitForMultipleObjectsEx": true,
+        "WaitForSingleObject": true,
+        "WaitForSingleObjectEx": true
+      }
+    },
+    "api-ms-win-core-synch-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "InitOnceExecuteOnce": true,
+        "InitializeConditionVariable": true,
+        "Sleep": true,
+        "SleepConditionVariableCS": true,
+        "SleepConditionVariableSRW": true,
+        "WaitOnAddress": true,
+        "WakeAllConditionVariable": true,
+        "WakeByAddressAll": true,
+        "WakeByAddressSingle": true,
+        "WakeConditionVariable": true
+      }
+    },
+    "api-ms-win-core-synch-l1-2-1.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "WaitForMultipleObjects": true
+      }
+    },
+    "api-ms-win-core-sysinfo-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetLogicalProcessorInformationEx": true,
+        "GetSystemTimeAdjustment": true,
+        "GetSystemTimeAsFileTime": true,
+        "GetTickCount": true,
+        "GetTickCount64": true
+      }
+    },
+    "api-ms-win-core-sysinfo-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetNativeSystemInfo": true,
+        "GetSystemTimePreciseAsFileTime": true
+      }
+    },
+    "api-ms-win-core-threadpool-l1-2-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CallbackMayRunLong": true,
+        "CloseThreadpoolTimer": true,
+        "CloseThreadpoolWait": true,
+        "CloseThreadpoolWork": true,
+        "CreateThreadpoolTimer": true,
+        "CreateThreadpoolWait": true,
+        "CreateThreadpoolWork": true,
+        "DisassociateCurrentThreadFromCallback": true,
+        "FreeLibraryWhenCallbackReturns": true,
+        "SetThreadpoolTimer": true,
+        "SetThreadpoolWait": true,
+        "SubmitThreadpoolWork": true,
+        "WaitForThreadpoolTimerCallbacks": true,
+        "WaitForThreadpoolWaitCallbacks": true,
+        "WaitForThreadpoolWorkCallbacks": true
+      }
+    },
+    "api-ms-win-core-threadpool-legacy-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "QueueUserWorkItem": true
+      }
+    },
+    "api-ms-win-core-util-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "DecodePointer": true,
+        "EncodePointer": true
+      }
+    },
+    "api-ms-win-core-winrt-error-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetRestrictedErrorInfo": true,
+        "RoOriginateError": true,
+        "RoTransformError": true,
+        "SetRestrictedErrorInfo": true
+      }
+    },
+    "api-ms-win-core-winrt-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "RoGetActivationFactory": true,
+        "RoGetApartmentIdentifier": true,
+        "RoInitialize": true,
+        "RoRegisterActivationFactories": true,
+        "RoRegisterForApartmentShutdown": true,
+        "RoRevokeActivationFactories": true,
+        "RoUninitialize": true,
+        "RoUnregisterForApartmentShutdown": true
+      }
+    },
+    "api-ms-win-core-winrt-string-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "WindowsCompareStringOrdinal": true,
+        "WindowsCreateString": true,
+        "WindowsCreateStringReference": true,
+        "WindowsDeleteString": true,
+        "WindowsDuplicateString": true,
+        "WindowsGetStringLen": true,
+        "WindowsGetStringRawBuffer": true,
+        "WindowsIsStringEmpty": true,
+        "WindowsStringHasEmbeddedNull": true
+      }
+    },
+    "api-ms-win-crt-convert-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_itow_s": true,
+        "_wtoi": true,
+        "atoi": true,
+        "atol": true,
+        "btowc": true,
+        "strtod": true,
+        "strtof": true,
+        "strtol": true,
+        "strtoul": true,
+        "strtoull": true,
+        "wcstombs": true,
+        "wcstombs_s": true,
+        "wcstoul": true,
+        "wcstoull": true
+      }
+    },
+    "api-ms-win-crt-environment-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_putenv_s": true,
+        "_wgetcwd": true
+      }
+    },
+    "api-ms-win-crt-filesystem-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_lock_file": true,
+        "_unlock_file": true,
+        "_wchdir": true,
+        "_wremove": true,
+        "_wrename": true,
+        "_wrmdir": true
+      }
+    },
+    "api-ms-win-crt-heap-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_aligned_free": true,
+        "_aligned_malloc": true,
+        "_aligned_offset_malloc": true,
+        "_callnewh": true,
+        "_calloc_base": true,
+        "_free_base": true,
+        "calloc": true,
+        "free": true,
+        "malloc": true,
+        "realloc": true
+      }
+    },
+    "api-ms-win-crt-locale-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "___lc_codepage_func": true,
+        "___lc_collate_cp_func": true,
+        "___lc_locale_name_func": true,
+        "___mb_cur_max_func": true,
+        "__pctype_func": true,
+        "_lock_locales": true,
+        "_unlock_locales": true,
+        "localeconv": true,
+        "setlocale": true
+      }
+    },
+    "api-ms-win-crt-math-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_dsign": true,
+        "_fdsign": true,
+        "_isnan": true,
+        "_ldsign": true,
+        "atan": true,
+        "ceil": true,
+        "ceilf": true,
+        "cos": true,
+        "cosh": true,
+        "exp": true,
+        "exp2f": true,
+        "expm1": true,
+        "floor": true,
+        "fmod": true,
+        "frexp": true,
+        "ldexp": true,
+        "log": true,
+        "log1p": true,
+        "log2": true,
+        "log2f": true,
+        "logf": true,
+        "pow": true,
+        "powf": true,
+        "sin": true,
+        "sinh": true,
+        "sqrt": true,
+        "sqrtf": true,
+        "tan": true
+      }
+    },
+    "api-ms-win-crt-runtime-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "__p___argc": true,
+        "__p___wargv": true,
+        "_beginthreadex": true,
+        "_cexit": true,
+        "_configure_narrow_argv": true,
+        "_configure_wide_argv": true,
+        "_crt_at_quick_exit": true,
+        "_crt_atexit": true,
+        "_endthreadex": true,
+        "_errno": true,
+        "_execute_onexit_table": true,
+        "_initialize_narrow_environment": true,
+        "_initialize_onexit_table": true,
+        "_initterm": true,
+        "_initterm_e": true,
+        "_invalid_parameter_noinfo": true,
+        "_invalid_parameter_noinfo_noreturn": true,
+        "_invoke_watson": true,
+        "_register_onexit_function": true,
+        "_seh_filter_dll": true,
+        "_set_errno": true,
+        "_set_new_handler": true,
+        "_wassert": true,
+        "abort": true,
+        "strerror": true,
+        "terminate": true
+      }
+    },
+    "api-ms-win-crt-stdio-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "__acrt_iob_func": true,
+        "__stdio_common_vfprintf": true,
+        "__stdio_common_vfwprintf": true,
+        "__stdio_common_vsnprintf_s": true,
+        "__stdio_common_vsprintf": true,
+        "__stdio_common_vsprintf_s": true,
+        "__stdio_common_vsscanf": true,
+        "__stdio_common_vswprintf": true,
+        "__stdio_common_vswprintf_s": true,
+        "_close": true,
+        "_fseeki64": true,
+        "_fsopen": true,
+        "_ftelli64": true,
+        "_get_stream_buffer_pointers": true,
+        "_lseeki64": true,
+        "_open": true,
+        "_read": true,
+        "_wfsopen": true,
+        "_wopen": true,
+        "_write": true,
+        "fclose": true,
+        "ferror": true,
+        "fflush": true,
+        "fgetc": true,
+        "fgetpos": true,
+        "fgetwc": true,
+        "fopen": true,
+        "fputc": true,
+        "fputs": true,
+        "fputwc": true,
+        "fread": true,
+        "fseek": true,
+        "fsetpos": true,
+        "ftell": true,
+        "fwrite": true,
+        "setvbuf": true,
+        "ungetc": true,
+        "ungetwc": true
+      }
+    },
+    "api-ms-win-crt-string-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "__strncnt": true,
+        "_stricmp": true,
+        "_wcsdup": true,
+        "isalnum": true,
+        "isdigit": true,
+        "islower": true,
+        "isspace": true,
+        "isupper": true,
+        "iswalnum": true,
+        "iswdigit": true,
+        "iswspace": true,
+        "iswxdigit": true,
+        "isxdigit": true,
+        "strcmp": true,
+        "strcpy_s": true,
+        "strcspn": true,
+        "strlen": true,
+        "strncmp": true,
+        "strncpy_s": true,
+        "strspn": true,
+        "tolower": true,
+        "wcscat_s": true,
+        "wcscmp": true,
+        "wcscpy_s": true,
+        "wcslen": true,
+        "wcsncat_s": true,
+        "wcsncmp": true,
+        "wcsncpy_s": true,
+        "wcsnlen": true,
+        "wcstok_s": true
+      }
+    },
+    "api-ms-win-crt-time-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_Getdays": true,
+        "_Getmonths": true,
+        "_Gettnames": true,
+        "_Strftime": true,
+        "_W_Getdays": true,
+        "_W_Getmonths": true,
+        "_W_Gettnames": true,
+        "_Wcsftime": true,
+        "_localtime64_s": true
+      }
+    },
+    "api-ms-win-crt-utility-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "rand_s": true
+      }
+    },
+    "api-ms-win-eventing-classicprovider-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "GetTraceEnableFlags": true,
+        "GetTraceEnableLevel": true,
+        "GetTraceLoggerHandle": true,
+        "RegisterTraceGuidsW": true,
+        "TraceMessage": true,
+        "UnregisterTraceGuids": true
+      }
+    },
+    "api-ms-win-eventing-provider-l1-1-0.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "EventRegister": true,
+        "EventSetInformation": true,
+        "EventUnregister": true,
+        "EventWriteTransfer": true
+      }
+    },
+    "CRYPT32.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "CertCloseStore": true,
+        "CertFindCertificateInStore": true,
+        "CertFindChainInStore": true,
+        "CertFreeCertificateChain": true,
+        "CertFreeCertificateContext": true,
+        "CertOpenStore": true,
+        "CertOpenSystemStoreW": true,
+        "CryptStringToBinaryW": true
+      }
+    },
+    "d3d12_xs.dll": {
+      "status": "missing",
+      "module_resolved": false,
+      "symbols": {},
+      "last_error": 126
+    },
+    "KERNEL32.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "AcquireSRWLockExclusive": true,
+        "CallbackMayRunLong": true,
+        "CloseHandle": true,
+        "CloseThreadpoolTimer": true,
+        "CloseThreadpoolWork": true,
+        "CreateEventW": true,
+        "CreateFileA": true,
+        "CreateFileW": true,
+        "CreateThreadpoolTimer": true,
+        "CreateThreadpoolWork": true,
+        "DeleteCriticalSection": true,
+        "DisableThreadLibraryCalls": true,
+        "DisassociateCurrentThreadFromCallback": true,
+        "EnterCriticalSection": true,
+        "FreeLibrary": true,
+        "GetCurrentProcess": true,
+        "GetCurrentProcessId": true,
+        "GetCurrentThreadId": true,
+        "GetFileAttributesW": true,
+        "GetLastError": true,
+        "GetModuleFileNameW": true,
+        "GetModuleHandleW": true,
+        "GetProcAddress": true,
+        "GetStartupInfoW": true,
+        "GetSystemTimeAsFileTime": true,
+        "GlobalFree": true,
+        "InitializeCriticalSection": true,
+        "InitializeSListHead": true,
+        "IsDebuggerPresent": true,
+        "IsProcessorFeaturePresent": true,
+        "LeaveCriticalSection": true,
+        "LoadLibraryExA": true,
+        "LoadLibraryExW": true,
+        "LoadLibraryW": true,
+        "MultiByteToWideChar": true,
+        "OutputDebugStringA": true,
+        "QueryPerformanceCounter": true,
+        "ReadFile": true,
+        "ReleaseSRWLockExclusive": true,
+        "RtlCaptureContext": true,
+        "RtlLookupFunctionEntry": true,
+        "RtlVirtualUnwind": true,
+        "SetEvent": true,
+        "SetFilePointer": true,
+        "SetThreadpoolTimer": true,
+        "SetUnhandledExceptionFilter": true,
+        "SleepConditionVariableSRW": true,
+        "SubmitThreadpoolWork": true,
+        "TerminateProcess": true,
+        "UnhandledExceptionFilter": true,
+        "WaitForSingleObject": true,
+        "WaitForThreadpoolTimerCallbacks": true,
+        "WaitForThreadpoolWorkCallbacks": true,
+        "WakeAllConditionVariable": true,
+        "WideCharToMultiByte": true,
+        "WriteFile": true
+      }
+    },
+    "MSVCP140.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ": true,
+        "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z": true,
+        "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ": true,
+        "??0_Init_locks@std@@QEAA@XZ": true,
+        "??0_Locinfo@std@@QEAA@PEBD@Z": true,
+        "??0_Lockit@std@@QEAA@H@Z": true,
+        "??0facet@locale@std@@IEAA@_K@Z": true,
+        "??0ios_base@std@@IEAA@XZ": true,
+        "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ": true,
+        "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ": true,
+        "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ": true,
+        "??1_Init_locks@std@@QEAA@XZ": true,
+        "??1_Locinfo@std@@QEAA@XZ": true,
+        "??1_Lockit@std@@QEAA@XZ": true,
+        "??1facet@locale@std@@MEAA@XZ": true,
+        "??1ios_base@std@@UEAA@XZ": true,
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z": true,
+        "??Bid@locale@std@@QEAA_KXZ": true,
+        "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ": true,
+        "?_Addstd@ios_base@std@@SAXPEAV12@@Z": true,
+        "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ": true,
+        "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z": true,
+        "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ": true,
+        "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ": true,
+        "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ": true,
+        "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ": true,
+        "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ": true,
+        "?_Id_cnt@id@locale@std@@0HA": true,
+        "?_Incref@facet@locale@std@@UEAAXXZ": true,
+        "?_Init@ios_base@std@@IEAAXXZ": true,
+        "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z": true,
+        "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ": true,
+        "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ": true,
+        "?_Syserror_map@std@@YAPEBDH@Z": true,
+        "?_Throw_C_error@std@@YAXH@Z": true,
+        "?_Throw_Cpp_error@std@@YAXH@Z": true,
+        "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ": true,
+        "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ": true,
+        "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ": true,
+        "?_Xbad_alloc@std@@YAXXZ": true,
+        "?_Xbad_function_call@std@@YAXXZ": true,
+        "?_Xlength_error@std@@YAXPEBD@Z": true,
+        "?_Xout_of_range@std@@YAXPEBD@Z": true,
+        "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z": true,
+        "?__ExceptionPtrCreate@@YAXPEAX@Z": true,
+        "?__ExceptionPtrCurrentException@@YAXPEAX@Z": true,
+        "?__ExceptionPtrDestroy@@YAXPEAX@Z": true,
+        "?__ExceptionPtrRethrow@@YAXPEBX@Z": true,
+        "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ": true,
+        "?clear@ios_base@std@@QEAAXH_N@Z": true,
+        "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ": true,
+        "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ": true,
+        "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ": true,
+        "?fail@ios_base@std@@QEBA_NXZ": true,
+        "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z": true,
+        "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ": true,
+        "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ": true,
+        "?id@?$ctype@D@std@@2V0locale@2@A": true,
+        "?id@?$numpunct@D@std@@2V0locale@2@A": true,
+        "?id@?$numpunct@_W@std@@2V0locale@2@A": true,
+        "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z": true,
+        "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ": true,
+        "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z": true,
+        "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z": true,
+        "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z": true,
+        "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z": true,
+        "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z": true,
+        "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ": true,
+        "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ": true,
+        "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ": true,
+        "?uncaught_exceptions@std@@YAHXZ": true,
+        "?widen@?$ctype@D@std@@QEBADD@Z": true,
+        "?widen@?$ctype@D@std@@QEBAPEBDPEBD0PEAD@Z": true,
+        "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z": true,
+        "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z": true,
+        "_Cnd_broadcast": true,
+        "_Cnd_destroy_in_situ": true,
+        "_Cnd_init_in_situ": true,
+        "_Cnd_wait": true,
+        "_Mbrtowc": true,
+        "_Mtx_destroy_in_situ": true,
+        "_Mtx_init_in_situ": true,
+        "_Mtx_lock": true,
+        "_Mtx_unlock": true,
+        "_Query_perf_counter": true,
+        "_Query_perf_frequency": true,
+        "_Thrd_hardware_concurrency": true,
+        "_Thrd_yield": true
+      }
+    },
+    "OLEAUT32.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "SysAllocStringLen": true,
+        "SysFreeString": true
+      }
+    },
+    "VCRUNTIME140.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "_CxxThrowException": true,
+        "_SetWinRTOutOfMemoryExceptionCallback": true,
+        "__AdjustPointer": true,
+        "__C_specific_handler": true,
+        "__CxxFrameHandler3": true,
+        "__GetPlatformExceptionInfo": true,
+        "__RTDynamicCast": true,
+        "__current_exception": true,
+        "__current_exception_context": true,
+        "__processing_throw": true,
+        "__std_exception_copy": true,
+        "__std_exception_destroy": true,
+        "__std_terminate": true,
+        "__std_type_info_compare": true,
+        "__std_type_info_destroy_list": true,
+        "__uncaught_exception": true,
+        "__uncaught_exceptions": true,
+        "_purecall": true,
+        "memchr": true,
+        "memcmp": true,
+        "memcpy": true,
+        "memmove": true,
+        "memset": true,
+        "wcsrchr": true
+      }
+    },
+    "VCRUNTIME140_1.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "__CxxFrameHandler4": true
+      }
+    },
+    "WINHTTP.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "WinHttpAddRequestHeaders": true,
+        "WinHttpCloseHandle": true,
+        "WinHttpConnect": true,
+        "WinHttpCrackUrl": true,
+        "WinHttpOpen": true,
+        "WinHttpOpenRequest": true,
+        "WinHttpQueryDataAvailable": true,
+        "WinHttpQueryHeaders": true,
+        "WinHttpQueryOption": true,
+        "WinHttpReadData": true,
+        "WinHttpReceiveResponse": true,
+        "WinHttpSendRequest": true,
+        "WinHttpSetOption": true,
+        "WinHttpSetStatusCallback": true,
+        "WinHttpSetTimeouts": true,
+        "WinHttpWriteData": true
+      }
+    },
+    "XAudio2_9.dll": {
+      "status": "resolved",
+      "module_resolved": true,
+      "symbols": {
+        "#1": true
+      }
+    },
+    "xmem.dll": {
+      "status": "missing",
+      "module_resolved": false,
+      "symbols": {},
+      "last_error": 126
+    }
+  }
+}

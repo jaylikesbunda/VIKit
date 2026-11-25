@@ -1,0 +1,40 @@
+name: Bug report
+description: A reproducible failure in a tool, decoder, shader proof or runtime.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach game files, keys, extracted assets or generated shader caches.
+        Describe the smallest reproducible input you can share lawfully.
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command
+      placeholder: python tools\\...\\tool.py ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual output / first failure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit / version
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety
+      options:
+        - label: I did not include game files, keys or extracted assets.
+          required: true

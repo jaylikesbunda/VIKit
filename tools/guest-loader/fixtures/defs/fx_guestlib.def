@@ -1,0 +1,8 @@
+LIBRARY fx_guestlib.dll
+EXPORTS
+    FxGuestAdd
+    FxGuestGet
+    FxGuestSet
+    FxGuestDllMainCount
+    FxGuestTlsCallbackCount
+    FxGuestCheckAddress

@@ -1,0 +1,703 @@
+{
+  "schema": "guest-loader/expectations/1",
+  "description": "Each entry is one self-compiled fixture and the stage/failure the loader must report. Placeholders: <bin> is fixtures/bin, <content> is a temporary content root, <drive_g>/<drive_t>/<drive_s>/<drive_d> are temporary host directories for --map-drive.",
+  "fixtures": [
+    {
+      "name": "fx_tls_reloc.exe",
+      "args": [
+        "--base",
+        "0x7FF400000000",
+        "--allow-source-abi"
+      ],
+      "exit": 0,
+      "furthest": "main_winmain",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "rebased": true,
+        "relocations_min": 1,
+        "tls_present": true,
+        "tls_callbacks_min": 1,
+        "tls_host_reserve_min": 262144,
+        "tls_host_alignment": 64,
+        "pdata_registered": true,
+        "text_protection": "RX",
+        "data_protection": "RW",
+        "hosted_symbols": [
+          "xmem.dll!XMemAlloc",
+          "xmem.dll!XMemFree"
+        ]
+      }
+    },
+    {
+      "name": "fx_ordinal_delay.exe",
+      "args": [
+        "--base",
+        "0x7FF400000000",
+        "--allow-source-abi"
+      ],
+      "exit": 0,
+      "furthest": "first_audio_call",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain",
+        "first_audio_call"
+      ],
+      "assert": {
+        "pdata_registered": true,
+        "delay_imports_min": 1,
+        "ordinal_imports": [
+          "XAudio2_9.dll!#1"
+        ],
+        "delay_symbols": [
+          "xmem.dll!XMemVirtualQuery"
+        ],
+        "hosted_symbols": [
+          "XAudio2_9.dll!#1"
+        ]
+      }
+    },
+    {
+      "name": "fx_unwind.exe",
+      "args": [
+        "--base",
+        "0x7FF400000000",
+        "--allow-source-abi"
+      ],
+      "exit": 0,
+      "furthest": "main_winmain",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "pdata_registered": true,
+        "pdata_min": 1,
+        "exception_codes": [
+          "0xC0000005"
+        ]
+      }
+    },
+    {
+      "name": "fx_hosted_chain.exe",
+      "args": [
+        "--content-root",
+        "<content>"
+      ],
+      "exit": 0,
+      "furthest": "first_audio_call",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain",
+        "xgame_runtime_initialize",
+        "package_mount",
+        "first_d3d12_call",
+        "first_audio_call"
+      ],
+      "assert": {
+        "content_root_set": true,
+        "abi_refused_max": 0,
+        "hosted_symbols": [
+          "XGameRuntime.dll!XGameRuntimeInitialize",
+          "XGameRuntime.dll!XPackageMount",
+          "XGameRuntime.dll!XPackageCloseMountHandle",
+          "xmem.dll!XMemAlloc",
+          "d3d12_xs.dll!D3D12SerializeVersionedRootSignature",
+          "XAudio2_9.dll!#1"
+        ],
+        "stage_evidence_contains": {
+          "first_d3d12_call": "D3D12SerializeVersionedRootSignature",
+          "first_audio_call": "XAudio2"
+        }
+      }
+    },
+    {
+      "name": "fx_boundary.exe",
+      "args": [],
+      "exit": 10,
+      "furthest": "main_winmain",
+      "failure": "boundary_reached",
+      "failure_module": "XGameRuntime.dll",
+      "failure_symbol": "XUserAddAsync",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "boundary_min": 1,
+        "caller_rva_present": true
+      }
+    },
+    {
+      "name": "fx_unbound.exe",
+      "args": [],
+      "exit": 11,
+      "furthest": "main_winmain",
+      "failure": "unbound_import",
+      "failure_module": "mystery_vendor_runtime.dll",
+      "failure_symbol": "MysteryInitialize",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "trap_min": 1,
+        "caller_rva_present": true,
+        "failure_arg_logged": true
+      }
+    },
+    {
+      "name": "fx_unhandled.exe",
+      "args": [
+        "--allow-source-abi"
+      ],
+      "exit": 12,
+      "furthest": "main_winmain",
+      "failure": "unhandled_exception",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "exception_codes": [
+          "0xC0000005"
+        ],
+        "unhandled_chance": 2,
+        "caller_rva_present": true
+      }
+    },
+    {
+      "name": "fx_forward.exe",
+      "args": [
+        "--bind",
+        "fx_forwarder.dll=<bin>/fx_forwarder.dll",
+        "--allow-source-abi"
+      ],
+      "exit": 0,
+      "furthest": "main_winmain",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "forwarded_symbols": [
+          "fx_forwarder.dll!FxForwarded"
+        ],
+        "forward_chain_contains": "fx_forward_target",
+        "fixture_min": 1
+      }
+    },
+    {
+      "name": "fx_loader_hooks.exe",
+      "args": [],
+      "exit": 0,
+      "furthest": "xgame_runtime_initialize",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain",
+        "xgame_runtime_initialize"
+      ],
+      "assert": {
+        "guest_exit_code": 0,
+        "data_symbols": [
+          "d3d12_xs.dll!IID_ID3D12Device"
+        ],
+        "loader_hook_symbols": [
+          "KERNEL32.dll!LoadLibraryExA",
+          "KERNEL32.dll!GetProcAddress"
+        ],
+        "dynamic_decisions": {
+          "xgameruntime.dll": "provider",
+          "xmem.dll": "refused",
+          "D3D12_XS.dll": "refused",
+          "xg_xs.dll": "refused",
+          "fx_payload.dll": "refused-path",
+          "version.dll": "passthrough"
+        },
+        "dynamic_symbol_decisions": {
+          "xgameruntime.dll!InitializeApiImpl": "provider",
+          "xgameruntime.dll!QueryApiImpl": "provider",
+          "xgameruntime.dll!XUserAddAsync": "provider-missing",
+          "kernel32.dll!LoadLibraryA": "loader-hook"
+        },
+        "called_symbols": [
+          "xgameruntime.dll!InitializeApiImpl",
+          "xgameruntime.dll!QueryApiImpl"
+        ]
+      }
+    },
+    {
+      "name": "fx_deny_network.exe",
+      "args": [
+        "--deny-network"
+      ],
+      "exit": 10,
+      "furthest": "main_winmain",
+      "failure": "boundary_reached",
+      "failure_module": "WS2_32.dll",
+      "failure_symbol": "WSAStartup",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "boundary_min": 1,
+        "caller_rva_present": true,
+        "failure_message_contains": "--deny-network",
+        "dynamic_decisions": {
+          "winhttp.dll": "denied"
+        },
+        "options_deny_network": true
+      }
+    },
+    {
+      "name": "fx_abi_gate.exe",
+      "args": [],
+      "exit": 11,
+      "furthest": "main_winmain",
+      "failure": "abi_refused",
+      "failure_module": "gdk-selftest.dll",
+      "failure_symbol": "AbiGateProbe",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "abi_refused_min": 1,
+        "abi_refused_symbols": [
+          "gdk-selftest.dll!AbiGateProbe"
+        ],
+        "failure_message_contains": "abi=\"source\"",
+        "caller_rva_present": true
+      }
+    },
+    {
+      "name": "fx_premenu_imports.exe",
+      "args": [],
+      "exit": 0,
+      "furthest": "main_winmain",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "host_native_symbols": [
+          "MFPlat.DLL!MFStartup",
+          "MFPlat.DLL!MFPutWorkItem2",
+          "MFPlat.DLL!MFCreateAsyncResult",
+          "MFPlat.DLL!MFllMulDiv",
+          "MFPlat.DLL!MFCreateWaveFormatExFromMFMediaType",
+          "MFPlat.DLL!MFCreateFile",
+          "MFPlat.DLL!MFShutdown",
+          "MFPlat.DLL!MFCreateAttributes",
+          "MFPlat.DLL!MFCreateSourceResolver",
+          "MFPlat.DLL!MFCreateMediaType",
+          "MFPlat.DLL!MFInvokeCallback",
+          "MFReadWrite.dll!MFCreateSourceReaderFromMediaSource",
+          "MFReadWrite.dll!MFCreateSourceReaderFromByteStream",
+          "Windows.Media.MediaControl.DLL!CreateRenderAudioStateMonitorForCategoryAndDeviceRole"
+        ],
+        "hosted_symbols": [
+          "GameInput.dll!#1",
+          "xapu.dll!XApuConnect",
+          "xapu.dll!XApuDisconnect",
+          "xapu.dll!XApuEnqueueCommand",
+          "xapu.dll!XApuDequeueResult",
+          "xapu.dll!XApuGetResultCount",
+          "xapu.dll!XApuGetUtilization"
+        ],
+        "boundary_symbols": [
+          "GameChat2.dll!GameChatFailFastWithInform"
+        ],
+        "trap_max": 0,
+        "abi_refused_max": 0
+      }
+    },
+    {
+      "name": "fx_module_addr.exe",
+      "args": [
+        "--allow-source-abi"
+      ],
+      "exit": 0,
+      "furthest": "main_winmain",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "guest_exit_code": 0,
+        "loader_hook_symbols": [
+          "ntdll.dll!RtlPcToFileHeader",
+          "KERNEL32.dll!GetModuleHandleExA",
+          "KERNEL32.dll!GetModuleHandleExW"
+        ]
+      }
+    },
+    {
+      "name": "fx_drive_map.exe",
+      "args": [
+        "--map-drive",
+        "G=<drive_g>",
+        "--map-drive",
+        "T=<drive_t>",
+        "--map-drive",
+        "S=<drive_s>",
+        "--map-drive",
+        "D=<drive_d>"
+      ],
+      "exit": 0,
+      "furthest": "crt_start",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start"
+      ],
+      "assert": {
+        "guest_exit_code": 0,
+        "drive_map_active": true,
+        "drive_map_letters": [
+          "G",
+          "T",
+          "S",
+          "D"
+        ],
+        "loader_hook_symbols": [
+          "KERNEL32.dll!CreateFileA",
+          "KERNEL32.dll!GetFileAttributesA",
+          "KERNEL32.dll!GetFullPathNameA"
+        ]
+      }
+    },
+    {
+      "name": "fx_companion.exe",
+      "args": [
+        "--allow-source-abi"
+      ],
+      "exit": 0,
+      "furthest": "main_winmain",
+      "failure": "none",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "guest_exit_code": 0,
+        "companions_min": 2,
+        "companion_names": [
+          "fx_guestlib.dll",
+          "fx_guestlib2.dll"
+        ],
+        "companion_binding_min": 1,
+        "companion_imports_min": 1,
+        "companion_pdata_registered_all": true,
+        "companion_tls_slots_min": 2,
+        "companion_dllmain_all": true,
+        "companions_refused": 0
+      }
+    },
+    {
+      "name": "fx_badcomp.exe",
+      "args": [],
+      "exit": 11,
+      "furthest": "main_winmain",
+      "failure": "unbound_import",
+      "failure_module": "fx_badlib.dll",
+      "failure_symbol": "FxBad",
+      "stages_reached": [
+        "mapped",
+        "relocated",
+        "tls",
+        "crt_start",
+        "main_winmain"
+      ],
+      "assert": {
+        "companions_refused_min": 1,
+        "note_contains": "fx_badlib.dll",
+        "caller_rva_present": true
+      }
+    }
+  ],
+  "boot_rehearsal": {
+    "description": "The integrated boot rehearsal. Each scenario runs fx_boot_rehearsal.exe through the real guest-loader. <bin> is fixtures/bin, <proxy> is build/gdkhost_proxy.dll. The guest receives the scenario/trace/out paths in BOOT_REHEARSAL_* environment variables because the loader invokes the PE entry point without an argv.",
+    "fixture": "fx_boot_rehearsal.exe",
+    "bind": "boothost.dll=<proxy>",
+    "frames": 2,
+    "stages": [
+      "runtime_init",
+      "content_mount",
+      "resource_read",
+      "memory_alloc",
+      "gpu_alloc",
+      "jobs",
+      "input",
+      "audio_voice",
+      "d3d12_submit",
+      "frame_marker",
+      "teardown"
+    ],
+    "scenarios": [
+      {
+        "name": "good",
+        "content": "present",
+        "expected_failure": null,
+        "stages_reached": [
+          "runtime_init",
+          "content_mount",
+          "resource_read",
+          "memory_alloc",
+          "gpu_alloc",
+          "jobs",
+          "input",
+          "audio_voice",
+          "d3d12_submit",
+          "frame_marker",
+          "teardown"
+        ],
+        "stages_not_reached": [],
+        "frame_marker": 2,
+        "min_checks": 25,
+        "loader_stages_reached": [
+          "xgame_runtime_initialize",
+          "package_mount",
+          "first_d3d12_call",
+          "first_audio_call"
+        ],
+        "loader_stages_not_reached": []
+      },
+      {
+        "name": "good-warp",
+        "content": "present",
+        "expected_failure": null,
+        "stages_reached": [
+          "runtime_init",
+          "content_mount",
+          "resource_read",
+          "memory_alloc",
+          "gpu_alloc",
+          "jobs",
+          "input",
+          "audio_voice",
+          "d3d12_submit",
+          "frame_marker",
+          "teardown"
+        ],
+        "stages_not_reached": [],
+        "frame_marker": 2,
+        "min_checks": 25,
+        "loader_stages_reached": [
+          "xgame_runtime_initialize",
+          "package_mount",
+          "first_d3d12_call",
+          "first_audio_call"
+        ],
+        "loader_stages_not_reached": []
+      },
+      {
+        "name": "missing-content",
+        "content": "missing",
+        "expected_failure": {
+          "stage": "resource_read",
+          "name": "mounted resource",
+          "code": "0x00000002",
+          "module": "content",
+          "symbol": "fixture/marker.bin"
+        },
+        "failure_call": {
+          "module": "XGameRuntime.dll",
+          "symbol": "XPackageGetMountPath"
+        },
+        "stages_reached": [
+          "runtime_init",
+          "content_mount",
+          "resource_read",
+          "teardown"
+        ],
+        "stages_not_reached": [
+          "memory_alloc",
+          "gpu_alloc",
+          "jobs",
+          "input",
+          "audio_voice",
+          "d3d12_submit",
+          "frame_marker"
+        ],
+        "frame_marker": 0,
+        "min_checks": 8,
+        "loader_stages_reached": [
+          "xgame_runtime_initialize",
+          "package_mount"
+        ],
+        "loader_stages_not_reached": [
+          "first_d3d12_call",
+          "first_audio_call"
+        ]
+      },
+      {
+        "name": "no-device",
+        "content": "present",
+        "expected_failure": {
+          "stage": "gpu_alloc",
+          "name": "GPU-visible XMemAlloc",
+          "code": "0x0000000A",
+          "module": "xmem.dll",
+          "symbol": "XMemAlloc"
+        },
+        "failure_call": {
+          "module": "boothost.dll",
+          "symbol": "gdkhost_xmem_alloc_ex"
+        },
+        "stages_reached": [
+          "runtime_init",
+          "content_mount",
+          "resource_read",
+          "memory_alloc",
+          "gpu_alloc",
+          "teardown"
+        ],
+        "stages_not_reached": [
+          "jobs",
+          "input",
+          "audio_voice",
+          "d3d12_submit",
+          "frame_marker"
+        ],
+        "frame_marker": 0,
+        "min_checks": 12,
+        "loader_stages_reached": [
+          "xgame_runtime_initialize",
+          "package_mount"
+        ],
+        "loader_stages_not_reached": [
+          "first_d3d12_call",
+          "first_audio_call"
+        ]
+      },
+      {
+        "name": "fail-after-gpu",
+        "content": "present",
+        "expected_failure": {
+          "stage": "d3d12_submit",
+          "name": "injected device failure",
+          "code": "0x887A0005",
+          "module": "d3d12.dll",
+          "symbol": "D3D12CommandQueue::ExecuteCommandLists"
+        },
+        "stages_reached": [
+          "runtime_init",
+          "content_mount",
+          "resource_read",
+          "memory_alloc",
+          "gpu_alloc",
+          "jobs",
+          "input",
+          "audio_voice",
+          "d3d12_submit",
+          "teardown"
+        ],
+        "stages_not_reached": [
+          "frame_marker"
+        ],
+        "frame_marker": 0,
+        "min_checks": 22,
+        "loader_stages_reached": [
+          "xgame_runtime_initialize",
+          "package_mount",
+          "first_audio_call"
+        ],
+        "loader_stages_not_reached": [
+          "first_d3d12_call"
+        ]
+      },
+      {
+        "name": "no-audio",
+        "content": "present",
+        "expected_failure": {
+          "stage": "audio_voice",
+          "name": "XAudio2Create",
+          "code": "0x80004001",
+          "module": "XAudio2_9.dll",
+          "symbol": "#1"
+        },
+        "stages_reached": [
+          "runtime_init",
+          "content_mount",
+          "resource_read",
+          "memory_alloc",
+          "gpu_alloc",
+          "jobs",
+          "input",
+          "audio_voice",
+          "teardown"
+        ],
+        "stages_not_reached": [
+          "d3d12_submit",
+          "frame_marker"
+        ],
+        "frame_marker": 0,
+        "min_checks": 19,
+        "loader_stages_reached": [
+          "xgame_runtime_initialize",
+          "package_mount"
+        ],
+        "loader_stages_not_reached": [
+          "first_d3d12_call",
+          "first_audio_call"
+        ]
+      }
+    ]
+  }
+}

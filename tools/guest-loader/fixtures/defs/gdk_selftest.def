@@ -1,0 +1,3 @@
+LIBRARY gdk-selftest.dll
+EXPORTS
+  AbiGateProbe

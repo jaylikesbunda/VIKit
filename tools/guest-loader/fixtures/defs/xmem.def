@@ -1,0 +1,5 @@
+LIBRARY xmem.dll
+EXPORTS
+  XMemAlloc
+  XMemFree
+  XMemVirtualQuery
