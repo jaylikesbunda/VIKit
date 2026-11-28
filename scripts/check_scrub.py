@@ -35,9 +35,12 @@ BINARY_SUFFIXES = {
     ".pyc", ".pyo", ".zip", ".7z", ".rar",
 }
 TEXT_SUFFIXES = {
-    ".py", ".md", ".txt", ".cmd", ".bat", ".ps1", ".sh", ".json", ".toml",
+    ".rs", ".lock", ".py", ".md", ".txt", ".cmd", ".bat", ".ps1", ".sh", ".json", ".toml",
     ".yml", ".yaml", ".cfg", ".ini", ".c", ".cc", ".cpp", ".h", ".hpp",
     ".hlsl", ".js", ".html", ".css", ".svg", ".cff", ".csv", "", ".gitignore",
+}
+ALLOWED_BINARIES = {
+    "core/crates/victory-formats/src/bcpack-tables.bin",
 }
 FORBIDDEN_PATTERNS = [
     (re.compile(r"(?i)(?<![A-Za-z0-9])I:[\\/]"), "absolute workspace path"),
@@ -63,8 +66,9 @@ def main() -> int:
         dirnames[:] = [d for d in dirnames if d != ".git"]
         rel_dir = Path(dirpath).relative_to(root)
         for d in list(dirnames):
-            if d in FORBIDDEN_DIRS:
-                bad.append(((rel_dir / d).as_posix(), "forbidden directory"))
+            rel_sub = (rel_dir / d).as_posix()
+            if d in FORBIDDEN_DIRS and rel_sub != "core/crates/victory-hle/src/modules/audio":
+                bad.append((rel_sub, "forbidden directory"))
                 dirnames.remove(d)
         for fn in filenames:
             p = Path(dirpath) / fn
@@ -73,7 +77,7 @@ def main() -> int:
             if fn in FORBIDDEN_FILES or fn.lower().startswith("handoff-"):
                 bad.append((rel, "internal handoff/review doc"))
                 continue
-            if p.suffix.lower() in BINARY_SUFFIXES:
+            if p.suffix.lower() in BINARY_SUFFIXES and rel not in ALLOWED_BINARIES:
                 bad.append((rel, "binary/media/dump file"))
                 continue
             if fn in SKIP_NAMES or p.suffix.lower() not in TEXT_SUFFIXES:

@@ -10,6 +10,32 @@
 
 ## Build
 
+### 1. Rust Runtime Core (`core/`, recommended)
+
+Requires the Rust toolchain (`cargo`, `rustc`) on `PATH`:
+
+```powershell
+cargo build --manifest-path core\Cargo.toml --release --locked -p victory
+```
+
+Launch any Xbox Series executable (or package folder) with automatic hardware profile selection:
+
+```powershell
+.\scripts\play-vikit.ps1 -Exe "D:\MyPackage\title.exe" -AutoProfile
+```
+
+Key VIKit memory-placement & VRAM switches (all optional, set via `-More @{...}` or environment):
+- `VIKIT_PLACE_T1=1` — guarded `GPU_UPLOAD` BAR placement for large write-combined buffers
+- `VIKIT_XMEM_DIRECT_BAR=1` — experimental direct `GPU_UPLOAD` BAR backing in `XMemVirtualAlloc`
+- `VIKIT_P4_POOL_SPLIT=1` (default ON) — size-classed 4 MiB / 32 MiB VRAM texture pools
+- `VIKIT_UNPIN_UNMAPPED=1` (default ON) — retire unmapped bindless texture slots from VRAM
+- `VIKIT_TILES_RECLAIM=1` (default ON) — unmap dropped mip tiles in `tiles.rs`
+- `VIKIT_UMA_INPLACE=1` (default ON on `CacheCoherentUMA` APUs/handhelds) — zero-copy unified memory
+- `VICTORY_BUFFERS_AHEAD=4096` (default) — background 64 KiB buffer pre-allocation
+- `VICTORY_VRAM_BUDGET_MB=<n>` — explicit VRAM budget cap in MiB
+
+### 2. C/C++ Loader & Diagnostic Proxy (`tools/`)
+
 From the repository root:
 
 ```powershell

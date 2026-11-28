@@ -23,6 +23,39 @@ Provenance notes carrying the notice text:
 `tools/gdk-host/docs/abi-promotion.md`,
 `tools/devicex-proxy/LICENSES/PROVENANCE.md`.
 
+## 1b. Vendorized GPL-3.0-or-later Runtime Core (`core/`)
+
+`core/` is a vendorized GPL-3.0-or-later Rust workspace derived from the
+[VIctory](https://github.com/Marvisak/VIctory) Xbox Series compatibility runtime
+and its GPL-3.0-or-later community forks:
+
+| Upstream project | License | What is integrated |
+|---|---|---|
+| **VIctory** ([Marvisak/VIctory](https://github.com/Marvisak/VIctory)) | GPL-3.0-or-later | Base `victory`, `victory-gpu`, `victory-hle`, `victory-loader`, `victory-shader`, `victory-formats` workspace (including open-source `bcpack-tables.bin` decoding tables) |
+| **foxhound** ([readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound), commits `454ffea` & `9f8838b`) | GPL-3.0-or-later | NVIDIA-tuned D3D12 translation core (`victory-gpu`, `victory-hle`, `victory-shader`, `victory-formats`), `ahead.rs` background 64 KiB buffer pool, `VICTORY_VRAM_BUDGET_MB`, `VICTORY_SAMPLER_ORDER` (`pipeline/samplers.rs`), `VICTORY_LDS_LOOP_ATOMICS` & `VICTORY_LDS_BOUNDS` (`emit/lower.rs`), `VICTORY_PLACED_READS` (`card_steps.rs`), folder-path executable detection, and diagnostics-only `PLACED_RAW` gating |
+| **VIctory-NVIDIA-RT** ([Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT)) | GPL-3.0-or-later | Pipelines from precompiled pieces, device methods `0x1c8` / `0x218` (`VICTORY_PIPELINE_PIECES`; `pipeline/pieces.rs`, `victory-shader` `native/pieces.rs`, `emit/lower.rs`, `native.rs`, `dxbc.rs`, `io.rs`, `resource.rs`, `root.rs`, `pipeline/known.rs`, `Shader::is` matching; commits `cb33680`, `8823e15`, `0fae809`, `9449ec9`, `89bfaf0`, `c6a4b60`, and the pieces parts of `e994b90`). Ray-tracing structure builder interposer and its GPU side (`VICTORY_RT_NATIVE`; `victory-hle` `bvh_builder.rs`, `memory.rs` structure extents and copies, builder pipelines made ahead on workers in `pipeline.rs` / `pipeline/make.rs`, `draw.rs` timing, `VICTORY_PIPELINE_DUMP` in `device.rs`; commits `685f4c0` (ray-tracing parts only), `d0c074b`, `fa9c489`, `67d9598`). Display, aspect, frame-rate and interface-composite changes of those commits are not included |
+| **VIctory-NVIDIA** ([trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)) / **victory-8gb** (CuteBooty) / **fxceless/victory-fork** / **VIctory-Belobug-AMD** | GPL-3.0-or-later | Targeted fixes: BC7 rotation bits only in modes 4 & 5 (`bcpack.rs`, fxceless), violet/magenta probe filter (`ambient.rs`, Ahyildiz/Belobug), dynamic descriptor heap identity (`NEXT_ID`, fxceless#1324), raw buffer view clamping (`VICTORY_RAW_VIEW_CLAMP`, lichenlang89 / fxceless#1266), `VICTORY_THREAD_TICKET` 2-D compute wave group counter (`854f57f` / `2dc3df1`, regiumlepidi / Vice-Tay `c125c0c`) |
+
+The sampler-table portions of VIctory-NVIDIA-RT commit
+`42c41ef` are adapted in `victory-gpu/src/pipeline/host.rs`,
+`pipeline/library.rs`, `draw.rs`, and `descriptor/host.rs`.
+`VICTORY_PIPELINE_SAMPLER_TABLE` replaces static samplers with per-stage
+descriptor tables so those pipelines can use the host pipeline library.
+
+**VIKit modifications to `core/` (2026, GPL-3.0-or-later §5(a) notice):**
+- Dynamic depth bias (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` + `RSSetDepthBias`)
+- Tiered XMem placement policy engine (`vikit_placement.rs`, `vikit_regions.rs`, `placement.json`) with T0 write-watch skip, guarded T1 `GPU_UPLOAD` BAR, T3 coherent in-place heaps, `DEFAULT`-heap no-back guard, selective copy-back promotion, and `CacheCoherentUMA` auto-detection
+- Direct `GPU_UPLOAD` BAR `XMemVirtualAlloc` support (`vikit_bar.rs`)
+- Console-exact VRAM management: size-classed 4 MiB / 32 MiB texture pools with best-fit block packing (`pool.rs` with `is_pooled` barrier guard), unmapped bindless slot retirement (`descriptor/host.rs` + `watch.rs`), dynamic `tiles.rs` mip-tile unmapping, `D3D12_RESOURCE_DESC1` SFS probe, and lossless RAM working-set release
+- Content-hashed pipeline warm cache (`VIKIT_WARM_BY_CONTENT` in `shader_cache.rs`, `pipeline/known.rs`, `apps/victory/src/warm.rs`) so translator edits only re-warm pipelines whose translated DXIL changed
+- Title-neutral framing and generic `-Exe` / `VIKIT_GAME_EXE` / `VICTORY_GAME_DIR` launcher (`scripts/play-vikit.ps1`)
+- Render-target reserve settle floor (`resource.rs` `settled_floor`, `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLED_MB`): the texture queue's reserve for render targets is released once targets settle at a third of the reserve rather than half, so lower-resolution sessions no longer keep it for the whole run
+- Console-native texture release (`resource.rs` `let_go_unmapped`, `watch.rs`, `VIKIT_RELEASE_ON_UNMAP=1`): host copies of placed textures are let go when the title unmaps their memory, using the idle sweep's own safety test
+- Render-target title-memory overlap census (`vikit_rt_alias.rs`, `VIKIT_RT_CENSUS`) measuring how much host VRAM aliasing targets as the title aliases them could recover
+- DirectStorage BCPack / zlib decode-time counters (`victory-hle` `dstorage.rs`)
+- Shader translation for addresses with two computed terms and additional scalar and vector instructions (`victory-shader` `resource.rs`, `emit/lower.rs`)
+- Same-page BVH node reads (`VICTORY_BVH_SAME_PAGE`, `emit/intersect.rs`) and an opt-in title-memory aperture (`VICTORY_BVH_APERTURE`) using reserved D3D12 buffer windows, mapped arena pages, and directory fallback, with mapping counters and a hardware probe
+
 ## 2. MIT / Permissive Components
 
 | Component | Files | Upstream license | Status |

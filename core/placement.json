@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "description": "Generic Xbox Series XMem attribute-prior placement policy for VIKit (no title-specific RVAs).",
+  "rules": [
+    {"protect": "0x4",     "flags": "*", "caller_rva": "*", "tier": "T0", "min_kb": 0},
+    {"protect": "0x801",   "flags": "*", "caller_rva": "*", "tier": "R",  "min_kb": 0},
+    {"protect": "0x2404",  "flags": "*", "caller_rva": "*", "tier": "T1", "min_kb": 1024},
+    {"protect": "0x22004", "flags": "*", "caller_rva": "*", "tier": "T3", "min_kb": 0},
+    {"protect": "0x2004",  "flags": "*", "caller_rva": "*", "tier": "T2", "min_kb": 0}
+  ]
+}

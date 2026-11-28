@@ -51,9 +51,12 @@ LOCAL = [
     (re.compile(r"(?i)Co-authored-by:.*(?:Claude|Gemini|Antigravity|Devin|OpenAI|Anthropic)"),
      "AI co-author trailer"),
 ]
-TEXT = {".py", ".md", ".txt", ".cmd", ".bat", ".ps1", ".json", ".toml",
+TEXT = {".rs", ".lock", ".py", ".md", ".txt", ".cmd", ".bat", ".ps1", ".json", ".toml",
         ".yml", ".c", ".cpp", ".h", ".hpp", ".hlsl", ".js", ".html", ".css",
         ".svg", ".gitignore", ""}
+ALLOWED_BINARIES = {
+    "core/crates/victory-formats/src/bcpack-tables.bin",
+}
 SELF = Path(__file__).name
 DECODER_LOCAL_TABLES = {"opcodes.py", "opcodes-gfx1013.json"}
 # Licence material and GPL notices are allowed to contain GPL text.
@@ -84,6 +87,8 @@ def gpl_allowed(p: Path) -> bool:
         return True
     if any(part.lower() in LICENSE_DIRS for part in p.parts[:-1]):
         return True
+    if p.parts and p.parts[0] == "core":
+        return True
     return p.as_posix() in GPL_ADAPTED
 
 
@@ -105,11 +110,11 @@ def walk_files() -> list[Path]:
 def problems(p: Path) -> str | None:
     if p.parts[:2] == ("tools", "shader-decode") and p.name in DECODER_LOCAL_TABLES:
         return "game-corpus-derived decoder table"
-    if any(part in FORBIDDEN_DIRS for part in p.parts[:-1]):
+    if any(part in FORBIDDEN_DIRS for part in p.parts[:-1]) and not p.as_posix().startswith("core/crates/victory-hle/src/modules/audio/"):
         return "forbidden directory"
     if any(part == ".git" or part.startswith(".backup") for part in p.parts[:-1]):
         return "nested repo / backup"
-    if p.suffix.lower() in FORBIDDEN_SUFFIXES:
+    if p.suffix.lower() in FORBIDDEN_SUFFIXES and p.as_posix() not in ALLOWED_BINARIES:
         return "binary, media or dump data"
     if p.stat().st_size > MAX_BYTES:
         return "larger than %d KB" % (MAX_BYTES // 1024)

@@ -24,6 +24,8 @@ launcher/settings.json
 *.dxil
 *.dxbc
 *.bin
+# BCPack decoding tables, compiled into the runtime (open source, see LICENSES/PROVENANCE.md)
+!core/crates/victory-formats/src/bcpack-tables.bin
 *.dat
 *.rpf
 *.ttpf
@@ -46,3 +48,17 @@ launcher/settings.json
 .idea/
 Thumbs.db
 .DS_Store
+
+# Launcher local dependencies and generated build output
+launcher/node_modules/
+launcher/dist/
+launcher/src-tauri/target/
+core/target/
+*.jpeg
+*.gif
+*.zip
+*.7z
+*.log
+*.jsonl
+*.tsv
+*.sqlite
