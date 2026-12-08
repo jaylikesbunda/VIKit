@@ -140,7 +140,7 @@ function mockGame(id: string, title: string, addedDaysAgo: number, playedAgo: nu
 const mockJob: JobSnapshot = {
   id: 'preview-job', gameId: 'preview-3', gameTitle: 'Demo Scene', kind: 'shaders', status: 'running', phase: 'Translating shaders',
   command: 'victory shaders', createdAt: Math.floor(Date.now() / 1000) - 120, startedAt: Math.floor(Date.now() / 1000) - 120, endedAt: null,
-  progress: { current: 18000, total: 42000, percent: 42.8, speedPerSecond: 310, etaSeconds: 78 }, exitCode: null, error: null,
+  progress: { current: 18000, total: 42000, percent: 42.8, speedPerSecond: 310, etaSeconds: 78, compiled: 18000, cached: 0, aliased: 0, failed: 0 }, exitCode: null, error: null,
   logTail: ['1000 shaders in the cache, 3 s', '18000 shaders in the cache, 58 s'],
 };
 
