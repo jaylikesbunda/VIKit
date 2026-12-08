@@ -97,6 +97,8 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 mod meshreport;
+/// The VIKit in-game menu's post-present pass (`LARP_MENU=1`).
+mod menu;
 pub mod object;
 pub mod overlay;
 pub mod pipeline;

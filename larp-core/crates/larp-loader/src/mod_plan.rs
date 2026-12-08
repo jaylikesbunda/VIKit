@@ -6,7 +6,8 @@
 //! named by detour rows through the documented ABI.
 //!
 //! Ported from `core/crates/victory-loader/src/listed_hooks/mod_plan.rs`; the
-//! menu-page ABI is left out (the host services table carries a null menu).
+//! menu-page ABI is carried by the same `v1` `MenuServices` table as the
+//! legacy runtime and is inert unless `LARP_MENU=1` (or `VICTORY_MENU=1`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, OsStr};
@@ -454,9 +455,167 @@ struct HostServices {
     image_size: u64,
     log: unsafe extern "system" fn(u32, *const u8, usize),
     setting: unsafe extern "system" fn(*const i8, *const i8, *mut i8, u32, *mut u32) -> i32,
-    /// No menu pages in this port.
-    menu: *const core::ffi::c_void,
+    /// The `v1` menu page/services table (`vikit_mod_abi.h`). Present even
+    /// with the menu off: its functions refuse while `LARP_MENU` is unset, as
+    /// the legacy runtime does.
+    menu: *const MenuV1,
 }
+
+/// `VikitModMenuItemV1`, byte for byte from `vikit_mod_abi.h`.
+#[repr(C)]
+struct MenuItemV1 {
+    struct_size: u32,
+    item_type: u32,
+    id: *const i8,
+    label: *const i8,
+    min: i64,
+    max: i64,
+    step: i64,
+    min_float: f64,
+    max_float: f64,
+    step_float: f64,
+    choices: *const *const i8,
+    choice_count: u32,
+    value: i64,
+    flags: u32,
+    submenu: *const i8,
+    on_action: Option<unsafe extern "C-unwind" fn(*mut core::ffi::c_void)>,
+    on_change: Option<unsafe extern "C-unwind" fn(*mut core::ffi::c_void, i64)>,
+    on_change_float: Option<unsafe extern "C-unwind" fn(*mut core::ffi::c_void, f64)>,
+    user: *mut core::ffi::c_void,
+}
+
+/// `VikitModMenuItemStateV1`, byte for byte from `vikit_mod_abi.h`.
+#[repr(C)]
+struct MenuItemStateV1 {
+    struct_size: u32,
+    flags: u32,
+    value: i64,
+    enabled: u32,
+    reserved: u32,
+}
+
+/// `VikitModMenuV1`, the `v1` menu host table.
+#[repr(C)]
+struct MenuV1 {
+    struct_size: u32,
+    abi_version: u32,
+    add_page: unsafe extern "system" fn(*const i8, *const i8, *const i8) -> i32,
+    add_item: unsafe extern "system" fn(*const i8, *const i8, *const MenuItemV1) -> i32,
+    set_item_state: unsafe extern "system" fn(*const i8, *const i8, *const MenuItemStateV1) -> i32,
+    pump: unsafe extern "system" fn() -> i32,
+}
+
+unsafe extern "system" fn menu_add_page(
+    mod_id: *const i8,
+    page_id: *const i8,
+    title: *const i8,
+) -> i32 {
+    let (Some(mod_id), Some(page_id), Some(title)) = (
+        c_string(mod_id),
+        c_string(page_id),
+        c_string(title),
+    ) else {
+        return larp_core::menu::INVALID_ARGUMENT;
+    };
+    larp_core::menu::add_page(&mod_id, &page_id, &title)
+}
+
+unsafe extern "system" fn menu_add_item(
+    mod_id: *const i8,
+    page_id: *const i8,
+    item: *const MenuItemV1,
+) -> i32 {
+    if item.is_null() {
+        return larp_core::menu::INVALID_ARGUMENT;
+    }
+    let (Some(mod_id), Some(page_id)) = (c_string(mod_id), c_string(page_id)) else {
+        return larp_core::menu::INVALID_ARGUMENT;
+    };
+    // SAFETY: the ABI promises a struct of at least struct_size bytes during
+    // the call.
+    let item = unsafe { &*item };
+    if item.struct_size < size_of::<MenuItemV1>() as u32 || item.flags & !1 != 0 {
+        return larp_core::menu::INVALID_ARGUMENT;
+    }
+    let (Some(id), Some(label)) = (c_string(item.id), c_string(item.label)) else {
+        return larp_core::menu::INVALID_ARGUMENT;
+    };
+    let submenu = c_string(item.submenu);
+    let mut choices = Vec::new();
+    if !item.choices.is_null() {
+        for i in 0..item.choice_count as usize {
+            // SAFETY: the ABI promises that many entries.
+            let choice = unsafe { *item.choices.add(i) };
+            if let Some(text) = c_string(choice) {
+                choices.push(text);
+            }
+        }
+    }
+    let def = larp_core::menu::ItemDef {
+        id,
+        label,
+        kind: item.item_type,
+        min: item.min,
+        max: item.max,
+        step: item.step,
+        fmin: item.min_float,
+        fmax: item.max_float,
+        fstep: item.step_float,
+        choices,
+        value: item.value,
+        enabled: item.flags & 1 != 0,
+        submenu,
+        callbacks: larp_core::menu::Callbacks {
+            action: item.on_action,
+            change: item.on_change,
+            change_float: item.on_change_float,
+            user: item.user as usize,
+        },
+    };
+    larp_core::menu::add_item(&mod_id, &page_id, def)
+}
+
+unsafe extern "system" fn menu_set_item_state(
+    mod_id: *const i8,
+    item_id: *const i8,
+    state: *const MenuItemStateV1,
+) -> i32 {
+    if state.is_null() {
+        return larp_core::menu::INVALID_ARGUMENT;
+    }
+    let (Some(mod_id), Some(item_id)) = (c_string(mod_id), c_string(item_id)) else {
+        return larp_core::menu::INVALID_ARGUMENT;
+    };
+    // SAFETY: the ABI promises a struct of at least struct_size bytes.
+    let state = unsafe { &*state };
+    if state.struct_size < size_of::<MenuItemStateV1>() as u32 {
+        return larp_core::menu::INVALID_ARGUMENT;
+    }
+    larp_core::menu::set_item_state(
+        &mod_id,
+        &item_id,
+        state.value,
+        state.enabled != 0,
+        state.flags & 1 != 0,
+    )
+}
+
+unsafe extern "system" fn menu_pump() -> i32 {
+    // A mod with a script tick calls this from that tick.
+    larp_core::menu::note_tick();
+    larp_core::menu::pump();
+    larp_core::menu::OK
+}
+
+static MENU_V1: MenuV1 = MenuV1 {
+    struct_size: size_of::<MenuV1>() as u32,
+    abi_version: 1,
+    add_page: menu_add_page,
+    add_item: menu_add_item,
+    set_item_state: menu_set_item_state,
+    pump: menu_pump,
+};
 
 #[repr(C)]
 struct PluginInfo {
@@ -819,7 +978,7 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
         image_size: size as u64,
         log: service_log,
         setting: service_setting,
-        menu: std::ptr::null(),
+        menu: &MENU_V1,
     };
     for (index, module) in modules.into_iter().enumerate() {
         // SAFETY: export lookup on a module kept loaded for the process.
@@ -892,5 +1051,42 @@ mod tests {
     #[test]
     fn crc32_matches_standard_vector() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn menu_abi_v1_layout_and_table_match_headers() {
+        // `vikit_mod_abi.h` v1 layouts.
+        assert_eq!(size_of::<HostServices>(), 48);
+        assert_eq!(std::mem::offset_of!(HostServices, menu), 40);
+        assert_eq!(size_of::<MenuV1>(), 40);
+        assert_eq!(size_of::<MenuItemV1>(), 144);
+        assert_eq!(size_of::<MenuItemStateV1>(), 24);
+        assert_eq!(std::mem::offset_of!(MenuItemV1, submenu), 104);
+        assert_eq!(std::mem::offset_of!(MenuItemV1, user), 136);
+        assert_eq!(MENU_V1.struct_size, 40);
+        assert_eq!(MENU_V1.abi_version, 1);
+        assert!(MENU_V1.add_page as usize != 0);
+        assert!(MENU_V1.add_item as usize != 0);
+        assert!(MENU_V1.set_item_state as usize != 0);
+        assert!(MENU_V1.pump as usize != 0);
+    }
+
+    #[test]
+    fn menu_abi_refuses_null_pointers() {
+        // SAFETY: the table's contract is checked before any dereference.
+        unsafe {
+            assert_eq!(
+                menu_add_page(std::ptr::null(), std::ptr::null(), std::ptr::null()),
+                larp_core::menu::INVALID_ARGUMENT
+            );
+            assert_eq!(
+                menu_add_item(std::ptr::null(), std::ptr::null(), std::ptr::null()),
+                larp_core::menu::INVALID_ARGUMENT
+            );
+            assert_eq!(
+                menu_set_item_state(std::ptr::null(), std::ptr::null(), std::ptr::null()),
+                larp_core::menu::INVALID_ARGUMENT
+            );
+        }
     }
 }

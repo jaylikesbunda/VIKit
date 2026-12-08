@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod menu_input;
 mod script;
 mod sdl;
 mod stats;
@@ -254,7 +255,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const KEYS: [u8; 2] = [0x76, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
+    let taken = [!larp_core::menu::enabled(), larp_gpu::passrec::on()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
@@ -640,6 +641,10 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let (mut pads, mut keys) = (pads, keys);
+        // The VIKit in-game menu first: while it is open it takes the keys
+        // and gives the title neutral state, so F9/F10 never act on it.
+        menu_input::intercept(&mut pads, &mut keys);
         let (mut pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
         if let Some(Some(pad)) = pads.first_mut() {
             crate::benchfly::pad_hold(&mut pad.buttons, &mut pad.left_y, A);

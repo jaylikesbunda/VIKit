@@ -1013,6 +1013,11 @@ fn build_larp_environment(
     for (key, value) in &settings.env_overrides {
         env.insert(key.clone(), value.clone());
     }
+    // VIKit's in-game menu (`larp-core::menu`, the `v1` mod menu ABI). The
+    // legacy runtime is toggled with `VICTORY_MENU`, above.
+    if game.menu_override.unwrap_or(settings.menu) {
+        env.insert("LARP_MENU".into(), "1".into());
+    }
     if let Some(profile) = runtime_profile {
         for (key, value) in &profile.env_overrides {
             env.insert(key.clone(), value.clone());
@@ -1897,6 +1902,29 @@ mod tests {
         assert_eq!(defaults.env["LARP_SDL_RUMBLE"], "0");
         assert_eq!(defaults.env["LARP_WARM"], "used");
         assert_eq!(defaults.env["LARP_DSTORAGE_CACHE_GB"], "64");
+    }
+
+    #[test]
+    fn larp_menu_toggle_sets_larp_menu_and_respects_per_game_overrides() {
+        let defaults = larp_plan(&GlobalSettings::default(), &game(), &nvidia());
+        assert!(!defaults.env.contains_key("LARP_MENU"));
+
+        let settings = GlobalSettings {
+            menu: true,
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        assert_eq!(plan.env["LARP_MENU"], "1");
+
+        let mut off = game();
+        off.menu_override = Some(false);
+        let plan = larp_plan(&settings, &off, &nvidia());
+        assert!(!plan.env.contains_key("LARP_MENU"));
+
+        let mut on = game();
+        on.menu_override = Some(true);
+        let plan = larp_plan(&GlobalSettings::default(), &on, &nvidia());
+        assert_eq!(plan.env["LARP_MENU"], "1");
     }
 
     #[test]

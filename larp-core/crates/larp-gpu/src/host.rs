@@ -13926,13 +13926,19 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // The VIKit in-game menu over the frame, if open; it leaves the
+            // buffer in the present state when it draws.
+            let menu = larp_core::menu::is_open()
+                && crate::menu::draw(self, list, &back, (width, height), format, frame as usize);
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            if !menu {
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

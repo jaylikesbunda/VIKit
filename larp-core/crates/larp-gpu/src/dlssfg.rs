@@ -1029,6 +1029,7 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        let sent = self.sent as usize;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1060,6 +1061,14 @@ impl Presenting {
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                }
+                // The VIKit in-game menu over the picture, if open; it leaves
+                // the buffer in the present state when it draws.
+                if larp_core::menu::is_open() {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if crate::menu::draw(host, list, &back, (size[0], size[1]), format, sent) {
+                        state = D3D12_RESOURCE_STATE_PRESENT;
+                    }
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
                 crate::host::presentq::handed(state);

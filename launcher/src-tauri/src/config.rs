@@ -340,7 +340,8 @@ pub struct GlobalSettings {
     pub dlss_mode: DlssMode,
     #[serde(default)]
     pub frame_gen: bool,
-    /// Show VIKit's in-game menu (`VICTORY_MENU=1`). Off by default.
+    /// Show VIKit's in-game menu (`LARP_MENU=1` on the larp runtime,
+    /// `VICTORY_MENU=1` on the legacy runtime). Off by default.
     #[serde(default)]
     pub menu: bool,
     #[serde(default)]
