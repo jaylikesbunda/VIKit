@@ -2679,10 +2679,14 @@ pub fn prepare_launch_mods(
         plan.notes
             .push("vanilla launch: bypassing VIper, ScriptHook, and proxy staging".into());
         let snapshot = inspect_game_mods(config_dir, settings, game);
-        if !load_archive_state(&game.game_dir).applied.is_empty() || snapshot.has_untracked_archive_patches {
+        if !load_archive_state(&game.game_dir).applied.is_empty()
+            || snapshot.has_untracked_archive_patches
+        {
             plan.warnings.push("Play without mods cannot undo archive edits already present on disk; restore them in Mods for an unmodified game.".into());
         }
-        if runtime_path.parent().is_some_and(|p| p.join("dxgi.dll").is_file())
+        if runtime_path
+            .parent()
+            .is_some_and(|p| p.join("dxgi.dll").is_file())
             || game.game_dir.join("dxgi.dll").is_file()
         {
             plan.warnings.push("Play without mods cannot bypass a proxy DLL already present on disk; remove or disable it for an unmodified launch.".into());

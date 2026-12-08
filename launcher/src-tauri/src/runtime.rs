@@ -138,8 +138,7 @@ pub fn ensure_embedded_title_pack(exe_sha256: &str) -> Result<PathBuf, String> {
             ));
         }
         let root = pack_root();
-        std::fs::create_dir_all(&root)
-            .map_err(|e| format!("creating {}: {e}", root.display()))?;
+        std::fs::create_dir_all(&root).map_err(|e| format!("creating {}: {e}", root.display()))?;
         let final_dir = root.join(&manifest.pack_digest);
         if verify_pack_dir(&final_dir, &manifest).is_ok() {
             return Ok(final_dir);
@@ -212,7 +211,10 @@ fn verify_pack_dir(dir: &Path, manifest: &EmbeddedPackManifest) -> Result<(), St
         "pipeline-recipes/manifest.json",
     ] {
         if !dir.join(required).exists() {
-            return Err(format!("Title Pack {} is missing {required}", dir.display()));
+            return Err(format!(
+                "Title Pack {} is missing {required}",
+                dir.display()
+            ));
         }
     }
     Ok(())
@@ -249,7 +251,9 @@ fn extract_pack_bundle(bytes: &[u8], dir: &Path) -> Result<(), String> {
         let data = &bytes[at..at + data_len];
         at += data_len;
         if name.starts_with('/')
-            || name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            || name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
             || name.contains(':')
         {
             return Err(format!("embedded Title Pack names an unsafe path: {name}"));
@@ -324,13 +328,19 @@ pub fn ensure_embedded_notices(dir: &Path) -> Result<PathBuf, String> {
     #[cfg(vikit_embedded_notices)]
     {
         let dest = dir.join("notices");
-        if dest.is_dir() && std::fs::read_to_string(dir.join("notices.sha256")).is_ok_and(|t| t.trim() == EMBEDDED_NOTICES_HASH) {
+        if dest.is_dir()
+            && std::fs::read_to_string(dir.join("notices.sha256"))
+                .is_ok_and(|t| t.trim() == EMBEDDED_NOTICES_HASH)
+        {
             return Ok(dest);
         }
         std::fs::create_dir_all(&dest).map_err(|e| format!("creating {}: {e}", dest.display()))?;
         extract_flat_bundle(EMBEDDED_NOTICES, b"LARPNT01", &dest)?;
-        std::fs::write(dir.join("notices.sha256"), format!("{EMBEDDED_NOTICES_HASH}\n"))
-            .map_err(|e| format!("writing notices stamp: {e}"))?;
+        std::fs::write(
+            dir.join("notices.sha256"),
+            format!("{EMBEDDED_NOTICES_HASH}\n"),
+        )
+        .map_err(|e| format!("writing notices stamp: {e}"))?;
         Ok(dest)
     }
     #[cfg(not(vikit_embedded_notices))]
@@ -370,7 +380,9 @@ fn extract_flat_bundle(bytes: &[u8], magic: &[u8; 8], dir: &Path) -> Result<(), 
         let data = &bytes[at..at + data_len];
         at += data_len;
         if name.starts_with('/')
-            || name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            || name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
             || name.contains(':')
         {
             return Err(format!("embedded bundle names an unsafe path: {name}"));
@@ -482,8 +494,11 @@ fn extract_embedded_to(dir: &Path, hash: &str, bytes: &[u8]) -> Result<PathBuf, 
     let name = format!("{stem}-{hash}.exe");
     let dest = dir.join(&name);
     let verified = |path: &Path| {
-        path.metadata().map(|m| m.is_file() && m.len() == bytes.len() as u64).unwrap_or(false)
-            && crate::sha256::sha256_file(path).is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+        path.metadata()
+            .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+            .unwrap_or(false)
+            && crate::sha256::sha256_file(path)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
     };
     let already_ok = verified(&dest);
     if !already_ok {
@@ -593,8 +608,11 @@ fn extract_embedded_named(
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let dest = dir.join(name);
     let verified = |path: &Path| {
-        path.metadata().map(|m| m.is_file() && m.len() == bytes.len() as u64).unwrap_or(false)
-            && crate::sha256::sha256_file(path).is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
+        path.metadata()
+            .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+            .unwrap_or(false)
+            && crate::sha256::sha256_file(path)
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(hash))
     };
     if !verified(&dest) {
         let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
@@ -1322,6 +1340,12 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn digest(bytes: &[u8]) -> String {
+        let mut hash = crate::sha256::Sha256::new();
+        hash.update(bytes);
+        hash.finalize_hex()
+    }
+
     #[test]
     fn first_existing_ancestor_walks_up() {
         let root = std::env::temp_dir().join(format!("vikit-launcher-test-{}", std::process::id()));
@@ -1335,14 +1359,17 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("vikit-launcher-embed-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let old = extract_embedded_to(&root, "0000000000000001", b"old-runtime").unwrap();
+        let old_hash = digest(b"old-runtime");
+        let new_hash = digest(b"new-runtime-bytes");
+        let old = extract_embedded_to(&root, &old_hash, b"old-runtime").unwrap();
         assert!(old.is_file());
-        let newer = extract_embedded_to(&root, "0000000000000002", b"new-runtime-bytes").unwrap();
+        let newer = extract_embedded_to(&root, &new_hash, b"new-runtime-bytes").unwrap();
         assert!(newer.is_file());
         assert_eq!(std::fs::read(&newer).unwrap(), b"new-runtime-bytes");
         assert!(!old.exists(), "stale embedded runtime should be pruned");
-        let reused = extract_embedded_to(&root, "0000000000000002", b"new-runtime-bytes").unwrap();
+        let reused = extract_embedded_to(&root, &new_hash, b"new-runtime-bytes").unwrap();
         assert_eq!(reused, newer);
+        assert!(extract_embedded_to(&root, &"0".repeat(64), b"bad-hash").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1364,7 +1391,9 @@ mod tests {
         let interrupted = dir.join("D3D12Core.dll.999.tmp");
         std::fs::write(&interrupted, b"partial").unwrap();
 
-        let first = extract_embedded_named(&dir, "D3D12Core.dll", "h1", b"core-v1").unwrap();
+        let first_hash = digest(b"core-v1");
+        let new_hash = digest(b"core-v2-longer");
+        let first = extract_embedded_named(&dir, "D3D12Core.dll", &first_hash, b"core-v1").unwrap();
         assert_eq!(first, dir.join("D3D12Core.dll"));
         assert_eq!(std::fs::read(&first).unwrap(), b"core-v1");
         assert!(!stale.exists(), "versioned stale copies are pruned");
@@ -1373,13 +1402,15 @@ mod tests {
         assert!(layers.exists(), "user-supplied layers DLL is untouched");
 
         // Same hash and size: the extracted file is reused.
-        let reused = extract_embedded_named(&dir, "D3D12Core.dll", "h1", b"core-v1").unwrap();
+        let reused =
+            extract_embedded_named(&dir, "D3D12Core.dll", &first_hash, b"core-v1").unwrap();
         assert_eq!(reused, first);
 
         // A new embedded build replaces the old file under the same name.
         let upgraded =
-            extract_embedded_named(&dir, "D3D12Core.dll", "h2", b"core-v2-longer").unwrap();
+            extract_embedded_named(&dir, "D3D12Core.dll", &new_hash, b"core-v2-longer").unwrap();
         assert_eq!(std::fs::read(&upgraded).unwrap(), b"core-v2-longer");
+        assert!(extract_embedded_named(&dir, "bad.dll", &"0".repeat(64), b"bad-hash").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1446,7 +1477,9 @@ mod tests {
             assert_eq!(hash.len(), 64, "component hash is SHA-256");
         }
         if cfg!(vikit_embedded_title_pack) {
-            assert!(components.iter().any(|c| c["name"] == "VIKIT_EMBED_TITLE_PACK"));
+            assert!(components
+                .iter()
+                .any(|c| c["name"] == "VIKIT_EMBED_TITLE_PACK"));
         }
     }
 

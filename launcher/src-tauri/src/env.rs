@@ -515,14 +515,22 @@ fn larp_dualsense_hooks(runtime_binary: &Path) -> Option<String> {
 /// else `%LOCALAPPDATA%\VIKitLauncher\packs\<blake3 of the title exe>`.
 /// Only folders that exist are used; an explicit `LARP_TITLE_PACK` override
 /// in the environment editor is applied later and still wins.
-fn larp_title_pack_dir(settings: &GlobalSettings, game: &GameEntry) -> Result<Option<PathBuf>, String> {
+fn larp_title_pack_dir(
+    settings: &GlobalSettings,
+    game: &GameEntry,
+) -> Result<Option<PathBuf>, String> {
     for (label, dir) in [
-        ("game Title Pack override", game.title_pack_dir_override.as_ref()),
-        ("global Title Pack override", settings.title_pack_dir.as_ref()),
+        (
+            "game Title Pack override",
+            game.title_pack_dir_override.as_ref(),
+        ),
+        (
+            "global Title Pack override",
+            settings.title_pack_dir.as_ref(),
+        ),
     ] {
         if let Some(dir) = dir.filter(|dir| !dir.as_os_str().is_empty()) {
-            validate_title_pack_dir(dir)
-                .map_err(|e| format!("{label} {}: {e}", dir.display()))?;
+            validate_title_pack_dir(dir).map_err(|e| format!("{label} {}: {e}", dir.display()))?;
             return Ok(Some(dir.clone()));
         }
     }
@@ -535,7 +543,7 @@ fn larp_title_pack_dir(settings: &GlobalSettings, game: &GameEntry) -> Result<Op
     }
     let exe_sha256 = crate::sha256::sha256_file(&game.exe_path)?;
     match crate::runtime::ensure_embedded_title_pack(&exe_sha256) {
-        Ok(dir) => return Ok(Some(dir)),
+        Ok(dir) => Ok(Some(dir)),
         Err(embedded_error) => {
             // A user-supplied pack beside the dump or an explicitly
             // installed external pack is still allowed, but it must pass
@@ -546,14 +554,15 @@ fn larp_title_pack_dir(settings: &GlobalSettings, game: &GameEntry) -> Result<Op
                 return Ok(Some(beside_game));
             }
             let packs = crate::config::default_config_dir().join("packs");
-            let key = title_pack_key(&game.exe_path)
-                .ok_or_else(|| format!("reading {} for its pack identity", game.exe_path.display()))?;
+            let key = title_pack_key(&game.exe_path).ok_or_else(|| {
+                format!("reading {} for its pack identity", game.exe_path.display())
+            })?;
             let cached = packs.join(key);
             if cached.is_dir() {
                 validate_title_pack_dir(&cached)?;
                 return Ok(Some(cached));
             }
-            return Err(embedded_error);
+            Err(embedded_error)
         }
     }
 }
@@ -595,10 +604,7 @@ pub fn validate_title_pack_dir(dir: &Path) -> Result<(), String> {
 /// Preflight the exact game build and pack before any preparation job is
 /// queued. The error is intentionally specific: unsupported builds and
 /// missing or corrupt assets must be actionable in the UI.
-pub fn preflight_larp_game(
-    settings: &GlobalSettings,
-    game: &GameEntry,
-) -> Result<PathBuf, String> {
+pub fn preflight_larp_game(settings: &GlobalSettings, game: &GameEntry) -> Result<PathBuf, String> {
     if !game.exe_path.is_file() {
         return Err(format!(
             "the game executable does not exist: {}",
@@ -1730,12 +1736,27 @@ mod tests {
 
     #[test]
     fn larp_title_pack_uses_the_setting_then_the_game_folder() {
+        fn make_pack(dir: &Path) {
+            std::fs::create_dir_all(dir.join("shader-replace")).unwrap();
+            std::fs::create_dir_all(dir.join("pipeline-recipes")).unwrap();
+            for name in [
+                "profile.json",
+                "shader-rules.json",
+                "pipeline-recipes/manifest.json",
+                "pipeline-recipes/states.json",
+                "pipeline-recipes/pipelines.json",
+            ] {
+                std::fs::write(dir.join(name), b"{}").unwrap();
+            }
+            std::fs::write(dir.join("shader-replace/example.compute.dxil"), b"shader").unwrap();
+        }
+
         let dir = std::env::temp_dir().join(format!("vikit-larp-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let binary = larp_binary(&dir);
         let pack = dir.join("pack");
-        std::fs::create_dir_all(&pack).unwrap();
+        make_pack(&pack);
         let settings = GlobalSettings {
             title_pack_dir: Some(pack.clone()),
             ..GlobalSettings::default()
@@ -1752,7 +1773,7 @@ mod tests {
 
         // A per-game folder beats the global one.
         let other = dir.join("pack-game");
-        std::fs::create_dir_all(&other).unwrap();
+        make_pack(&other);
         let mut game_pack = game();
         game_pack.title_pack_dir_override = Some(other.clone());
         let plan = build_environment_for_runtime(
@@ -1769,7 +1790,7 @@ mod tests {
         let game_dir = dir.join("game");
         std::fs::create_dir_all(&game_dir).unwrap();
         let beside = game_dir.join("title-pack");
-        std::fs::create_dir_all(&beside).unwrap();
+        make_pack(&beside);
         let title = game_dir.join("title.exe");
         std::fs::write(&title, b"MZ").unwrap();
         let title_game = GameEntry::new("Title".into(), title, 1);

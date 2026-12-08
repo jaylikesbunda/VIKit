@@ -213,13 +213,7 @@ impl ProcessManager {
         } else {
             JobKind::PreparePlayable
         };
-        let prepare = self.make_job_record(
-            &config.settings,
-            &game,
-            kind,
-            Some(batch_id),
-            false,
-        )?;
+        let prepare = self.make_job_record(&config.settings, &game, kind, Some(batch_id), false)?;
         let snapshots = vec![prepare.with_logs()];
         {
             let mut state = lock(&self.inner.state);
@@ -294,13 +288,8 @@ impl ProcessManager {
                 prepare = Some(record);
             }
         }
-        let mut record = self.make_job_record(
-            &config.settings,
-            &game,
-            JobKind::Run,
-            batch_id,
-            no_mods,
-        )?;
+        let mut record =
+            self.make_job_record(&config.settings, &game, JobKind::Run, batch_id, no_mods)?;
         record.depends_on = dependency;
         let snapshot = record.with_logs();
         {
@@ -369,9 +358,10 @@ impl ProcessManager {
                 let fallback = child.clone();
                 thread::spawn(move || {
                     thread::sleep(std::time::Duration::from_secs(300));
-                    if fallback.as_ref().is_some_and(|child| {
-                        child.try_wait().ok().flatten().is_none()
-                    }) {
+                    if fallback
+                        .as_ref()
+                        .is_some_and(|child| child.try_wait().ok().flatten().is_none())
+                    {
                         if let Some(job) = job {
                             job.terminate(130);
                         }
@@ -480,9 +470,10 @@ impl ProcessManager {
                 let fallback = child.clone();
                 thread::spawn(move || {
                     thread::sleep(std::time::Duration::from_millis(1600));
-                    if fallback.as_ref().is_some_and(|child| {
-                        child.try_wait().ok().flatten().is_none()
-                    }) {
+                    if fallback
+                        .as_ref()
+                        .is_some_and(|child| child.try_wait().ok().flatten().is_none())
+                    {
                         if let Some(job) = job {
                             job.terminate(130);
                         } else if let Some(child) = fallback {
@@ -648,17 +639,27 @@ impl ProcessManager {
                 if let Some(n) = jobs {
                     args.extend(["--jobs".into(), n.to_string()]);
                 }
-                let drivers = settings.prepare_driver_workers.filter(|n| *n > 0).unwrap_or_else(|| {
-                    std::thread::available_parallelism()
-                        .map_or(4, |n| (n.get() / 4).clamp(2, 8))
-                });
+                let drivers = settings
+                    .prepare_driver_workers
+                    .filter(|n| *n > 0)
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map_or(4, |n| (n.get() / 4).clamp(2, 8))
+                    });
                 args.extend(["--driver-workers".into(), drivers.to_string()]);
             }
             JobKind::Run => {
                 if no_mods {
-                    plan.env.retain(|key, _| ![
-                        "LARP_MOD_PLAN", "LARP_LOAD_DLLS", "VICTORY_MOD_PLAN", "VICTORY_LOAD_DLLS",
-                    ].iter().any(|name| key.eq_ignore_ascii_case(name)));
+                    plan.env.retain(|key, _| {
+                        ![
+                            "LARP_MOD_PLAN",
+                            "LARP_LOAD_DLLS",
+                            "VICTORY_MOD_PLAN",
+                            "VICTORY_LOAD_DLLS",
+                        ]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                    });
                 }
                 let config_dir = self
                     .inner
@@ -1427,7 +1428,10 @@ fn parse_warm_counts(trimmed: &str, progress: &mut JobProgress) -> bool {
 
 /// The versioned, line-flushed events `larp prepare` writes: exact phase,
 /// done/total, compiled/cached/aliased/failed, speed and ETA.
-fn parse_prepare_event(line: &str, previous: &JobProgress) -> Option<(JobProgress, Option<String>)> {
+fn parse_prepare_event(
+    line: &str,
+    previous: &JobProgress,
+) -> Option<(JobProgress, Option<String>)> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return None;

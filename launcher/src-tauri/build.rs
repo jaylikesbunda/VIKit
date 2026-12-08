@@ -19,8 +19,16 @@ fn is_release() -> bool {
     std::env::var("PROFILE").as_deref() == Ok("release")
 }
 
-fn required(_name: &str) -> bool {
+fn required(name: &str) -> bool {
     is_release()
+        && matches!(
+            name,
+            "VIKIT_EMBED_LARP"
+                | "VIKIT_EMBED_D3D12_CORE"
+                | "VIKIT_EMBED_SDL3"
+                | "VIKIT_EMBED_TITLE_PACK"
+                | "VIKIT_EMBED_NOTICES"
+        )
 }
 
 /// Embeds the runtime that `var` names, if set: sets `cfg` and the
@@ -74,9 +82,20 @@ fn collect_files(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let metadata = std::fs::symlink_metadata(&path)
+            .unwrap_or_else(|e| panic!("could not inspect bundle file {}: {e}", path.display()));
+        let is_link = metadata.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_link = {
+            use std::os::windows::fs::MetadataExt;
+            is_link || metadata.file_attributes() & 0x400 != 0
+        };
+        if is_link {
+            continue;
+        }
+        if metadata.is_dir() {
             collect_files(&path, base, out);
-        } else if path.is_file() {
+        } else if metadata.is_file() {
             let relative = path
                 .strip_prefix(base)
                 .unwrap_or(&path)
@@ -131,9 +150,7 @@ fn embed_title_pack() {
     assert!(dir.is_dir(), "VIKIT_EMBED_TITLE_PACK is not a directory");
     let pack_json = dir.join("pack.json");
     let supported = std::fs::read_to_string(&pack_json).unwrap_or_else(|e| {
-        panic!(
-            "VIKIT_EMBED_TITLE_PACK must contain pack.json with supported_executables: {e}"
-        )
+        panic!("VIKIT_EMBED_TITLE_PACK must contain pack.json with supported_executables: {e}")
     });
     let parsed: serde_json::Value = serde_json::from_str(&supported)
         .unwrap_or_else(|e| panic!("pack.json is not valid JSON: {e}"));
@@ -175,7 +192,8 @@ fn embed_title_pack() {
     collect_files(&dir, &dir, &mut files);
     let blob = bundle(b"LARPTP01", &files);
     let digest = sha256(&blob);
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("title-pack.bundle");
+    let out =
+        PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("title-pack.bundle");
     std::fs::write(&out, &blob).expect("writing the title-pack bundle");
     let manifest = serde_json::json!({
         "format": 1,
@@ -186,14 +204,20 @@ fn embed_title_pack() {
     });
     let manifest_path = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
         .join("title-pack-manifest.json");
-    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).expect("manifest JSON"))
-        .expect("writing title-pack manifest");
-    let supported_path =
-        PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("title-pack-supported.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&manifest).expect("manifest JSON"),
+    )
+    .expect("writing title-pack manifest");
+    let supported_path = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
+        .join("title-pack-supported.json");
     std::fs::write(&supported_path, supported).expect("writing supported pack metadata");
     println!("cargo:rerun-if-changed={}", dir.display());
     println!("cargo:rustc-cfg=vikit_embedded_title_pack");
-    println!("cargo:rustc-env=VIKIT_EMBED_TITLE_PACK_PATH={}", out.display());
+    println!(
+        "cargo:rustc-env=VIKIT_EMBED_TITLE_PACK_PATH={}",
+        out.display()
+    );
     println!("cargo:rustc-env=VIKIT_EMBED_TITLE_PACK_HASH={digest}");
     println!(
         "cargo:rustc-env=VIKIT_EMBED_TITLE_PACK_MANIFEST={}",
