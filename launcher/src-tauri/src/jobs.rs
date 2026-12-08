@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -11,11 +11,13 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::config::{
-    default_logs_dir, effective_cache_dir, ConfigStore, GameEntry, GlobalSettings,
+    default_config_dir, default_logs_dir, effective_cache_dir_for_runtime, ConfigStore, GameEntry,
+    GlobalSettings,
 };
-use crate::env::{apply_diagnostics, build_environment, known_shader_book};
+use crate::env::{apply_diagnostics, build_environment_for_runtime, known_shader_book};
 use crate::hardware;
-use crate::runtime::{resolve_victory_diag_path, resolve_victory_path, sync_companion_files};
+use crate::mods;
+use crate::runtime::{resolve_runtime_for_game, resolve_victory_diag_path, sync_companion_files};
 use crate::util::{command_line, now_ts, strip_ansi};
 
 const LOG_CAP: usize = 500;
@@ -27,12 +29,22 @@ pub enum JobKind {
     Shaders,
     WarmUsed,
     WarmFull,
+    PreparePlayable,
+    PrepareFull,
     Run,
 }
 
 impl JobKind {
     pub fn is_prepare(self) -> bool {
         !matches!(self, Self::Run)
+    }
+
+    fn prepare_tier(self) -> Option<&'static str> {
+        match self {
+            Self::PreparePlayable => Some("playable"),
+            Self::PrepareFull => Some("full"),
+            _ => None,
+        }
     }
 }
 
@@ -62,6 +74,14 @@ pub struct JobProgress {
     pub percent: Option<f32>,
     pub speed_per_second: Option<f32>,
     pub eta_seconds: Option<u64>,
+    #[serde(default)]
+    pub compiled: u64,
+    #[serde(default)]
+    pub cached: u64,
+    #[serde(default)]
+    pub aliased: u64,
+    #[serde(default)]
+    pub failed: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,11 +116,14 @@ struct JobLogEvent {
 struct JobRecord {
     snapshot: JobSnapshot,
     batch_id: Option<String>,
+    /// A preparation this Play waits for; started only once it is complete.
+    depends_on: Option<String>,
     binary: PathBuf,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     cwd: PathBuf,
     logs: VecDeque<String>,
+    needs_fsr_download: bool,
 }
 
 impl JobRecord {
@@ -128,6 +151,8 @@ impl JobRecord {
 struct ManagerState {
     jobs: BTreeMap<String, JobRecord>,
     children: HashMap<String, Arc<SharedChild>>,
+    stdins: HashMap<String, Arc<Mutex<ChildStdin>>>,
+    job_objects: HashMap<String, Arc<crate::job_object::JobHandle>>,
     active_prepare: Option<String>,
     active_run: Option<String>,
     cancel_requests: HashSet<String>,
@@ -183,23 +208,22 @@ impl ProcessManager {
         }
 
         let batch_id = Uuid::new_v4().to_string();
-        let warm_kind = if full {
-            JobKind::WarmFull
+        let kind = if full {
+            JobKind::PrepareFull
         } else {
-            JobKind::WarmUsed
+            JobKind::PreparePlayable
         };
-        let shaders = self.make_job_record(
+        let prepare = self.make_job_record(
             &config.settings,
             &game,
-            JobKind::Shaders,
-            Some(batch_id.clone()),
+            kind,
+            Some(batch_id),
+            false,
         )?;
-        let warm = self.make_job_record(&config.settings, &game, warm_kind, Some(batch_id))?;
-        let snapshots = vec![shaders.with_logs(), warm.with_logs()];
+        let snapshots = vec![prepare.with_logs()];
         {
             let mut state = lock(&self.inner.state);
-            state.jobs.insert(shaders.snapshot.id.clone(), shaders);
-            state.jobs.insert(warm.snapshot.id.clone(), warm);
+            state.jobs.insert(prepare.snapshot.id.clone(), prepare);
         }
         for snapshot in &snapshots {
             self.emit_job(snapshot.clone());
@@ -208,7 +232,7 @@ impl ProcessManager {
         Ok(snapshots)
     }
 
-    pub fn enqueue_play(&self, game_id: &str) -> Result<JobSnapshot, String> {
+    pub fn enqueue_play(&self, game_id: &str, no_mods: bool) -> Result<JobSnapshot, String> {
         let config = self.inner.config.get();
         let game = config
             .games
@@ -234,10 +258,58 @@ impl ProcessManager {
                 return Err("another game is already running or starting".into());
             }
         }
-        let record = self.make_job_record(&config.settings, &game, JobKind::Run, None)?;
+        let is_larp = crate::runtime::resolve_runtime_for_game(&config.settings, Some(&game))
+            .is_some_and(|(path, _)| crate::runtime::is_larp_runtime(&path));
+        let mut prepare = None;
+        let mut dependency = None;
+        let mut batch_id = None;
+        if is_larp {
+            let existing = {
+                let state = lock(&self.inner.state);
+                state
+                    .jobs
+                    .values()
+                    .find(|record| {
+                        record.snapshot.game_id == game_id
+                            && record.snapshot.kind.is_prepare()
+                            && (record.snapshot.status.active()
+                                || record.snapshot.status == JobStatus::Paused)
+                    })
+                    .map(|record| (record.snapshot.id.clone(), record.batch_id.clone()))
+            };
+            if let Some((id, batch)) = existing {
+                dependency = Some(id);
+                batch_id = batch;
+            } else {
+                let batch = Uuid::new_v4().to_string();
+                let record = self.make_job_record(
+                    &config.settings,
+                    &game,
+                    JobKind::PreparePlayable,
+                    Some(batch.clone()),
+                    false,
+                )?;
+                dependency = Some(record.snapshot.id.clone());
+                batch_id = Some(batch);
+                prepare = Some(record);
+            }
+        }
+        let mut record = self.make_job_record(
+            &config.settings,
+            &game,
+            JobKind::Run,
+            batch_id,
+            no_mods,
+        )?;
+        record.depends_on = dependency;
         let snapshot = record.with_logs();
         {
             let mut state = lock(&self.inner.state);
+            if let Some(prepare) = prepare {
+                let prepare_snapshot = prepare.with_logs();
+                state.jobs.insert(prepare.snapshot.id.clone(), prepare);
+                self.emit_job(prepare_snapshot);
+            }
             state.jobs.insert(record.snapshot.id.clone(), record);
         }
         self.emit_job(snapshot.clone());
@@ -246,7 +318,7 @@ impl ProcessManager {
     }
 
     pub fn pause_job(&self, job_id: &str) -> Result<JobSnapshot, String> {
-        let child = {
+        let (child, stdin, job, kind) = {
             let mut state = lock(&self.inner.state);
             let status = state
                 .jobs
@@ -270,6 +342,13 @@ impl ProcessManager {
                 JobStatus::Running => {
                     state.pause_requests.insert(job_id.to_string());
                     let child = state.children.get(job_id).cloned();
+                    let stdin = state.stdins.get(job_id).cloned();
+                    let job = state.job_objects.get(job_id).cloned();
+                    let kind = state
+                        .jobs
+                        .get(job_id)
+                        .map(|r| r.snapshot.kind)
+                        .ok_or_else(|| "job not found".to_string())?;
                     let record = state
                         .jobs
                         .get_mut(job_id)
@@ -279,13 +358,30 @@ impl ProcessManager {
                     let snapshot = record.public_snapshot();
                     drop(state);
                     self.emit_job(snapshot);
-                    child
+                    (child, stdin, job, kind)
                 }
                 JobStatus::Paused => return Ok(state.jobs[job_id].public_snapshot()),
                 _ => return Err("only queued or running jobs can be paused".into()),
             }
         };
-        if let Some(child) = child {
+        if let Some(stdin) = stdin {
+            if send_stdin(&stdin, "pause\n") {
+                let fallback = child.clone();
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_secs(300));
+                    if fallback.as_ref().is_some_and(|child| {
+                        child.try_wait().ok().flatten().is_none()
+                    }) {
+                        if let Some(job) = job {
+                            job.terminate(130);
+                        }
+                    }
+                });
+            } else if let Some(child) = child {
+                request_child_stop(child);
+            }
+        } else if let Some(child) = child {
+            let _ = kind;
             request_child_stop(child);
         }
         self.snapshot(job_id).ok_or_else(|| "job not found".into())
@@ -319,14 +415,16 @@ impl ProcessManager {
     }
 
     pub fn cancel_job(&self, job_id: &str) -> Result<JobSnapshot, String> {
-        let child = {
+        let mut extra_emits = Vec::new();
+        let (child, stdin, job, kind) = {
             let mut state = lock(&self.inner.state);
-            let status = state
-                .jobs
-                .get(job_id)
-                .ok_or_else(|| "job not found".to_string())?
-                .snapshot
-                .status;
+            let (status, batch_id) = {
+                let rec = state
+                    .jobs
+                    .get(job_id)
+                    .ok_or_else(|| "job not found".to_string())?;
+                (rec.snapshot.status, rec.batch_id.clone())
+            };
             match status {
                 JobStatus::Queued | JobStatus::Paused => {
                     let record = state
@@ -337,14 +435,28 @@ impl ProcessManager {
                     record.snapshot.ended_at = Some(now_ts());
                     record.snapshot.phase = "Cancelled".into();
                     let snapshot = record.public_snapshot();
+                    if let Some(batch) = batch_id {
+                        extra_emits = cancel_queued_batch(&mut state, &batch, "Cancelled by user");
+                    }
                     drop(state);
                     self.emit_job(snapshot.clone());
+                    for snap in extra_emits {
+                        self.emit_job(snap);
+                    }
                     self.pump_queue();
                     return Ok(snapshot);
                 }
-                JobStatus::Running => {
+                JobStatus::Running | JobStatus::Cancelling => {
+                    state.pause_requests.remove(job_id);
                     state.cancel_requests.insert(job_id.to_string());
                     let child = state.children.get(job_id).cloned();
+                    let stdin = state.stdins.get(job_id).cloned();
+                    let job = state.job_objects.get(job_id).cloned();
+                    let kind = state
+                        .jobs
+                        .get(job_id)
+                        .map(|r| r.snapshot.kind)
+                        .ok_or_else(|| "job not found".to_string())?;
                     let record = state
                         .jobs
                         .get_mut(job_id)
@@ -358,15 +470,59 @@ impl ProcessManager {
                     let snapshot = record.public_snapshot();
                     drop(state);
                     self.emit_job(snapshot);
-                    child
+                    (child, stdin, job, kind)
                 }
                 _ => return Err("job is already finished".into()),
             }
         };
-        if let Some(child) = child {
+        if let Some(stdin) = stdin {
+            if send_stdin(&stdin, "cancel\n") {
+                let fallback = child.clone();
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_millis(1600));
+                    if fallback.as_ref().is_some_and(|child| {
+                        child.try_wait().ok().flatten().is_none()
+                    }) {
+                        if let Some(job) = job {
+                            job.terminate(130);
+                        } else if let Some(child) = fallback {
+                            let _ = child.kill();
+                        }
+                    }
+                });
+            } else if let Some(child) = child {
+                request_child_stop(child);
+            }
+        } else if let Some(child) = child {
+            let _ = kind;
             request_child_stop(child);
         }
         self.snapshot(job_id).ok_or_else(|| "job not found".into())
+    }
+
+    /// Launcher close/crash path: ask every live preparation to stop, then
+    /// terminate its Job Object. The job handles' kill-on-close is the final
+    /// backstop if the process exits before this finishes.
+    pub fn stop_all(&self) {
+        let jobs: Vec<_> = {
+            let state = lock(&self.inner.state);
+            state
+                .jobs
+                .values()
+                .filter(|record| record.snapshot.status.active())
+                .map(|record| record.snapshot.id.clone())
+                .collect()
+        };
+        for id in jobs {
+            let _ = self.cancel_job(&id);
+        }
+        let jobs = {
+            let state = lock(&self.inner.state);
+            state.job_objects.values().cloned().collect::<Vec<_>>()
+        };
+        for job in jobs {
+            job.terminate(130);
+        }
     }
 
     pub fn snapshot(&self, job_id: &str) -> Option<JobSnapshot> {
@@ -382,20 +538,38 @@ impl ProcessManager {
         game: &GameEntry,
         kind: JobKind,
         batch_id: Option<String>,
+        no_mods: bool,
     ) -> Result<JobRecord, String> {
         let diagnostics = settings.diagnostics.enabled && kind == JobKind::Run;
-        let victory = if diagnostics {
-            resolve_victory_diag_path().ok_or_else(|| {
+        if !diagnostics
+            && settings.victory_path.is_none()
+            && game.runtime_override.is_none()
+            && crate::runtime::has_embedded_victory()
+        {
+            crate::runtime::ensure_embedded_runtime()?;
+        }
+        let (victory, runtime_profile) = if diagnostics {
+            let diag = resolve_victory_diag_path().ok_or_else(|| {
                 "the diagnostics runtime was not found; this launcher has none built in (place victory-diag.exe beside it) or turn Diagnostics off".to_string()
-            })?
+            })?;
+            (diag, None)
         } else {
-            resolve_victory_path(settings).ok_or_else(|| {
-                "victory.exe was not found; set its path in Settings or place it beside the launcher".to_string()
+            resolve_runtime_for_game(settings, Some(game)).ok_or_else(|| {
+                "no runtime was found; add one in Settings > Runtimes, or place larp.exe (or \
+                 victory.exe) beside the launcher"
+                    .to_string()
             })?
         };
-        let cache_dir = effective_cache_dir(settings);
+        let cache_dir = effective_cache_dir_for_runtime(settings, runtime_profile.as_ref());
         let hardware = hardware::detect_hardware();
-        let mut plan = build_environment(settings, game, &hardware, &cache_dir);
+        let mut plan = build_environment_for_runtime(
+            settings,
+            runtime_profile.as_ref(),
+            Some(&victory),
+            game,
+            &hardware,
+            &cache_dir,
+        );
         let mut profile_note = None;
         if diagnostics {
             let dir = default_logs_dir().join("profiles").join(format!(
@@ -413,18 +587,40 @@ impl ProcessManager {
             }
             apply_diagnostics(&mut plan, &settings.diagnostics, &dir.join("timeline.json"));
         }
-        let jobs = settings.prepare_jobs.filter(|n| *n > 0);
+        // When Prepare workers is set to Automatic, leave 2 logical cores free so
+        // Windows, the GPU driver, and the launcher UI stay responsive during
+        // heavy shader/pipeline compilation.
+        let jobs = settings.prepare_jobs.filter(|n| *n > 0).or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(|n| n.get().saturating_sub(2).max(1))
+        });
         let mut args = Vec::new();
+        let mut mod_notes = Vec::new();
+        let is_larp = crate::runtime::is_larp_runtime(&victory);
+        if is_larp {
+            crate::env::preflight_larp_game(settings, game)?;
+        }
         match kind {
             JobKind::Shaders => {
-                args.push("shaders".into());
-                if let Some(n) = jobs {
-                    args.extend(["--jobs".into(), n.to_string()]);
-                }
-                args.push(game.game_dir.to_string_lossy().to_string());
-                let book = known_shader_book(&cache_dir);
-                if book.is_file() {
-                    args.push(book.to_string_lossy().to_string());
+                if is_larp {
+                    // `larp translate <paths> --jobs N --list`.
+                    args.push("translate".into());
+                    args.push(game.game_dir.to_string_lossy().to_string());
+                    if let Some(n) = jobs {
+                        args.extend(["--jobs".into(), n.to_string()]);
+                    }
+                    args.push("--list".into());
+                } else {
+                    args.push("shaders".into());
+                    if let Some(n) = jobs {
+                        args.extend(["--jobs".into(), n.to_string()]);
+                    }
+                    args.push(game.game_dir.to_string_lossy().to_string());
+                    let book = known_shader_book(&cache_dir);
+                    if book.is_file() {
+                        args.push(book.to_string_lossy().to_string());
+                    }
                 }
             }
             JobKind::WarmUsed => {
@@ -432,7 +628,11 @@ impl ProcessManager {
                 if let Some(n) = jobs {
                     args.extend(["--jobs".into(), n.to_string()]);
                 }
-                args.extend(["--used".into(), "--save-library".into()]);
+                if is_larp {
+                    args.push("--used".into());
+                } else {
+                    args.push("--save-library".into());
+                }
             }
             JobKind::WarmFull => {
                 args.push("warm".into());
@@ -440,25 +640,105 @@ impl ProcessManager {
                     args.extend(["--jobs".into(), n.to_string()]);
                 }
             }
-            JobKind::Run => {
-                args.push("run".into());
+            JobKind::PreparePlayable | JobKind::PrepareFull => {
+                args.push("prepare".into());
                 args.push(game.exe_path.to_string_lossy().to_string());
+                args.push("--tier".into());
+                args.push(kind.prepare_tier().unwrap_or("playable").into());
+                if let Some(n) = jobs {
+                    args.extend(["--jobs".into(), n.to_string()]);
+                }
+                let drivers = settings.prepare_driver_workers.filter(|n| *n > 0).unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map_or(4, |n| (n.get() / 4).clamp(2, 8))
+                });
+                args.extend(["--driver-workers".into(), drivers.to_string()]);
+            }
+            JobKind::Run => {
+                if no_mods {
+                    plan.env.retain(|key, _| ![
+                        "LARP_MOD_PLAN", "LARP_LOAD_DLLS", "VICTORY_MOD_PLAN", "VICTORY_LOAD_DLLS",
+                    ].iter().any(|name| key.eq_ignore_ascii_case(name)));
+                }
+                let config_dir = self
+                    .inner
+                    .config
+                    .path()
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_config_dir);
+                let mod_plan =
+                    mods::prepare_launch_mods(&config_dir, settings, game, &victory, no_mods)?;
+                if !mod_plan.load_dlls.is_empty() {
+                    let joined: Vec<String> = mod_plan
+                        .load_dlls
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    let key = if is_larp {
+                        "LARP_LOAD_DLLS"
+                    } else {
+                        "VICTORY_LOAD_DLLS"
+                    };
+                    let next = match plan.env.get(key) {
+                        Some(existing) if !existing.trim().is_empty() => {
+                            format!("{existing};{}", joined.join(";"))
+                        }
+                        _ => joined.join(";"),
+                    };
+                    plan.env.insert(key.into(), next);
+                }
+                for (key, value) in &mod_plan.env {
+                    plan.env.insert(key.clone(), value.clone());
+                }
+                mod_notes.extend(mod_plan.notes);
+                plan.warnings.extend(mod_plan.warnings);
+
+                args.push("run".into());
+                args.push(mod_plan.exe_path.to_string_lossy().to_string());
                 args.extend([
                     "--console".into(),
                     plan.console.as_cli().into(),
                     "--execute".into(),
                 ]);
+                if is_larp {
+                    // Compile the recorded pipelines before the title is
+                    // mapped, so the menu hold finds them on disk.
+                    args.push("--warm".into());
+                    // Leave the OS and the desktop compositor headroom on
+                    // the card (2 GiB by default, or the user's manual
+                    // override), never below 2 GiB for the automatic value.
+                    let budget = crate::env::effective_card_budget(game, settings, &hardware);
+                    args.extend(["--card-budget".into(), budget.to_string()]);
+                }
             }
         }
 
         let mut logs = VecDeque::new();
+        if let Some(ref rt) = runtime_profile {
+            logs.push_back(format!(
+                "runtime profile: {} ({})",
+                rt.name,
+                victory.display()
+            ));
+        }
         for note in sync_companion_files(&victory) {
+            logs.push_back(note);
+        }
+        for note in mod_notes {
             logs.push_back(note);
         }
         for warning in &plan.warnings {
             logs.push_back(format!("warning: {warning}"));
         }
         logs.push_back(format!("console profile: {}", plan.console.label()));
+        if is_larp && kind == JobKind::Run && game.prepared_shaders_at.is_none() {
+            logs.push_back(
+                "first run: pipelines compile once now and are cached for later launches; the F9 \
+                 overlay shows progress and the game may hold a little longer at the menu"
+                    .into(),
+            );
+        }
         if diagnostics {
             logs.push_back(
                 "diagnostics runtime: slower than the plain runtime, for measuring".into(),
@@ -487,11 +767,13 @@ impl ProcessManager {
         Ok(JobRecord {
             snapshot,
             batch_id,
+            depends_on: None,
             binary: victory,
             args,
             env: plan.env,
             cwd: game.game_dir.clone(),
             logs,
+            needs_fsr_download: kind == JobKind::Run && plan.needs_fsr_download,
         })
     }
 
@@ -507,8 +789,9 @@ impl ProcessManager {
                     .filter(|record| {
                         record.snapshot.kind.is_prepare()
                             && record.snapshot.status == JobStatus::Queued
+                            && !batch_blocked_by_earlier(&state, record)
                     })
-                    .min_by_key(|record| record.snapshot.created_at)
+                    .min_by_key(|record| (record.snapshot.created_at, record.snapshot.kind))
                     .map(|record| record.snapshot.id.clone())
                 {
                     state.active_prepare = Some(id.clone());
@@ -522,6 +805,11 @@ impl ProcessManager {
                     .filter(|record| {
                         record.snapshot.kind == JobKind::Run
                             && record.snapshot.status == JobStatus::Queued
+                            && record.depends_on.as_ref().is_none_or(|id| {
+                                state.jobs.get(id).is_some_and(|dependency| {
+                                    dependency.snapshot.status == JobStatus::Completed
+                                })
+                            })
                     })
                     .min_by_key(|record| record.snapshot.created_at)
                     .map(|record| record.snapshot.id.clone())
@@ -537,7 +825,107 @@ impl ProcessManager {
     }
 
     fn start_job(&self, job_id: &str) {
-        let (binary, args, env, cwd) = {
+        let needs_fsr = {
+            let mut state = lock(&self.inner.state);
+            let Some(record) = state.jobs.get_mut(job_id) else {
+                return;
+            };
+            if record.snapshot.status != JobStatus::Queued {
+                return;
+            }
+            if record.needs_fsr_download {
+                record.needs_fsr_download = false;
+                record.snapshot.status = JobStatus::Running;
+                record.snapshot.phase = "Downloading AMD FidelityFX SDK 2.3.0…".into();
+                record.push_log(
+                    "AMD FSR 3.1 / Frame Generation enabled: downloading and verifying official AMD FidelityFX SDK v2.3.0 (121.5 MiB)..."
+                        .into(),
+                );
+                let snap = record.public_snapshot();
+                drop(state);
+                self.emit_job(snap);
+                true
+            } else {
+                false
+            }
+        };
+
+        if needs_fsr {
+            let manager = self.clone();
+            let id = job_id.to_string();
+            let config_dir = self
+                .inner
+                .config
+                .path()
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(default_config_dir);
+            thread::spawn(move || {
+                let result = crate::ffx_setup::install(&config_dir);
+                let mut cancelled = false;
+                {
+                    let mut state = lock(&manager.inner.state);
+                    let cancel_req = state.cancel_requests.contains(&id);
+                    if let Some(record) = state.jobs.get_mut(&id) {
+                        if cancel_req || record.snapshot.status == JobStatus::Cancelled {
+                            cancelled = true;
+                        } else {
+                            match result {
+                                Ok(dir) => {
+                                    record.env.insert(
+                                        "VICTORY_FSR_DIR".into(),
+                                        dir.to_string_lossy().to_string(),
+                                    );
+                                    record.env.insert(
+                                        "LARP_FSR_PATH".into(),
+                                        dir.to_string_lossy().to_string(),
+                                    );
+                                    record.push_log(format!(
+                                        "AMD FidelityFX SDK verified and ready at {}",
+                                        dir.display()
+                                    ));
+                                    let _ = manager.inner.config.mutate(|cfg| {
+                                        cfg.settings.fsr_dir = Some(dir.clone());
+                                    });
+                                }
+                                Err(err) => {
+                                    record.push_log(format!(
+                                        "warning: AMD FidelityFX SDK download failed ({err}); launching without AMD FSR"
+                                    ));
+                                    if record.env.get("VICTORY_UPSCALER").map(String::as_str)
+                                        == Some("fsr")
+                                    {
+                                        record.env.remove("VICTORY_UPSCALER");
+                                    }
+                                    if record.env.get("VICTORY_FRAMEGEN").map(String::as_str)
+                                        == Some("fsr")
+                                    {
+                                        record.env.remove("VICTORY_FRAMEGEN");
+                                    }
+                                    record.env.remove("LARP_FSR_PATH");
+                                    if record.env.get("LARP_UPSCALER").map(String::as_str)
+                                        == Some("fsr")
+                                    {
+                                        record.env.remove("LARP_UPSCALER");
+                                    }
+                                    record.env.remove("LARP_FRAME_GENERATION");
+                                }
+                            }
+                            record.snapshot.status = JobStatus::Queued;
+                            record.snapshot.phase = "Starting".into();
+                        }
+                    } else {
+                        cancelled = true;
+                    }
+                }
+                if !cancelled {
+                    manager.start_job(&id);
+                }
+            });
+            return;
+        }
+
+        let (binary, args, env, cwd, is_prepare) = {
             let state = lock(&self.inner.state);
             let Some(record) = state.jobs.get(job_id) else {
                 return;
@@ -550,6 +938,7 @@ impl ProcessManager {
                 record.args.clone(),
                 record.env.clone(),
                 record.cwd.clone(),
+                record.snapshot.kind.is_prepare(),
             )
         };
 
@@ -557,12 +946,13 @@ impl ProcessManager {
         command
             .args(&args)
             .current_dir(&cwd)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, _) in std::env::vars().filter(|(key, _)| {
-            key.starts_with("VICTORY_")
-                || key.starts_with("VIKIT_")
+            key.to_ascii_uppercase().starts_with("VICTORY_")
+                || key.to_ascii_uppercase().starts_with("VIKIT_")
+                || key.to_ascii_uppercase().starts_with("LARP_")
                 || key.eq_ignore_ascii_case("NO_COLOR")
         }) {
             command.env_remove(key);
@@ -575,9 +965,21 @@ impl ProcessManager {
             use std::os::windows::process::CommandExt;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            let mut flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+            if is_prepare {
+                flags |= BELOW_NORMAL_PRIORITY_CLASS;
+            }
+            command.creation_flags(flags);
         }
 
+        let archive_guard = match mods::lock_archives_for_job(&cwd) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.finish_spawn_failure(job_id, error);
+                return;
+            }
+        };
         let child = match SharedChild::spawn(&mut command) {
             Ok(child) => Arc::new(child),
             Err(err) => {
@@ -588,6 +990,18 @@ impl ProcessManager {
                 return;
             }
         };
+        let job = match crate::job_object::JobHandle::new()
+            .and_then(|job| job.assign(child.id()).map(|()| job))
+        {
+            Ok(job) => job,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.finish_spawn_failure(job_id, err);
+                return;
+            }
+        };
+        let stdin = child.take_stdin().map(|stdin| Arc::new(Mutex::new(stdin)));
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
         let started_snapshot = {
@@ -597,8 +1011,13 @@ impl ProcessManager {
                 record.snapshot.started_at = Some(now_ts());
                 record.snapshot.ended_at = None;
                 record.snapshot.phase = match record.snapshot.kind {
-                    JobKind::Shaders => "Translating shaders".into(),
-                    JobKind::WarmUsed | JobKind::WarmFull => "Compiling pipelines".into(),
+                    JobKind::Shaders => "Translating shaders…".into(),
+                    JobKind::WarmUsed | JobKind::WarmFull => {
+                        "Pre-compiling essential pipelines…".into()
+                    }
+                    JobKind::PreparePlayable | JobKind::PrepareFull => {
+                        "Scanning game files…".into()
+                    }
                     JobKind::Run => "Running".into(),
                 };
                 record.push_log(format!("started: {}", record.snapshot.command));
@@ -607,6 +1026,10 @@ impl ProcessManager {
                 None
             };
             state.children.insert(job_id.to_string(), child.clone());
+            if let Some(stdin) = stdin {
+                state.stdins.insert(job_id.to_string(), stdin);
+            }
+            state.job_objects.insert(job_id.to_string(), job);
             snapshot
         };
         if let Some(snapshot) = started_snapshot {
@@ -623,12 +1046,14 @@ impl ProcessManager {
         let id = job_id.to_string();
         thread::spawn(move || {
             let status = child.wait();
+            drop(archive_guard);
             manager.finish_job(&id, status.map_err(|e| e.to_string()));
         });
     }
 
     fn finish_spawn_failure(&self, job_id: &str, error: String) {
         let mut batch_to_cancel = None;
+        let mut extra_emits = Vec::new();
         {
             let mut state = lock(&self.inner.state);
             if let Some(record) = state.jobs.get_mut(job_id) {
@@ -642,8 +1067,15 @@ impl ProcessManager {
             }
             clear_slot(&mut state, job_id);
             if let Some(batch) = batch_to_cancel {
-                cancel_queued_batch(&mut state, &batch);
+                extra_emits = cancel_queued_batch(
+                    &mut state,
+                    &batch,
+                    "Cancelled because an earlier preparation step failed",
+                );
             }
+        }
+        for snap in extra_emits {
+            self.emit_job(snap);
         }
         self.pump_queue();
     }
@@ -652,10 +1084,14 @@ impl ProcessManager {
         let ended = now_ts();
         let mut config_changed = false;
         let mut batch_to_cancel = None;
+        let mut cancel_reason = "Cancelled because an earlier preparation step failed";
+        let mut extra_emits = Vec::new();
         let emit_snapshot;
         {
             let mut state = lock(&self.inner.state);
             state.children.remove(job_id);
+            state.stdins.remove(job_id);
+            state.job_objects.remove(job_id);
             let cancel_requested = state.cancel_requests.remove(job_id);
             let pause_requested = state.pause_requests.remove(job_id);
             let Some(record) = state.jobs.get_mut(job_id) else {
@@ -678,6 +1114,7 @@ impl ProcessManager {
                 };
                 record.push_log("cancelled by user".into());
                 batch_to_cancel = record.batch_id.clone();
+                cancel_reason = "Cancelled by user";
             } else if success {
                 record.snapshot.status = JobStatus::Completed;
                 record.snapshot.phase = "Completed".into();
@@ -686,8 +1123,15 @@ impl ProcessManager {
                 record.snapshot.status = JobStatus::Failed;
                 record.snapshot.phase = "Failed".into();
                 let error = match status {
-                    Ok(exit) => format!("victory.exe exited with {exit}"),
-                    Err(err) => format!("could not wait for victory.exe: {err}"),
+                    Ok(exit) => format!(
+                        "{} exited with {exit}",
+                        record
+                            .binary
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "the runtime".into())
+                    ),
+                    Err(err) => format!("could not wait for the runtime: {err}"),
                 };
                 record.snapshot.error = Some(error.clone());
                 record.push_log(error);
@@ -719,12 +1163,21 @@ impl ProcessManager {
                     .inner
                     .config
                     .update_game_fields(&game_id, |game| match kind {
-                        JobKind::Shaders => {
-                            game.prepared_shaders_at = Some(ended);
-                            game.prepared_runtime = runtime.clone();
+                        JobKind::Shaders => game.record_prepared_shaders(runtime.clone(), ended),
+                        JobKind::WarmUsed => {
+                            game.record_prepared_warm(runtime.clone(), false, ended)
                         }
-                        JobKind::WarmUsed => game.prepared_warm_used_at = Some(ended),
-                        JobKind::WarmFull => game.prepared_warm_full_at = Some(ended),
+                        JobKind::WarmFull => {
+                            game.record_prepared_warm(runtime.clone(), true, ended)
+                        }
+                        JobKind::PreparePlayable => {
+                            game.record_prepared_shaders(runtime.clone(), ended);
+                            game.record_prepared_warm(runtime.clone(), false, ended)
+                        }
+                        JobKind::PrepareFull => {
+                            game.record_prepared_shaders(runtime.clone(), ended);
+                            game.record_prepared_warm(runtime.clone(), true, ended)
+                        }
                         JobKind::Run => {}
                     });
                 config_changed = updated.is_ok();
@@ -733,11 +1186,14 @@ impl ProcessManager {
             emit_snapshot = record.public_snapshot();
             clear_slot(&mut state, job_id);
             if let Some(batch) = batch_to_cancel {
-                cancel_queued_batch(&mut state, &batch);
+                extra_emits = cancel_queued_batch(&mut state, &batch, cancel_reason);
             }
             trim_terminal_jobs(&mut state);
         }
         self.emit_job(emit_snapshot);
+        for snap in extra_emits {
+            self.emit_job(snap);
+        }
         if config_changed {
             let _ = self.inner.app.emit("config-changed", ());
         }
@@ -761,7 +1217,15 @@ impl ProcessManager {
                 .started_at
                 .map(|started| now_ts().saturating_sub(started).max(1))
                 .unwrap_or(1);
-            if let Some(progress) = parse_progress(
+            if let Some((progress, phase)) = parse_prepare_event(&line, &record.snapshot.progress) {
+                if let Some(phase) = phase {
+                    record.snapshot.phase = phase;
+                }
+                if progress != record.snapshot.progress {
+                    record.snapshot.progress = progress;
+                    progress_update = Some(record.public_snapshot());
+                }
+            } else if let Some(progress) = parse_progress(
                 record.snapshot.kind,
                 &line,
                 &record.snapshot.progress,
@@ -822,7 +1286,23 @@ fn clear_slot(state: &mut ManagerState, job_id: &str) {
     }
 }
 
-fn cancel_queued_batch(state: &mut ManagerState, batch_id: &str) {
+fn batch_blocked_by_earlier(state: &ManagerState, candidate: &JobRecord) -> bool {
+    let Some(batch_id) = candidate.batch_id.as_deref() else {
+        return false;
+    };
+    state.jobs.values().any(|other| {
+        other.snapshot.id != candidate.snapshot.id
+            && other.batch_id.as_deref() == Some(batch_id)
+            && other.snapshot.kind < candidate.snapshot.kind
+            && matches!(
+                other.snapshot.status,
+                JobStatus::Queued | JobStatus::Running | JobStatus::Cancelling | JobStatus::Paused
+            )
+    })
+}
+
+fn cancel_queued_batch(state: &mut ManagerState, batch_id: &str, reason: &str) -> Vec<JobSnapshot> {
+    let mut cancelled = Vec::new();
     for record in state.jobs.values_mut() {
         if record.batch_id.as_deref() == Some(batch_id)
             && matches!(
@@ -832,10 +1312,12 @@ fn cancel_queued_batch(state: &mut ManagerState, batch_id: &str) {
         {
             record.snapshot.status = JobStatus::Cancelled;
             record.snapshot.ended_at = Some(now_ts());
-            record.snapshot.phase = "Cancelled because an earlier preparation step failed".into();
-            record.push_log("cancelled because an earlier preparation step failed".into());
+            record.snapshot.phase = reason.into();
+            record.push_log(reason.to_ascii_lowercase());
+            cancelled.push(record.public_snapshot());
         }
     }
+    cancelled
 }
 
 fn trim_terminal_jobs(state: &mut ManagerState) {
@@ -880,6 +1362,15 @@ fn spawn_reader(
     });
 }
 
+fn send_stdin(stdin: &Arc<Mutex<ChildStdin>>, command: &str) -> bool {
+    let mut stdin = stdin.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::Write;
+    stdin
+        .write_all(command.as_bytes())
+        .and_then(|()| stdin.flush())
+        .is_ok()
+}
+
 fn request_child_stop(child: Arc<SharedChild>) {
     #[cfg(windows)]
     {
@@ -895,6 +1386,117 @@ fn request_child_stop(child: Arc<SharedChild>) {
     });
 }
 
+/// The warm's progress lines, as `larp warm` and `larp run --warm` print
+/// them: "warm progress: N/M (...)", "warm: N of M ..." and (from `larp
+/// run --warm`) "warm    N of M pipeline creations made (...)". Whether one
+/// was read.
+fn parse_warm_counts(trimmed: &str, progress: &mut JobProgress) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("warm progress:") {
+        let counts = rest.split_whitespace().next().unwrap_or("");
+        if let Some((current, total)) = counts.split_once('/') {
+            if let (Ok(current), Ok(total)) = (current.parse::<u64>(), total.parse::<u64>()) {
+                progress.current = current;
+                progress.total = Some(total);
+                return true;
+            }
+        }
+        return false;
+    }
+    let rest = if let Some(rest) = trimmed.strip_prefix("warm:") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("warm") {
+        let rest = rest.trim_start();
+        // Only the count line ("warm    2000 of ..."), not "warm over ...".
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return false;
+        }
+        rest
+    } else {
+        return false;
+    };
+    if let Some((current, after)) = rest.split_once(" of ") {
+        let total = after.split_whitespace().next().unwrap_or("");
+        if let (Ok(current), Ok(total)) = (current.trim().parse::<u64>(), total.parse::<u64>()) {
+            progress.current = current;
+            progress.total = Some(total);
+            return true;
+        }
+    }
+    false
+}
+
+/// The versioned, line-flushed events `larp prepare` writes: exact phase,
+/// done/total, compiled/cached/aliased/failed, speed and ETA.
+fn parse_prepare_event(line: &str, previous: &JobProgress) -> Option<(JobProgress, Option<String>)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let event = value.get("event").and_then(serde_json::Value::as_str)?;
+    if event != "prepare" && event != "prepare_result" {
+        return None;
+    }
+    let mut progress = previous.clone();
+    let phase = value.get("phase").and_then(serde_json::Value::as_str);
+    let done = value
+        .get("done")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| value.get("compiled").and_then(serde_json::Value::as_u64))
+        .unwrap_or(progress.current);
+    progress.current = done;
+    if let Some(total) = value.get("total").and_then(serde_json::Value::as_u64) {
+        progress.total = Some(total);
+    }
+    if let Some(total) = value
+        .get("planned_title_pipelines")
+        .and_then(serde_json::Value::as_u64)
+    {
+        progress.total = Some(total);
+    }
+    for (key, field) in [
+        ("compiled", &mut progress.compiled),
+        ("cached", &mut progress.cached),
+        ("aliased", &mut progress.aliased),
+        ("failed", &mut progress.failed),
+    ] {
+        if let Some(n) = value.get(key).and_then(serde_json::Value::as_u64) {
+            *field = n;
+        }
+    }
+    if let Some(speed) = value
+        .get("speed_per_sec")
+        .and_then(serde_json::Value::as_f64)
+    {
+        progress.speed_per_second = Some(speed as f32);
+    }
+    if let Some(eta) = value.get("eta_secs").and_then(serde_json::Value::as_u64) {
+        progress.eta_seconds = Some(eta);
+    }
+    if let Some(total) = progress.total.filter(|n| *n > 0) {
+        progress.percent = Some((progress.current as f32 / total as f32).clamp(0.0, 1.0) * 100.0);
+    }
+    let friendly = match phase {
+        Some("scan") => Some("Scanning game files…".to_string()),
+        Some("translate") => Some("Translating shaders…".to_string()),
+        Some("compile") => Some("Compiling native pipelines…".to_string()),
+        Some("commit") => Some("Committing cache…".to_string()),
+        _ if event == "prepare_result" => {
+            if value.get("complete").and_then(serde_json::Value::as_bool) == Some(true) {
+                Some("Ready".to_string())
+            } else if value.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+                Some("Paused".to_string())
+            } else if value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true) {
+                Some("Cancelled".to_string())
+            } else {
+                Some("Preparation incomplete".to_string())
+            }
+        }
+        _ => None,
+    };
+    Some((progress, friendly))
+}
+
 fn parse_progress(
     kind: JobKind,
     line: &str,
@@ -905,6 +1507,9 @@ fn parse_progress(
     let mut progress = previous.clone();
     let mut changed = false;
     if matches!(kind, JobKind::WarmUsed | JobKind::WarmFull) {
+        // `larp warm`: "warm progress: 512/60619 (0 without a stored shader)",
+        // and the final "warm: 60000 of 60619 made in 82.4 s (...)".
+        changed |= parse_warm_counts(trimmed, &mut progress);
         if trimmed.contains(" unique to make") {
             let before = trimmed.split(" unique to make").next()?;
             let segment = before.rsplit(';').next().unwrap_or(before).trim();
@@ -950,12 +1555,30 @@ fn parse_progress(
                 changed = true;
             }
         }
+    } else if kind == JobKind::Run {
+        // `larp run --warm`: the same progress lines before the title is
+        // mapped ("warm progress: ...", then "warm ... of ... made"), so
+        // Play shows the compile too.
+        changed |= parse_warm_counts(trimmed, &mut progress);
     } else if kind == JobKind::Shaders
         && (trimmed.ends_with("shaders in the cache") || trimmed.contains(" shaders in the cache,"))
     {
         if let Some(n) = parse_leading_number(trimmed) {
             progress.current = n;
             changed = true;
+        }
+    } else if kind == JobKind::Shaders {
+        // `larp translate`: "programs     N translated of M (...)".
+        if let Some(rest) = trimmed.strip_prefix("programs") {
+            let rest = rest.trim();
+            if let Some((current, after)) = rest.split_once(" translated of ") {
+                let total = after.split_whitespace().next().unwrap_or("");
+                if let (Ok(current), Ok(total)) = (current.parse::<u64>(), total.parse::<u64>()) {
+                    progress.current = current;
+                    progress.total = Some(total);
+                    changed = true;
+                }
+            }
         }
     }
     if !changed {
@@ -1064,5 +1687,85 @@ mod tests {
         .unwrap();
         assert_eq!(progress.current, 1000);
         assert_eq!(progress.total, None);
+    }
+
+    #[test]
+    fn parses_warm_live_progress_lines() {
+        let progress = parse_progress(
+            JobKind::WarmFull,
+            "warm progress: 512/60619 (3 without a stored shader; 512 queued)",
+            &JobProgress::default(),
+            10,
+        )
+        .unwrap();
+        assert_eq!(progress.current, 512);
+        assert_eq!(progress.total, Some(60619));
+        assert!(progress.eta_seconds.unwrap() > 0);
+
+        let progress = parse_progress(
+            JobKind::WarmUsed,
+            "warm: 60000 of 60619 made in 82.4 s (3 without a stored shader)",
+            &JobProgress::default(),
+            82,
+        )
+        .unwrap();
+        assert_eq!(progress.current, 60000);
+        assert_eq!(progress.total, Some(60619));
+    }
+
+    #[test]
+    fn parses_run_warm_progress_lines() {
+        let progress = parse_progress(
+            JobKind::Run,
+            "warm progress: 1200/60619 (0 without a stored shader)",
+            &JobProgress::default(),
+            12,
+        )
+        .unwrap();
+        assert_eq!(progress.current, 1200);
+        assert_eq!(progress.total, Some(60619));
+        assert!(progress.percent.unwrap() > 0.0);
+
+        let progress = parse_progress(
+            JobKind::Run,
+            "warm           60619 of 60619 pipeline creations made (0 without a stored shader)",
+            &JobProgress::default(),
+            90,
+        )
+        .unwrap();
+        assert_eq!(progress.current, 60619);
+        assert_eq!(progress.total, Some(60619));
+        assert_eq!(progress.percent, Some(100.0));
+    }
+
+    #[test]
+    fn ignores_non_warm_run_lines() {
+        assert!(parse_progress(
+            JobKind::Run,
+            "mapped at      0x7ff6a0000000 (preferred 0x140000000)",
+            &JobProgress::default(),
+            1,
+        )
+        .is_none());
+        assert!(parse_progress(
+            JobKind::Run,
+            "title exited with 0",
+            &JobProgress::default(),
+            1,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ignores_warm_done_line() {
+        // The command's last line is a creation count, not a make count; it
+        // must not overwrite the warm's own final "N of M made".
+        assert!(parse_progress(
+            JobKind::WarmUsed,
+            "warm: done, 83487 of 83487 creations queued (0 without a stored shader)",
+            &JobProgress::default(),
+            1,
+        )
+        .is_none());
     }
 }

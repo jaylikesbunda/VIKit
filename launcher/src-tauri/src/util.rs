@@ -139,6 +139,11 @@ pub fn is_probably_game_exe(path: &Path) -> bool {
         "dotnet",
         "vcredist",
         "dxsetup",
+        "victory",
+        "vikit",
+        "viper",
+        "guest-loader",
+        "shvi_",
     ]
     .iter()
     .any(|bad| name.contains(bad))

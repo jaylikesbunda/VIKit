@@ -4,7 +4,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { api, errorText } from './api';
 import type { LauncherActions } from './actions';
 import { NavBar, type NavKey } from './components/NavRail';
-import type { CacheStats, GameEntry, HardwareInfo, JobLogEvent, JobSnapshot, LauncherConfig, VictoryStatus } from './types';
+import type { CacheStats, GameEntry, HardwareInfo, JobLogEvent, JobSnapshot, LauncherConfig, RuntimeStatusEntry, VictoryStatus } from './types';
 import { Home } from './views/Home';
 import { Library } from './views/Library';
 import { Downloads } from './views/Downloads';
@@ -23,6 +23,7 @@ export default function App() {
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
   const [victory, setVictory] = useState<VictoryStatus | null>(null);
+  const [runtimes, setRuntimes] = useState<RuntimeStatusEntry[]>([]);
   const [nav, setNav] = useState<NavKey>('home');
   const [search, setSearch] = useState('');
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
@@ -37,9 +38,13 @@ export default function App() {
     try { setCacheStats(await api.getCacheStats()); } catch { /* non-fatal */ }
   }, []);
 
+  const refreshRuntimes = useCallback(async () => {
+    try { setRuntimes(await api.listRuntimes()); } catch { /* non-fatal */ }
+  }, []);
+
   useEffect(() => {
-    Promise.allSettled([api.getConfig(), api.listJobs(), api.getCacheStats(), api.getHardwareInfo(), api.getVictoryStatus()]).then((results) => {
-      const [cfg, jobList, cache, hw, bin] = results;
+    Promise.allSettled([api.getConfig(), api.listJobs(), api.getCacheStats(), api.getHardwareInfo(), api.getVictoryStatus(), api.listRuntimes()]).then((results) => {
+      const [cfg, jobList, cache, hw, bin, rts] = results;
       if (cfg.status === 'fulfilled') {
         setConfig(cfg.value);
         
@@ -53,28 +58,55 @@ export default function App() {
       if (cache.status === 'fulfilled') setCacheStats(cache.value);
       if (hw.status === 'fulfilled') setHardware(hw.value);
       if (bin.status === 'fulfilled') setVictory(bin.value);
+      if (rts.status === 'fulfilled') setRuntimes(rts.value);
     });
   }, [notify]);
 
   useEffect(() => {
+    const pendingJobs = new Map<string, JobSnapshot>();
+    const pendingLogs = new Map<string, string[]>();
+    const flush = () => {
+      if (pendingJobs.size > 0) {
+        const batch = Array.from(pendingJobs.values());
+        pendingJobs.clear();
+        setJobs((current) => {
+          const map = new Map(current.map((j) => [j.id, j]));
+          for (const item of batch) map.set(item.id, item);
+          return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+        });
+      }
+      if (pendingLogs.size > 0) {
+        const batch = new Map(pendingLogs);
+        pendingLogs.clear();
+        setLogs((current) => {
+          const next = { ...current };
+          for (const [jobId, added] of batch) {
+            const lines = [...(next[jobId] ?? []), ...added];
+            next[jobId] = lines.slice(-500);
+          }
+          return next;
+        });
+      }
+    };
+    const timer = window.setInterval(flush, 150);
+
     const unlisteners: Array<Promise<() => void>> = [
       listen<JobSnapshot>('job-update', (event) => {
-        setJobs((current) => {
-          const rest = current.filter((job) => job.id !== event.payload.id);
-          return [event.payload, ...rest].sort((a, b) => b.createdAt - a.createdAt);
-        });
+        pendingJobs.set(event.payload.id, event.payload);
       }),
       listen<JobLogEvent>('job-log', (event) => {
-        setLogs((current) => {
-          const lines = [...(current[event.payload.jobId] ?? []), event.payload.line];
-          return { ...current, [event.payload.jobId]: lines.slice(-500) };
-        });
+        const list = pendingLogs.get(event.payload.jobId);
+        if (list) list.push(event.payload.line);
+        else pendingLogs.set(event.payload.jobId, [event.payload.line]);
       }),
       listen('config-changed', () => {
         api.getConfig().then(setConfig).catch(() => undefined);
       }),
     ];
-    return () => { unlisteners.forEach((unlisten) => unlisten.then((fn) => fn()).catch(() => undefined)); };
+    return () => {
+      window.clearInterval(timer);
+      unlisteners.forEach((unlisten) => unlisten.then((fn) => fn()).catch(() => undefined));
+    };
   }, []);
 
   const guarded = useCallback(async (work: () => Promise<void>) => {
@@ -132,9 +164,15 @@ export default function App() {
       setNav('downloads');
       notify(full ? 'Full preparation queued' : 'Preparation queued', 'success');
     }),
-    play: async (game) => guarded(async () => {
-      await api.playGame(game.id);
-      notify(`Started ${game.title}`, 'success');
+    play: async (game, noMods = false) => guarded(async () => {
+      await api.playGame(game.id, noMods);
+      notify(
+        noMods
+          ? `Preparing, then starting ${game.title} (vanilla)`
+          : `Preparing, then starting ${game.title}`,
+        'success',
+      );
+      setNav('downloads');
     }),
     locateExecutable: async (game) => guarded(async () => {
       const path = await open({ multiple: false, filters: [{ name: 'Windows executable', extensions: ['exe'] }] });
@@ -143,9 +181,18 @@ export default function App() {
       setConfig(next);
       notify('Executable updated', 'success');
     }),
-    stopJob: async (job) => guarded(async () => { await api.cancelJob(job.id); }),
-    pauseJob: async (job) => guarded(async () => { await api.pauseJob(job.id); }),
-    resumeJob: async (job) => guarded(async () => { await api.resumeJob(job.id); }),
+    stopJob: async (job) => guarded(async () => {
+      const updated = await api.cancelJob(job.id);
+      setJobs((current) => [updated, ...current.filter((j) => j.id !== updated.id)].sort((a, b) => b.createdAt - a.createdAt));
+    }),
+    pauseJob: async (job) => guarded(async () => {
+      const updated = await api.pauseJob(job.id);
+      setJobs((current) => [updated, ...current.filter((j) => j.id !== updated.id)].sort((a, b) => b.createdAt - a.createdAt));
+    }),
+    resumeJob: async (job) => guarded(async () => {
+      const updated = await api.resumeJob(job.id);
+      setJobs((current) => [updated, ...current.filter((j) => j.id !== updated.id)].sort((a, b) => b.createdAt - a.createdAt));
+    }),
     updateGame: async (game) => guarded(async () => {
       const next = await api.upsertGame(game);
       setConfig(next);
@@ -179,6 +226,7 @@ export default function App() {
         const next = await api.updateSettings(settings);
         setConfig(next);
         setVictory(await api.getVictoryStatus());
+        await refreshRuntimes();
         await refreshCacheStats();
         notify('Settings saved', 'success');
         return true;
@@ -187,12 +235,53 @@ export default function App() {
         return false;
       }
     },
+    upsertRuntime: async (runtime) => {
+      try {
+        const next = await api.upsertRuntime(runtime);
+        setConfig(next);
+        await refreshRuntimes();
+        notify(`Saved runtime "${runtime.name}"`, 'success');
+        return true;
+      } catch (error) {
+        notify(errorText(error), 'error');
+        return false;
+      }
+    },
+    removeRuntime: async (runtimeId) => guarded(async () => {
+      const next = await api.removeRuntime(runtimeId);
+      setConfig(next);
+      await refreshRuntimes();
+      notify('Runtime removed', 'success');
+    }),
+    setActiveRuntime: async (runtimeId) => guarded(async () => {
+      await api.setActiveRuntime(runtimeId);
+      const next = await api.getConfig();
+      setConfig(next);
+      await refreshRuntimes();
+      notify('Active runtime updated', 'success');
+    }),
+    refreshRuntimes,
+    updateModFeeds: async (feeds) => guarded(async () => {
+      const next = await api.updateModFeeds(feeds);
+      setConfig(next);
+      notify('Mod sources updated', 'success');
+    }),
     openFolder: async (path) => guarded(async () => { await api.openFolder(path); }),
     openCacheFolder: async () => guarded(async () => { await api.openCacheFolder(); }),
     openLogsFolder: async () => guarded(async () => { await api.openLogsFolder(); }),
     openConfigFolder: async () => guarded(async () => { await api.openConfigFolder(); }),
+    openSavesFolder: async (game) => guarded(async () => { await api.openSavesFolder(game.id); }),
+    copyDiagnostics: async (game) => guarded(async () => {
+      const text = await api.copyDiagnostics(game.id);
+      try {
+        await navigator.clipboard.writeText(text);
+        notify('Diagnostics copied to the clipboard', 'success');
+      } catch {
+        notify('Could not copy automatically; export the diagnostics bundle instead', 'error');
+      }
+    }),
     refreshCacheStats,
-  }), [guarded, notify, refreshCacheStats, selectedGameId]);
+  }), [guarded, notify, refreshCacheStats, refreshRuntimes, selectedGameId]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -242,21 +331,21 @@ export default function App() {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-ink-950 text-mist-100">
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <NavBar nav={nav} onNavigate={setNav} downloadCount={downloadCount} jobs={jobs} search={search} onSearch={onSearch} onAdd={actions.addExecutable} />
-        <div className="min-h-0 flex-1">
+        <div className="min-h-0 flex-1 overflow-hidden">
           {!config ? (
             <div className="flex h-full items-center justify-center text-mist-500">Loading…</div>
           ) : nav === 'home' ? (
             <Home games={config.games} jobs={jobs} actions={actions} onOpenGame={openGame} />
           ) : nav === 'library' ? (
-            <Library games={filteredGames} jobs={jobs} logs={logs} settings={config.settings} selectedGameId={selectedGameId} onSelectGame={setSelectedGameId} actions={actions} />
+            <Library games={filteredGames} jobs={jobs} logs={logs} settings={config.settings} runtimes={runtimes} selectedGameId={selectedGameId} onSelectGame={setSelectedGameId} actions={actions} />
           ) : nav === 'downloads' ? (
             <Downloads jobs={jobs} logs={logs} cacheStats={cacheStats} games={config.games} actions={actions} />
           ) : nav === 'mods' ? (
-            <Mods />
+            <Mods games={config.games} modFeeds={config.settings.modFeeds} selectedGameId={selectedGameId} onSelectGame={setSelectedGameId} actions={actions} />
           ) : (
-            <Settings settings={config.settings} hardware={hardware} cacheStats={cacheStats} victory={victory} actions={actions} />
+            <Settings settings={config.settings} hardware={hardware} cacheStats={cacheStats} victory={victory} runtimes={runtimes} actions={actions} />
           )}
         </div>
       </div>

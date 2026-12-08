@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { LauncherActions } from '../actions';
+import { api, errorText } from '../api';
 import { Artwork } from '../components/Artwork';
 import { ArtworkPicker } from '../components/ArtworkPicker';
 import { GameSettingsModal } from '../components/GameSettingsModal';
@@ -10,7 +11,8 @@ import { LogDrawer } from '../components/LogDrawer';
 import { PrimaryButton } from '../components/PrimaryButton';
 import { ProgressBar } from '../components/ProgressBar';
 import { Button, IconButton, Menu, Panel, StatusDot } from '../components/ui';
-import type { ArtworkKind, GameEntry, GlobalSettings, JobSnapshot } from '../types';
+import { UpscalerAlert } from '../components/UpscalerAlert';
+import type { ArtworkKind, GameEntry, GameModsSnapshot, GlobalSettings, JobSnapshot, ModEntry, RuntimeStatusEntry } from '../types';
 import { activePrepareJob, cacheStatus, clsx, formatDate, formatDuration, gameIsPrepared, latestJobForGame, runningGameJob } from '../utils';
 
 interface Props {
@@ -18,6 +20,7 @@ interface Props {
   jobs: JobSnapshot[];
   logs: Record<string, string[]>;
   settings: GlobalSettings;
+  runtimes: RuntimeStatusEntry[];
   selectedGameId: string | null;
   onSelectGame: (id: string | null) => void;
   actions: LauncherActions;
@@ -25,7 +28,7 @@ interface Props {
 
 type Sort = 'recent' | 'alpha' | 'added';
 
-export function Library({ games, jobs, logs, settings, selectedGameId, onSelectGame, actions }: Props) {
+export function Library({ games, jobs, logs, settings, runtimes, selectedGameId, onSelectGame, actions }: Props) {
   const [sort, setSort] = useState<Sort>('recent');
   const sorted = useMemo(() => {
     const list = [...games];
@@ -80,7 +83,7 @@ export function Library({ games, jobs, logs, settings, selectedGameId, onSelectG
       </aside>
 
       {selected ? (
-        <GameDetail key={selected.id} game={selected} jobs={jobs} logs={logs} settings={settings} actions={actions} />
+        <GameDetail key={selected.id} game={selected} jobs={jobs} logs={logs} settings={settings} runtimes={runtimes} actions={actions} />
       ) : (
         <Collection games={sorted} jobs={jobs} actions={actions} onOpen={onSelectGame} />
       )}
@@ -90,7 +93,6 @@ export function Library({ games, jobs, logs, settings, selectedGameId, onSelectG
 
 function Collection({ games, jobs, actions, onOpen }: { games: GameEntry[]; jobs: JobSnapshot[]; actions: LauncherActions; onOpen: (id: string) => void }) {
   const [filter, setFilter] = useState<'all' | 'ready' | 'pending'>('all');
-  const recent = games.filter((g) => g.lastPlayedAt).sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0)).slice(0, 4);
   const shown = games.filter((g) => filter === 'all' || (filter === 'ready' ? gameIsPrepared(g) : !gameIsPrepared(g)));
 
   if (games.length === 0) {
@@ -111,25 +113,6 @@ function Collection({ games, jobs, actions, onOpen }: { games: GameEntry[]; jobs
 
   return (
     <main className="min-h-0 overflow-y-auto px-8 py-7">
-      {recent.length > 0 && (
-        <section className="mb-9">
-          <h2 className="mb-3 text-[13px] font-semibold text-mist-200">Recent games</h2>
-          <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
-            {recent.map((game) => (
-              <button key={game.id} type="button" onClick={() => onOpen(game.id)} className="group text-left outline-none">
-                <div className="relative overflow-hidden rounded-md ring-1 ring-white/[0.06] transition group-hover:ring-white/20 group-focus-visible:ring-white/40">
-                  <Artwork path={game.heroPath ?? game.coverPath} title={game.title} seed={game.id} className="aspect-[16/9] transition duration-300 group-hover:scale-[1.02]" />
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-3 pb-2.5 pt-10">
-                    <div className="truncate text-sm font-semibold text-white">{game.title}</div>
-                    <div className="text-[11px] text-mist-300">{formatDate(game.lastPlayedAt)}</div>
-                  </div>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
       <section>
         <div className="mb-4 flex items-center justify-between gap-3">
           <h2 className="text-[13px] font-semibold text-mist-200">All games <span className="ml-1 font-normal text-mist-500">{shown.length}</span></h2>
@@ -179,7 +162,7 @@ export function CoverCard({ game, jobs, actions, onOpen }: { game: GameEntry; jo
   );
 }
 
-function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; jobs: JobSnapshot[]; logs: Record<string, string[]>; settings: GlobalSettings; actions: LauncherActions }) {
+function GameDetail({ game, jobs, logs, settings, runtimes, actions }: { game: GameEntry; jobs: JobSnapshot[]; logs: Record<string, string[]>; settings: GlobalSettings; runtimes: RuntimeStatusEntry[]; actions: LauncherActions }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [identifyOpen, setIdentifyOpen] = useState(false);
   const [artKind, setArtKind] = useState<ArtworkKind | null>(null);
@@ -187,15 +170,41 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
   const prep = activePrepareJob(jobs, game.id);
   const job = prep ?? latestJobForGame(jobs, game.id);
 
+  const effectiveRuntime = (game.runtimeOverride
+    ? runtimes.find((r) => r.id === game.runtimeOverride)
+    : runtimes.find((r) => r.isActive)) ?? runtimes[0];
   const profile = game.profileOverride ?? settings.profile;
-  const rows: Array<[string, string, boolean]> = [
-    ['Console profile', profile === 'auto' ? 'Auto' : profile === 'series-s' ? 'Series S' : 'Series X', game.profileOverride != null],
-    ['Resolution', resLabel(game.resolutionOverride ?? settings.resolution), game.resolutionOverride != null],
-    ['FPS cap', (game.fpsCapOverride ?? settings.fpsCap) ? `${game.fpsCapOverride ?? settings.fpsCap} fps` : 'Uncapped', game.fpsCapOverride != null],
-    ['Ray tracing', rtLabel(game.rayTracingOverride ?? settings.rayTracing), game.rayTracingOverride != null],
-    ['DLSS', dlssLabel(game.dlssModeOverride ?? settings.dlssMode), game.dlssModeOverride != null],
-    ['Frame generation', (game.frameGenOverride ?? settings.frameGen) ? 'On' : 'Off', game.frameGenOverride != null],
-  ];
+  const effectiveUpscaler = game.upscalerOverride ?? settings.upscaler;
+  const effectiveFgMode = game.frameGenModeOverride ?? settings.frameGenMode;
+  const isLarp = effectiveRuntime?.capabilities.supportsLarp ?? true;
+  const resolution = game.resolutionOverride ?? settings.resolution;
+  const preset = game.dlssModeOverride ?? settings.dlssMode;
+  const refresh = game.displayRefreshOverride ?? settings.displayRefresh;
+  const multiplier = game.frameGenMultiplierOverride ?? settings.frameGenMultiplier;
+  const rows: Array<[string, string, boolean]> = isLarp
+    ? [
+        ['Runtime', effectiveRuntime?.name ?? 'Default', game.runtimeOverride != null],
+        ['Console profile', profile === 'auto' ? 'Auto' : profile === 'series-s' ? 'Series S' : 'Series X', game.profileOverride != null],
+        ['Output', resLabel(resolution), game.resolutionOverride != null],
+        ['Refresh', refresh && refresh !== 60 ? `${refresh} Hz` : 'Auto (60 Hz)', game.displayRefreshOverride != null],
+        ['Upscaler', upscalerLabel(effectiveUpscaler, preset), game.upscalerOverride != null || game.dlssModeOverride != null],
+        ['Frame generation', effectiveFgMode === 'off' ? 'Off' : `${fgLabel(effectiveFgMode, false)} (${effectiveFgMode === 'fsr' ? 2 : multiplier}x)`, game.frameGenModeOverride != null || game.frameGenMultiplierOverride != null],
+        ['Reflex', (game.reflexModeOverride ?? settings.reflexMode) === 'boost' ? 'On + Boost' : (game.reflexModeOverride ?? settings.reflexMode) === 'on' ? 'On' : 'Off', game.reflexModeOverride != null],
+        ['FPS cap', (game.fpsCapOverride ?? settings.fpsCap) ? `${game.fpsCapOverride ?? settings.fpsCap} fps` : 'Uncapped', game.fpsCapOverride != null],
+        ['Texture detail', ({ full: 'Full', 'one-level-down': '1 level down', 'two-levels-down': '2 levels down' } as Record<string, string>)[game.textureDetailOverride ?? settings.textureDetail] ?? 'Full', game.textureDetailOverride != null],
+        ['Card budget', (game.cardBudgetMbOverride ?? settings.cardBudgetMb) ? `${game.cardBudgetMbOverride ?? settings.cardBudgetMb} MB` : 'Auto (VRAM − 2 GiB)', game.cardBudgetMbOverride != null],
+        ['Performance overlay', (game.perfHudOverride ?? settings.perfHud) ? 'On (F9)' : 'Off', game.perfHudOverride != null],
+      ]
+    : [
+        ['Runtime', effectiveRuntime?.name ?? 'Default', game.runtimeOverride != null],
+        ['Console profile', profile === 'auto' ? 'Auto' : profile === 'series-s' ? 'Series S' : 'Series X', game.profileOverride != null],
+        ['Resolution', resLabel(resolution), game.resolutionOverride != null],
+        ['FPS cap', (game.fpsCapOverride ?? settings.fpsCap) ? `${game.fpsCapOverride ?? settings.fpsCap} fps` : 'Uncapped', game.fpsCapOverride != null],
+        ['Ray tracing', rtLabel(game.rayTracingOverride ?? settings.rayTracing), game.rayTracingOverride != null],
+        ['Upscaler', upscalerLabel(effectiveUpscaler, preset), game.upscalerOverride != null || game.dlssModeOverride != null],
+        ['Frame generation', fgLabel(effectiveFgMode, game.frameGenOverride ?? settings.frameGen), game.frameGenModeOverride != null || game.frameGenOverride != null],
+        ['In-game menu', (game.menuOverride ?? settings.menu) ? 'On' : 'Off', game.menuOverride != null],
+      ];
 
   const steps = [
     { label: 'Translate shaders', at: game.preparedShadersAt, kind: 'shaders' },
@@ -204,7 +213,7 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
   ];
 
   return (
-    <main className="min-h-0 overflow-y-auto">
+    <main className="h-full min-h-0 overflow-y-auto">
       <div className="group/hero relative h-[min(46vh,420px)] min-h-[280px] overflow-hidden">
         <Artwork path={game.heroPath ?? game.coverPath} title={game.title} seed={game.id} wide className="absolute inset-0 h-full w-full" />
         <div className="absolute inset-0 bg-gradient-to-t from-ink-950 via-ink-950/30 to-transparent" />
@@ -225,18 +234,18 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
           <Stat icon="refresh" label="Last played" value={formatDate(game.lastPlayedAt)} />
           <Stat icon="layers" label="Cache" value={prep ? prep.phase : cacheStatus(game)} />
           <div className="ml-auto flex items-center gap-2">
+            <IconButton size="lg" icon="mods" label="Manage mods" onClick={() => actions.navigate('mods')} />
             <IconButton size="lg" icon="folder" label="Browse local files" onClick={() => actions.openFolder(game.gameDir)} />
             <IconButton size="lg" icon="gear" label="Properties" onClick={() => setSettingsOpen(true)} />
             <Menu
               trigger={(toggle) => <IconButton size="lg" icon="more" label="More" onClick={toggle} />}
               items={[
-                { label: 'Full pipeline warm', icon: 'layers', onClick: () => actions.prepare(game, true) },
-                { label: 'Properties…', icon: 'sliders', onClick: () => setSettingsOpen(true) },
+                { label: 'Play without mods', icon: 'play', onClick: () => actions.play(game, true) },
                 'divider',
+                { label: 'Full pipeline warm', icon: 'layers', onClick: () => actions.prepare(game, true) },
                 { label: 'Identify game…', icon: 'search', onClick: () => setIdentifyOpen(true) },
                 { label: 'Change artwork…', icon: 'image', onClick: () => setArtKind('cover') },
                 ...(meta?.steamAppId ? [{ label: 'Refresh details', icon: 'refresh' as const, onClick: () => actions.fetchMetadata(game, meta.steamAppId, false) }] : []),
-                { label: 'Locate executable', icon: 'folder', onClick: () => actions.locateExecutable(game) },
                 'divider',
                 { label: 'Remove from library', icon: 'trash', danger: true, onClick: () => actions.removeGame(game) },
               ]}
@@ -247,9 +256,22 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
 
       <div className="grid gap-5 px-8 py-6 xl:grid-cols-[minmax(0,1fr)_320px]">
         <div className="min-w-0 space-y-5">
+          <UpscalerAlert upscaler={effectiveUpscaler} frameGenMode={effectiveFgMode} isLarp={isLarp} />
+          {job && job.status === 'failed' && !prep && (
+            <Panel title="Launch failed">
+              <p className="text-[13px] leading-6 text-red-200">{job.error ?? 'The runtime exited with an error.'}</p>
+              <p className="mt-1 text-xs leading-5 text-mist-500">The shader and pipeline cache is safe. Open the log for the last lines, jump to the saves folder, or copy a diagnostics summary for a bug report.</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button size="sm" icon="terminal" onClick={actions.openLogsFolder}>Open log</Button>
+                <Button size="sm" icon="folder" onClick={() => actions.openSavesFolder(game)}>Open saves</Button>
+                <Button size="sm" icon="copy" onClick={() => actions.copyDiagnostics(game)}>Copy diagnostics</Button>
+              </div>
+              <div className="mt-3"><LogDrawer job={job} lines={logs[job.id] ?? job.logTail} defaultOpen /></div>
+            </Panel>
+          )}
           {meta ? (
             <Panel title="About" action={<Button size="sm" variant="ghost" icon="refresh" onClick={() => actions.fetchMetadata(game, meta.steamAppId, false)}>Refresh</Button>}>
-              {meta.description && <p className="text-[13.5px] leading-6 text-mist-300">{meta.description}</p>}
+              {meta.description ? <p className="text-[13.5px] leading-6 text-mist-300">{meta.description}</p> : <p className="text-[13px] text-mist-500">No description yet. Edit properties to add one.</p>}
               <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-[13px] xl:grid-cols-4">
                 <Fact label="Developer" value={meta.developers.join(', ')} />
                 <Fact label="Publisher" value={meta.publishers.join(', ')} />
@@ -294,7 +316,8 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
         </div>
 
         <div className="space-y-5">
-          <Panel title="Launch configuration" action={<Button size="sm" variant="ghost" onClick={() => setSettingsOpen(true)}>Edit</Button>} bodyClass="p-0">
+          <LibraryModsPanel game={game} actions={actions} />
+          <Panel title="Launch configuration" bodyClass="p-0">
             <dl className="divide-y divide-white/[0.04]">
               {rows.map(([label, value, custom]) => (
                 <div key={label} className="flex items-center justify-between px-4 py-2.5 text-[13px]">
@@ -308,8 +331,7 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
             <div className="text-[11px] font-medium text-mist-500">Executable</div>
             <div className="mt-1 break-all font-mono text-[11px] leading-[18px] text-mist-300">{game.exePath || 'Not set'}</div>
             <div className="mt-3 flex gap-1.5">
-              <Button size="sm" icon="folder" onClick={() => actions.openFolder(game.gameDir)}>Open folder</Button>
-              <Button size="sm" variant="ghost" onClick={() => actions.locateExecutable(game)}>Locate…</Button>
+              <Button size="sm" variant="ghost" onClick={() => actions.locateExecutable(game)}>Locate executable…</Button>
             </div>
           </Panel>
           <button type="button" onClick={() => setArtKind('cover')} className="group/cover relative block w-full overflow-hidden rounded-lg ring-1 ring-white/[0.06] hover:ring-white/20">
@@ -320,8 +342,103 @@ function GameDetail({ game, jobs, logs, settings, actions }: { game: GameEntry; 
       </div>
       {identifyOpen && <IdentifyModal game={game} actions={actions} onClose={() => setIdentifyOpen(false)} />}
       {artKind && <ArtworkPicker game={game} actions={actions} initialKind={artKind} hasGridKey={Boolean(settings.steamgriddbKey)} onClose={() => setArtKind(null)} />}
-      {settingsOpen && <GameSettingsModal game={game} onClose={() => setSettingsOpen(false)} onSave={actions.updateGame} />}
+      {settingsOpen && <GameSettingsModal game={game} runtimes={runtimes} onClose={() => setSettingsOpen(false)} onSave={actions.updateGame} />}
     </main>
+  );
+}
+
+function LibraryModsPanel({ game, actions }: { game: GameEntry; actions: LauncherActions }) {
+  const [snap, setSnap] = useState<GameModsSnapshot | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    api.getGameMods(game.id).then(setSnap).catch(() => undefined);
+  }, [game.id]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const toggle = async (mod: ModEntry) => {
+    setBusyId(mod.id);
+    try {
+      if (mod.kind === 'archive') {
+        if (mod.enabled) {
+          await api.restoreArchiveBackups(game.id);
+        } else {
+          const variant = mod.activeVariant ?? mod.variants[0];
+          if (variant) await api.applyArchiveMod(game.id, mod.id, variant);
+        }
+        load();
+      } else {
+        setSnap(await api.toggleMod(game.id, mod.id, !mod.enabled));
+      }
+    } catch (error) {
+      actions.notify(errorText(error), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const mods = snap?.mods ?? [];
+  const activeCount = mods.filter((m) => m.enabled).length;
+  const shown = mods.slice(0, 4);
+
+  return (
+    <Panel
+      title={
+        <span className="flex items-center gap-2">
+          Mods
+          {activeCount > 0 && (
+            <span className="rounded bg-emerald-400/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+              {activeCount} active
+            </span>
+          )}
+        </span>
+      }
+      bodyClass="p-0"
+    >
+      {shown.length === 0 ? (
+        <div className="px-4 py-4 text-xs leading-5 text-mist-400">
+          No mods installed yet. Add a mod or browse GitHub to customize this game.
+        </div>
+      ) : (
+        <div className="divide-y divide-white/[0.04]">
+          {shown.map((mod) => (
+            <div key={mod.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-medium text-mist-100">{mod.name}</div>
+                {mod.activeVariant && (
+                  <div className="text-[11px] capitalize text-mist-500">{mod.activeVariant}</div>
+                )}
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={mod.enabled}
+                disabled={busyId !== null}
+                onClick={() => toggle(mod)}
+                className={clsx(
+                  'relative h-5 w-9 shrink-0 rounded-full transition',
+                  mod.enabled ? 'bg-emerald-400' : 'bg-white/[0.12]',
+                  busyId === mod.id && 'opacity-50',
+                )}
+              >
+                <span className={clsx('absolute top-0.5 h-4 w-4 rounded-full transition-all', mod.enabled ? 'left-[18px] bg-ink-950' : 'left-0.5 bg-mist-200')} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center justify-between border-t border-white/[0.05] px-4 py-2.5 text-xs">
+        <button type="button" onClick={() => actions.navigate('mods')} className="text-mist-400 transition hover:text-white">
+          Browse mods
+        </button>
+        <button type="button" onClick={() => actions.navigate('mods')} className="font-medium text-mist-200 transition hover:text-white">
+          {mods.length > 0 ? `Manage my ${mods.length} ${mods.length === 1 ? 'mod' : 'mods'}` : 'Add mod'}
+        </button>
+      </div>
+    </Panel>
   );
 }
 
@@ -347,11 +464,21 @@ function Stat({ icon, label, value }: { icon: 'clock' | 'refresh' | 'layers'; la
 }
 
 function resLabel(value: GlobalSettings['resolution']) {
-  return { '1080p': '1080p', '1080p-1440p': '1080p → 1440p', '1440p': '1440p', '4k': '4K' }[value];
+  return { auto: 'Auto', '1080p': '1080p', '1080p-1440p': '1080p → 1440p', '1440p': '1440p', '1664x936': '1664×936', '4k': '4K' }[value];
 }
 function rtLabel(value: GlobalSettings['rayTracing']) {
   return { off: 'Off', 'rt-trace': 'RT Trace', 'rt-bvh-aperture': 'RT + BVH', 'rt-dxr': 'Native DXR' }[value];
 }
 function dlssLabel(value: GlobalSettings['dlssMode']) {
-  return { off: 'Off', dlaa: 'DLAA', quality: 'Quality', balanced: 'Balanced', performance: 'Performance' }[value];
+  return { off: 'Off', dlaa: 'DLAA', quality: 'Quality', balanced: 'Balanced', performance: 'Performance', 'ultra-performance': 'Ultra Performance' }[value];
+}
+function upscalerLabel(backend: GlobalSettings['upscaler'], mode: GlobalSettings['dlssMode']) {
+  if (backend === 'off') return mode === 'off' ? 'Off' : `DLSS (${dlssLabel(mode)})`;
+  const name = backend === 'auto' ? 'Auto' : backend === 'fsr' ? 'FSR 3.1/4' : 'DLSS';
+  return mode === 'off' ? `${name} (Quality)` : `${name} (${dlssLabel(mode)})`;
+}
+function fgLabel(mode: GlobalSettings['frameGenMode'], legacy: boolean) {
+  if (mode === 'fsr') return 'AMD FSR 3.1 FG';
+  if (mode === 'dlss' || legacy) return 'NVIDIA DLSS FG';
+  return 'Off';
 }

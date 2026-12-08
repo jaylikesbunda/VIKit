@@ -41,7 +41,18 @@ TEXT_SUFFIXES = {
 }
 ALLOWED_BINARIES = {
     "core/crates/victory-formats/src/bcpack-tables.bin",
+    "crates/larp-formats/src/bcpack-tables.bin",
+    "larp-core/crates/larp-formats/src/bcpack-tables.bin",
 }
+ALLOWED_DIR_PREFIXES = (
+    "core/crates/victory-hle/src/modules/audio",
+    "crates/larp-hle/src/modules/audio",
+    "larp-core/crates/larp-hle/src/modules/audio",
+)
+ALLOWED_MEDIA_PREFIXES = (
+    "launcher/public/",
+    "launcher/src-tauri/icons/",
+)
 FORBIDDEN_PATTERNS = [
     (re.compile(r"(?i)(?<![A-Za-z0-9])I:[\\/]"), "absolute workspace path"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]"), "absolute user-profile path"),
@@ -67,7 +78,7 @@ def main() -> int:
         rel_dir = Path(dirpath).relative_to(root)
         for d in list(dirnames):
             rel_sub = (rel_dir / d).as_posix()
-            if d in FORBIDDEN_DIRS and rel_sub != "core/crates/victory-hle/src/modules/audio":
+            if d in FORBIDDEN_DIRS and not rel_sub.startswith(ALLOWED_DIR_PREFIXES):
                 bad.append((rel_sub, "forbidden directory"))
                 dirnames.remove(d)
         for fn in filenames:
@@ -77,7 +88,7 @@ def main() -> int:
             if fn in FORBIDDEN_FILES or fn.lower().startswith("handoff-"):
                 bad.append((rel, "internal handoff/review doc"))
                 continue
-            if p.suffix.lower() in BINARY_SUFFIXES and rel not in ALLOWED_BINARIES:
+            if p.suffix.lower() in BINARY_SUFFIXES and rel not in ALLOWED_BINARIES and not rel.startswith(ALLOWED_MEDIA_PREFIXES):
                 bad.append((rel, "binary/media/dump file"))
                 continue
             if fn in SKIP_NAMES or p.suffix.lower() not in TEXT_SUFFIXES:
@@ -99,3 +110,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

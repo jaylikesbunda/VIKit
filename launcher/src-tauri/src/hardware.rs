@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ConsoleProfile;
 
+const GIB: u64 = 1 << 30;
+const MIN_PLAUSIBLE_VRAM: u64 = 64 * (1 << 20);
+const MAX_PLAUSIBLE_VRAM: u64 = 256 * GIB;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuInfo {
@@ -19,6 +23,9 @@ pub struct HardwareInfo {
     pub vram_bytes: u64,
     pub gpu_names: Vec<String>,
     pub gpu_vendor: String,
+    pub cpu_name: String,
+    pub cpu_cores: u32,
+    pub cpu_threads: u32,
     pub suggested_profile: ConsoleProfile,
     pub suggestion_reason: String,
 }
@@ -27,35 +34,104 @@ impl HardwareInfo {
     pub fn is_nvidia(&self) -> bool {
         self.gpu_vendor.eq_ignore_ascii_case("nvidia")
     }
+
+    /// Whether the card can generate frames with DLSS (RTX 40-series or
+    /// newer). Best-effort from the adapter name: an unknown name is not
+    /// claimed, and the launcher falls back to AMD FSR frame generation.
+    pub fn supports_dlss_frame_generation(&self) -> bool {
+        if !self.is_nvidia() {
+            return false;
+        }
+        let names = self.gpu_names.join(" ").to_ascii_lowercase();
+        if names.contains("rtx 40") || names.contains("rtx 50") {
+            return true;
+        }
+        // Model numbers without the generation word (`GeForce RTX 4070`).
+        names
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| part.len() == 4)
+            .any(|part| part.starts_with("40") || part.starts_with("50"))
+    }
 }
 
 pub fn detect_hardware() -> HardwareInfo {
     let ram_bytes = physical_memory_bytes();
     let gpus = detect_gpus();
-    let vram_bytes = gpus.iter().map(|g| g.vram_bytes).max().unwrap_or(0);
-    let gpu_names: Vec<String> = gpus.iter().map(|g| g.name.clone()).collect();
+    let vram_bytes = gpus.first().map_or(0, |gpu| gpu.vram_bytes);
+    let gpu_names: Vec<String> = gpus.iter().map(|gpu| gpu.name.clone()).collect();
     let gpu_vendor = vendor_for(&gpu_names);
-    let ram_gb = ram_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
-    let vram_gb = vram_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
-    let series_s = (vram_gb > 0.0 && vram_gb <= 12.5) || (ram_gb > 0.0 && ram_gb <= 20.5);
-    let suggested_profile = if series_s {
-        ConsoleProfile::SeriesS
-    } else {
-        ConsoleProfile::SeriesX
-    };
-    let suggestion_reason = if vram_bytes == 0 && ram_bytes == 0 {
-        "hardware memory could not be detected; Series X is the default".to_string()
-    } else {
-        format!("{vram_gb:.1} GB VRAM / {ram_gb:.1} GB RAM detected")
-    };
+    let (cpu_name, cpu_cores, cpu_threads) = detect_cpu();
+    let (suggested_profile, suggestion_reason) =
+        suggest_profile(vram_bytes, ram_bytes, cpu_threads, &gpu_names);
     HardwareInfo {
         ram_bytes,
         vram_bytes,
         gpu_names,
         gpu_vendor,
+        cpu_name,
+        cpu_cores,
+        cpu_threads,
         suggested_profile,
         suggestion_reason,
     }
+}
+
+/// Pick a console profile from what was actually detected. Each branch records
+/// the fact that decided it, so the UI never has to guess why.
+fn suggest_profile(
+    vram_bytes: u64,
+    ram_bytes: u64,
+    cpu_threads: u32,
+    gpu_names: &[String],
+) -> (ConsoleProfile, String) {
+    let vram = vram_bytes as f64 / GIB as f64;
+    let ram = ram_bytes as f64 / GIB as f64;
+    if vram_bytes == 0 && ram_bytes == 0 && cpu_threads == 0 {
+        return (
+            ConsoleProfile::SeriesX,
+            "Memory and CPU could not be detected; Series X is the safe default".into(),
+        );
+    }
+    let integrated = gpu_names.iter().any(|name| is_integrated_gpu(name));
+    if vram_bytes > 0 && !integrated && vram <= 12.5 {
+        return (
+            ConsoleProfile::SeriesS,
+            format!("{vram:.1} GB of dedicated video memory fits Series S"),
+        );
+    }
+    if ram_bytes > 0 && ram <= 20.5 {
+        return (
+            ConsoleProfile::SeriesS,
+            format!("{ram:.1} GB of system memory fits Series S"),
+        );
+    }
+    if cpu_threads > 0 && cpu_threads <= 8 {
+        return (
+            ConsoleProfile::SeriesS,
+            format!("{cpu_threads} CPU threads are closest to the Series S target"),
+        );
+    }
+    let detail = if vram_bytes > 0 {
+        format!("{vram:.1} GB VRAM")
+    } else {
+        "video memory unknown".into()
+    };
+    (
+        ConsoleProfile::SeriesX,
+        format!("{detail}, {ram:.1} GB RAM, {cpu_threads} threads are closest to Series X"),
+    )
+}
+
+fn is_integrated_gpu(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("uhd graphics")
+        || name.contains("iris")
+        || name.contains("hd graphics")
+        || name.contains("radeon(tm) graphics")
+        || name.contains("radeon graphics")
+        || name.contains("vega 8")
+        || name.contains("vega 11")
+        || name.contains("apple m")
 }
 
 fn vendor_for(names: &[String]) -> String {
@@ -67,7 +143,10 @@ fn vendor_for(names: &[String]) -> String {
         || all.contains("gtx")
     {
         "nvidia".into()
-    } else if all.contains("amd") || all.contains("radeon") {
+    } else if all.contains("amd")
+        || all.contains("radeon")
+        || all.contains("advanced micro devices")
+    {
         "amd".into()
     } else if all.contains("intel") || all.contains("arc") {
         "intel".into()
@@ -76,14 +155,49 @@ fn vendor_for(names: &[String]) -> String {
     }
 }
 
+fn is_software_adapter(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "microsoft basic display",
+        "microsoft basic render",
+        "remote display",
+        "indirect display",
+        "virtual display",
+        "virtualbox",
+        "vmware",
+        "hyper-v",
+        "citrix",
+        "parsec",
+        "dameware",
+        "spacedesk",
+        "displaylink",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+fn plausible_vram(bytes: u64) -> u64 {
+    if !(MIN_PLAUSIBLE_VRAM..=MAX_PLAUSIBLE_VRAM).contains(&bytes) || bytes == u64::from(u32::MAX) {
+        0
+    } else {
+        bytes
+    }
+}
+
 #[cfg(windows)]
 fn physical_memory_bytes() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::SystemInformation::{
+        GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
 
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-        status.ullTotalPhys
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
+        return status.ullTotalPhys;
+    }
+    let mut kib = 0u64;
+    if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 {
+        kib.saturating_mul(1024)
     } else {
         0
     }
@@ -99,45 +213,139 @@ fn detect_gpus() -> Vec<GpuInfo> {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
-    let mut gpus = Vec::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(class) = hklm
-        .open_subkey(r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}")
-    else {
-        return gpus;
-    };
-    for key_name in class.enum_keys().filter_map(Result::ok) {
-        if !key_name.chars().all(|c| c.is_ascii_digit()) {
-            continue;
+    let class_path =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let class = hklm
+        .open_subkey(class_path)
+        .or_else(|_| {
+            hklm.open_subkey(
+                r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+            )
+        })
+        .ok();
+    let mut gpus: Vec<GpuInfo> = Vec::new();
+    if let Some(class) = class {
+        for key_name in class.enum_keys().filter_map(Result::ok) {
+            if !key_name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(key) = class.open_subkey(&key_name) else {
+                continue;
+            };
+            let name: String = key.get_value("DriverDesc").unwrap_or_default();
+            let name = name.trim().to_owned();
+            if name.is_empty() || is_software_adapter(&name) {
+                continue;
+            }
+            let vram_bytes = vram_from_key(&key);
+            let vendor = vendor_for(std::slice::from_ref(&name));
+            if let Some(existing) = gpus
+                .iter_mut()
+                .find(|gpu| gpu.name.eq_ignore_ascii_case(&name))
+            {
+                existing.vram_bytes = existing.vram_bytes.max(vram_bytes);
+            } else {
+                gpus.push(GpuInfo {
+                    name,
+                    vram_bytes,
+                    vendor,
+                });
+            }
         }
-        let Ok(key) = class.open_subkey(&key_name) else {
-            continue;
-        };
-        let name: String = key.get_value("DriverDesc").unwrap_or_default();
-        if name.trim().is_empty() {
-            continue;
-        }
-        let vram_bytes = key
-            .get_value::<u64, _>("HardwareInformation.qwMemorySize")
-            .or_else(|_| {
-                key.get_value::<u32, _>("HardwareInformation.qwMemorySize")
-                    .map(u64::from)
-            })
-            .or_else(|_| key.get_value::<u32, _>("AdapterRAM").map(u64::from))
-            .unwrap_or(0);
-        gpus.push(GpuInfo {
-            vendor: vendor_for(std::slice::from_ref(&name)),
-            name,
-            vram_bytes,
-        });
     }
-    gpus.sort_by_key(|g| std::cmp::Reverse(g.vram_bytes));
+    gpus.sort_by(|a, b| {
+        b.vram_bytes
+            .cmp(&a.vram_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     gpus
+}
+
+#[cfg(windows)]
+fn vram_from_key(key: &winreg::RegKey) -> u64 {
+    let qword = key
+        .get_value::<u64, _>("HardwareInformation.qwMemorySize")
+        .ok()
+        .map(plausible_vram)
+        .filter(|value| *value > 0);
+    if let Some(value) = qword {
+        return value;
+    }
+    // Some drivers store the same QWORD as raw binary.
+    if let Ok(raw) = key.get_raw_value("HardwareInformation.qwMemorySize") {
+        if raw.bytes.len() >= 8 {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&raw.bytes[..8]);
+            let value = plausible_vram(u64::from_le_bytes(bytes));
+            if value > 0 {
+                return value;
+            }
+        }
+    }
+    key.get_value::<u32, _>("HardwareInformation.MemorySize")
+        .ok()
+        .map(|value| plausible_vram(u64::from(value)))
+        .filter(|value| *value > 0)
+        .or_else(|| {
+            key.get_value::<u32, _>("AdapterRAM")
+                .ok()
+                .map(|value| plausible_vram(u64::from(value)))
+                .filter(|value| *value > 0 && *value != 4 * GIB)
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn detect_cpu() -> (String, u32, u32) {
+    use windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformation;
+    use windows_sys::Win32::System::SystemInformation::{
+        RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let name = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        .ok()
+        .and_then(|key| key.get_value::<String, _>("ProcessorNameString").ok())
+        .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
+        .unwrap_or_else(|| "Unknown CPU".into());
+
+    let threads = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1);
+    let mut length = 0u32;
+    // SAFETY: a size query with no buffer.
+    unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut length) };
+    let mut cores = 0u32;
+    if length as usize >= std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>() {
+        let count = length as usize / std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        let mut records: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
+            vec![unsafe { std::mem::zeroed() }; count];
+        // SAFETY: the buffer is exactly the size the API asked for.
+        if unsafe { GetLogicalProcessorInformation(records.as_mut_ptr(), &mut length) } != 0 {
+            cores = records
+                .iter()
+                .filter(|record| record.Relationship == RelationProcessorCore)
+                .count() as u32;
+        }
+    }
+    if cores == 0 {
+        cores = (threads / 2).max(1);
+    }
+    (name, cores, threads)
 }
 
 #[cfg(not(windows))]
 fn detect_gpus() -> Vec<GpuInfo> {
     Vec::new()
+}
+
+#[cfg(not(windows))]
+fn detect_cpu() -> (String, u32, u32) {
+    ("Unknown CPU".into(), 0, 0)
 }
 
 #[cfg(windows)]
@@ -177,7 +385,89 @@ mod tests {
     fn detects_gpu_vendor_from_names() {
         assert_eq!(vendor_for(&["NVIDIA Example".into()]), "nvidia");
         assert_eq!(vendor_for(&["AMD Radeon Example".into()]), "amd");
+        assert_eq!(vendor_for(&["Advanced Micro Devices, Inc.".into()]), "amd");
         assert_eq!(vendor_for(&["Intel Arc Example".into()]), "intel");
         assert_eq!(vendor_for(&["Basic Display".into()]), "unknown");
+    }
+
+    #[test]
+    fn skips_software_and_virtual_adapters() {
+        assert!(is_software_adapter("Microsoft Basic Display Adapter"));
+        assert!(is_software_adapter("VMware SVGA 3D"));
+        assert!(is_software_adapter("Parsec Virtual Display"));
+        assert!(!is_software_adapter("NVIDIA GeForce RTX 3060"));
+        assert!(!is_software_adapter("AMD Radeon RX 7900 XTX"));
+    }
+
+    #[test]
+    fn rejects_implausible_video_memory() {
+        assert_eq!(plausible_vram(0), 0);
+        assert_eq!(plausible_vram(u64::from(u32::MAX)), 0);
+        assert_eq!(plausible_vram(64 << 20), 64 << 20);
+        assert_eq!(plausible_vram(512 * GIB), 0);
+    }
+
+    #[test]
+    fn a_twelve_gigabyte_card_is_series_s() {
+        let (profile, reason) =
+            suggest_profile(12 * GIB, 32 * GIB, 12, &["NVIDIA GeForce RTX 3060".into()]);
+        assert_eq!(profile, ConsoleProfile::SeriesS);
+        assert!(reason.contains("video memory"), "{reason}");
+    }
+
+    #[test]
+    fn dlss_frame_generation_needs_a_40_series_or_newer_nvidia_card() {
+        let card = |name: &str, vendor: &str| HardwareInfo {
+            ram_bytes: 32 * GIB,
+            vram_bytes: 12 * GIB,
+            gpu_names: vec![name.into()],
+            gpu_vendor: vendor.into(),
+            cpu_name: "Example CPU".into(),
+            cpu_cores: 8,
+            cpu_threads: 16,
+            suggested_profile: ConsoleProfile::SeriesS,
+            suggestion_reason: "test".into(),
+        };
+        assert!(!card("NVIDIA GeForce RTX 3060", "nvidia").supports_dlss_frame_generation());
+        assert!(!card("AMD Radeon RX 7900 XTX", "amd").supports_dlss_frame_generation());
+        assert!(card("NVIDIA GeForce RTX 4070", "nvidia").supports_dlss_frame_generation());
+        assert!(card("NVIDIA GeForce RTX 4090", "nvidia").supports_dlss_frame_generation());
+        assert!(card("NVIDIA GeForce RTX 5070 Ti", "nvidia").supports_dlss_frame_generation());
+    }
+
+    #[test]
+    fn a_discrete_card_with_roomy_memory_is_series_x() {
+        let (profile, reason) =
+            suggest_profile(24 * GIB, 32 * GIB, 16, &["NVIDIA GeForce RTX 4090".into()]);
+        assert_eq!(profile, ConsoleProfile::SeriesX);
+        assert!(reason.contains("24.0 GB VRAM"), "{reason}");
+    }
+
+    #[test]
+    fn an_igpu_does_not_claim_its_shared_memory_as_dedicated() {
+        let (profile, _) = suggest_profile(
+            16 * GIB,
+            16 * GIB,
+            12,
+            &["Intel(R) UHD Graphics 770".into()],
+        );
+        assert_eq!(profile, ConsoleProfile::SeriesS);
+    }
+
+    #[test]
+    fn an_eight_thread_machine_falls_back_to_series_s() {
+        let (profile, reason) = suggest_profile(0, 32 * GIB, 8, &[]);
+        assert_eq!(profile, ConsoleProfile::SeriesS);
+        assert!(reason.contains("threads"), "{reason}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_this_machine_without_panicking() {
+        let hardware = detect_hardware();
+        eprintln!("detected hardware: {hardware:?}");
+        assert!(!hardware.cpu_name.is_empty());
+        assert!(hardware.cpu_threads > 0, "no logical processors detected");
+        assert!(hardware.ram_bytes > 0, "no physical memory detected");
     }
 }

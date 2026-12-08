@@ -1,22 +1,39 @@
 # Third-Party Notices
 
 This repository contains clean-room runtime code, shader/texture tooling, and
-synthetic test fixtures. It contains no third-party software binaries, game
-files, copyrighted assets, keys, or DRM bypasses.
+synthetic test fixtures. The source tree contains no third-party software
+binaries, game files, copyrighted assets, keys, or DRM bypasses. Launcher
+release builds additionally embed the redistributable Microsoft Agility SDK 620
+`D3D12Core.dll` and the official SDL3 `SDL3.dll`; neither binary is stored in
+the repository.
 
 Copyright (C) 2026 VIKit contributors.
 
-VIKit is licensed under **GPL-3.0** (see `LICENSE`). Per-file origin,
+VIKit is licensed under **GPL-3.0-or-later** (see `LICENSE`). Per-file origin,
 modification notices, and the GPL-3.0 §5(a) statements for adapted files are in
 `LICENSES/PROVENANCE.md`.
 
-## Integrated GPL-3.0 Component
+## Integrated GPL-3.0-or-later Component
 
 - **XValkyrie** (<https://github.com/sammwyy/xvalkyrie>), GPL-3.0. Adapted into
   `tools/gdk-host` (`src/acphal.c`) and `tools/devicex-proxy`
   (`devicex_xdesc`, `devicex_cpuup`). Those files stay **GPL-3.0-or-later** and
   carry dated GPL-3.0 §5(a) modification notices in their headers and in
   `LICENSES/PROVENANCE.md`.
+- **larp**, GPL-3.0-or-later. The generic function-entry detour mechanism in
+  `core/crates/victory-loader/src/listed_hooks/entry.rs`, the demand-
+  committed heap model in `core/crates/victory-gpu/src/wc_demand.rs`, the
+  streamed-texture band-drop logic in `core/crates/victory-gpu/src/texture_drop.rs`,
+  the graphics-heap announcement feed in `core/crates/victory-gpu/src/heap_feed.rs`,
+  and the 256-byte transient constant-alignment experiment in
+  `core/crates/victory-gpu/src/cbalign.rs` are adapted from larp implementations
+  and remain GPL-3.0-or-later; see `LICENSES/PROVENANCE.md`.
+- **larp runtime source and the `extras` additions** (GPL-3.0-or-later).
+  `larp-core/` is the open compatibility layer; `scripts`/CI build it as
+  `larp.exe`, which the launcher embeds. The smoothness and stability
+  additions recorded in the `extras` patch and notes (against the upstream
+  `67a25de` source drop) modify that tree and are offered under the same
+  GPL-3.0-or-later terms; see `LICENSES/PROVENANCE.md`.
 
 ## Included Dependencies and Reference Data (MIT / Permissive)
 
@@ -34,13 +51,6 @@ The projects below were consulted for published Xbox Series / GDK ABI facts,
 vtable layouts, and shader semantics. **No source code from these projects is
 copied or redistributed in this repository.**
 
-- **VIctory** (<https://github.com/Marvisak/VIctory>), GPL-3.0-or-later.
-  Consulted for console runtime ABI facts (`QueryApiImpl` GUIDs, offline
-  `XUser` / `XNetworking` / `GameInput` / `DirectStorage` slot maps and
-  layouts, deferred PSO compilation). Reimplemented VIKit files are
-  GPL-3.0-or-later and listed in `LICENSES/PROVENANCE.md`.
-- **xcl** (<https://github.com/ivall/xcl>), GPL-2.0-only. Consulted for
-  console device/list layout documentation. Not integrated.
 - **ScarlettX** (<https://github.com/Freminet/ScarlettX>). Consulted for
   published ABI documentation (`QueryApiImpl`, `d3d12_xs` surface). Not
   integrated.

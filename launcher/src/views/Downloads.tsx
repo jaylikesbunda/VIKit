@@ -16,9 +16,20 @@ interface Props {
 }
 
 const live = ['queued', 'running', 'cancelling', 'paused'];
+const statusRank: Record<string, number> = { running: 0, cancelling: 1, paused: 2, queued: 3 };
+const kindRank: Record<string, number> = {
+  'prepare-playable': 0,
+  'prepare-full': 0,
+  shaders: 1,
+  'warm-used': 2,
+  'warm-full': 2,
+  run: 3,
+};
 
 export function Downloads({ jobs, logs, cacheStats, games, actions }: Props) {
-  const active = jobs.filter((job) => job.kind !== 'run' && live.includes(job.status));
+  const active = jobs
+    .filter((job) => job.kind !== 'run' && live.includes(job.status))
+    .sort((a, b) => (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9) || (kindRank[a.kind] ?? 9) - (kindRank[b.kind] ?? 9));
   const [current, ...queued] = active;
   const finished = jobs.filter((job) => !live.includes(job.status)).slice(0, 12);
   const gameFor = (job: JobSnapshot) => games.find((g) => g.id === job.gameId);
@@ -26,7 +37,7 @@ export function Downloads({ jobs, logs, cacheStats, games, actions }: Props) {
 
   return (
     <div className="h-full overflow-y-auto px-8 py-7">
-      <PageHeader title="Downloads" subtitle="Shader translation and pipeline warm-up. Pausing is cache-safe and resumable.">
+      <PageHeader title="Downloads" subtitle="Offline preparation: translate referenced shaders, compile native pipelines, and checkpoint every completed blob. Pause and resume are cache-safe.">
         <Button size="sm" variant="ghost" icon="folder" onClick={actions.openCacheFolder}>Cache</Button>
         <Button size="sm" variant="ghost" icon="terminal" onClick={actions.openLogsFolder}>Logs</Button>
       </PageHeader>
@@ -47,19 +58,29 @@ export function Downloads({ jobs, logs, cacheStats, games, actions }: Props) {
                   <div className="flex gap-2">
                     {current.status === 'running' && <Button icon="pause" onClick={() => actions.pauseJob(current)}>Pause</Button>}
                     {current.status === 'paused' && <Button variant="primary" icon="play" onClick={() => actions.resumeJob(current)}>Resume</Button>}
-                    <Button variant="danger" onClick={() => actions.stopJob(current)}>Cancel</Button>
+                    <Button variant="danger" disabled={current.status === 'cancelling'} onClick={() => actions.stopJob(current)}>
+                      {current.status === 'cancelling' ? 'Stopping…' : 'Cancel'}
+                    </Button>
                   </div>
                 </div>
                 <div className="mt-auto pt-4">
                   <div className="mb-2 flex items-end justify-between text-xs text-mist-400">
-                    <span className="text-2xl font-semibold tabular-nums text-mist-50">{current.progress.percent != null ? `${Math.round(current.progress.percent)}%` : '—'}</span>
+                    <span className="text-2xl font-semibold tabular-nums text-mist-50">{current.progress.percent != null ? `${Math.round(current.progress.percent)}%` : '-'}</span>
                     <span className="flex gap-5 tabular-nums">
                       <span>{current.progress.current}{current.progress.total ? ` / ${current.progress.total}` : ''} items</span>
-                      <span>{current.progress.speedPerSecond ? `${current.progress.speedPerSecond.toFixed(1)}/s` : '—'}</span>
+                      <span>{current.progress.speedPerSecond ? `${current.progress.speedPerSecond.toFixed(1)}/s` : '-'}</span>
                       <span>ETA {formatEta(current.progress.etaSeconds)}</span>
                     </span>
                   </div>
                   <ProgressBar className="h-1.5" percent={current.progress.percent} indeterminate={current.status === 'running' && current.progress.percent == null} />
+                  {(current.kind === 'prepare-playable' || current.kind === 'prepare-full') && (
+                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] tabular-nums text-mist-500">
+                      <span>compiled {current.progress.compiled}</span>
+                      <span>cached {current.progress.cached}</span>
+                      <span>aliases saved {current.progress.aliased}</span>
+                      <span className={current.progress.failed ? 'text-red-300' : ''}>failed {current.progress.failed}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -93,7 +114,7 @@ export function Downloads({ jobs, logs, cacheStats, games, actions }: Props) {
           <div className="text-xs text-mist-500">cache · {cacheStats?.fileCount ?? 0} files</div>
           {usedPct != null && <ProgressBar className="mt-4" percent={usedPct} />}
           <div className="mt-2 flex justify-between text-xs text-mist-500"><span>{formatBytes(cacheStats?.diskFreeBytes)} free</span><span>of {formatBytes(cacheStats?.diskTotalBytes)}</span></div>
-          <div className="mt-4 truncate font-mono text-[11px] text-mist-500" title={cacheStats?.cacheDir}>{cacheStats?.cacheDir ?? '—'}</div>
+          <div className="mt-4 truncate font-mono text-[11px] text-mist-500" title={cacheStats?.cacheDir}>{cacheStats?.cacheDir ?? '-'}</div>
         </Panel>
       </div>
     </div>

@@ -108,6 +108,79 @@ pub fn search_steam(term: &str) -> Result<Vec<MetadataMatch>, String> {
         .unwrap_or_default())
 }
 
+/// Picks a Steam match for automatic lookup only when the candidate title
+/// genuinely matches `query` (prevents console-only or unreleased sequels from
+/// pulling artwork/descriptions from older games in the same series).
+pub fn best_auto_match<'a>(
+    query: &str,
+    candidates: &'a [MetadataMatch],
+) -> Option<&'a MetadataMatch> {
+    let q_tokens = title_tokens(query);
+    if q_tokens.is_empty() {
+        return None;
+    }
+    let q_nums: Vec<&str> = q_tokens
+        .iter()
+        .filter(|t| t.chars().all(|c| c.is_ascii_digit()))
+        .map(String::as_str)
+        .collect();
+
+    candidates
+        .iter()
+        .filter(|c| {
+            let c_tokens = title_tokens(&c.name);
+            if c_tokens.is_empty() {
+                return false;
+            }
+            // Every query token must be present in the candidate title.
+            if !q_tokens.iter().all(|qt| c_tokens.iter().any(|ct| ct == qt)) {
+                return false;
+            }
+            // Every numeric/sequel token in the candidate must match the query's
+            // numbers (and vice versa), so "Game 6" never matches "Game 5" or "Game City".
+            let c_nums: Vec<&str> = c_tokens
+                .iter()
+                .filter(|t| t.chars().all(|c| c.is_ascii_digit()))
+                .map(String::as_str)
+                .collect();
+            if q_nums != c_nums {
+                return false;
+            }
+            // Reject candidates with too many extra unrelated words (e.g. spin-offs).
+            c_tokens.len() <= q_tokens.len() + 2
+        })
+        .min_by_key(|c| title_tokens(&c.name).len().abs_diff(q_tokens.len()))
+}
+
+fn title_tokens(input: &str) -> Vec<String> {
+    input
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_token(&s.to_ascii_lowercase()))
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "the" | "edition" | "definitive" | "remastered" | "enhanced" | "legacy"
+            )
+        })
+        .collect()
+}
+
+fn normalize_token(tok: &str) -> String {
+    match tok {
+        "ii" => "2".into(),
+        "iii" => "3".into(),
+        "iv" => "4".into(),
+        "v" => "5".into(),
+        "vi" => "6".into(),
+        "vii" => "7".into(),
+        "viii" => "8".into(),
+        "ix" => "9".into(),
+        "x" => "10".into(),
+        other => other.to_string(),
+    }
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -321,5 +394,34 @@ mod tests {
         assert!(steam_art_urls(10, "cover")[0].ends_with("/10/library_600x900_2x.jpg"));
         assert!(steam_art_urls(10, "logo")[0].ends_with("logo.png"));
         assert!(steam_art_urls(10, "bogus").is_empty());
+    }
+
+    #[test]
+    fn auto_match_rejects_wrong_sequel_or_spinoff() {
+        let candidates = vec![
+            MetadataMatch {
+                app_id: 10,
+                name: "Example Auto: Coastal City".into(),
+                thumb: None,
+            },
+            MetadataMatch {
+                app_id: 20,
+                name: "Example Auto V".into(),
+                thumb: None,
+            },
+        ];
+        assert!(best_auto_match("Example Auto VI", &candidates).is_none());
+        let with_match = vec![
+            candidates[0].clone(),
+            MetadataMatch {
+                app_id: 30,
+                name: "Example Auto 6".into(),
+                thumb: None,
+            },
+        ];
+        assert_eq!(
+            best_auto_match("Example Auto VI", &with_match).map(|m| m.app_id),
+            Some(30)
+        );
     }
 }

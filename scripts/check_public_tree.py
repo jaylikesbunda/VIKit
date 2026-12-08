@@ -19,6 +19,10 @@ import subprocess
 from pathlib import Path
 
 MAX_BYTES = 2 * 1024 * 1024
+# The neutral source Title Pack contains large reconstructed HLSL files and
+# split JSON recipe shards, each deliberately below this bound. No compiled
+# shader or game bytecode is permitted there.
+MAX_PACK_BYTES = 4 * 1024 * 1024
 FORBIDDEN_DIRS = {
     "extract", "incoming", "third_party", "wiki", "readback", "video",
     "audio", "release", "build", "out", "target", "node_modules",
@@ -56,7 +60,21 @@ TEXT = {".rs", ".lock", ".py", ".md", ".txt", ".cmd", ".bat", ".ps1", ".json", "
         ".svg", ".gitignore", ""}
 ALLOWED_BINARIES = {
     "core/crates/victory-formats/src/bcpack-tables.bin",
+    # Same upstream-derived BCPack tables, renamed with the larp runtime.
+    "crates/larp-formats/src/bcpack-tables.bin",
+    "larp-core/crates/larp-formats/src/bcpack-tables.bin",
 }
+# Audio module directories are source code, not game audio dumps. The
+# launcher's own branding icons are release assets, not game media.
+ALLOWED_DIR_PREFIXES = (
+    "core/crates/victory-hle/src/modules/audio/",
+    "crates/larp-hle/src/modules/audio/",
+    "larp-core/crates/larp-hle/src/modules/audio/",
+)
+ALLOWED_MEDIA_PREFIXES = (
+    "launcher/public/",
+    "launcher/src-tauri/icons/",
+)
 SELF = Path(__file__).name
 DECODER_LOCAL_TABLES = {"opcodes.py", "opcodes-gfx1013.json"}
 # Licence material and GPL notices are allowed to contain GPL text.
@@ -110,14 +128,15 @@ def walk_files() -> list[Path]:
 def problems(p: Path) -> str | None:
     if p.parts[:2] == ("tools", "shader-decode") and p.name in DECODER_LOCAL_TABLES:
         return "game-corpus-derived decoder table"
-    if any(part in FORBIDDEN_DIRS for part in p.parts[:-1]) and not p.as_posix().startswith("core/crates/victory-hle/src/modules/audio/"):
+    if any(part in FORBIDDEN_DIRS for part in p.parts[:-1]) and not p.as_posix().startswith(ALLOWED_DIR_PREFIXES):
         return "forbidden directory"
     if any(part == ".git" or part.startswith(".backup") for part in p.parts[:-1]):
         return "nested repo / backup"
-    if p.suffix.lower() in FORBIDDEN_SUFFIXES and p.as_posix() not in ALLOWED_BINARIES:
+    if p.suffix.lower() in FORBIDDEN_SUFFIXES and p.as_posix() not in ALLOWED_BINARIES and not p.as_posix().startswith(ALLOWED_MEDIA_PREFIXES):
         return "binary, media or dump data"
-    if p.stat().st_size > MAX_BYTES:
-        return "larger than %d KB" % (MAX_BYTES // 1024)
+    limit = MAX_PACK_BYTES if p.parts and p.parts[0] == "packs" else MAX_BYTES
+    if p.stat().st_size > limit:
+        return "larger than %d KB" % (limit // 1024)
     if p.suffix.lower() in TEXT and p.name not in (SELF, "check_scrub.py"):
         text = p.read_text(encoding="utf-8", errors="replace")
         for pattern, why in LOCAL:
@@ -149,3 +168,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

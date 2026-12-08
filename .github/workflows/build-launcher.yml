@@ -23,6 +23,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check public tree
+        working-directory: .
+        run: python scripts/check_public_tree.py --tracked
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -35,29 +39,96 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo (runtime + launcher)
+      - name: Cache Cargo (larp runtime + launcher)
         uses: swatinem/rust-cache@v2
         with:
           workspaces: |
-            core
+            larp-core
             launcher/src-tauri
 
-      - name: Build embedded VIKit runtime (victory.exe)
-        working-directory: core
-        run: cargo build -p victory --release --locked
+      - name: Build tracked larp runtime
+        working-directory: larp-core
+        run: cargo build -p larp --release --locked
 
-      - name: Build embedded diagnostics runtime (profiles and A/B runs)
-        working-directory: core
-        run: cargo build -p victory --profile diag --features diagnostics --locked
+      - name: Download pinned DXC and verify SHA-256
+        shell: pwsh
+        run: |
+          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "dxc_2026_09_29.zip"
+          $zipSha = "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1"
+          $dxcSha = "aa7965b3763d9c710baaa5a28cedcc633449962a75d1391d161a85304a41b3e2"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $zipSha) { throw "DXC archive SHA-256 mismatch: $actual" }
+          $root = Join-Path $env:RUNNER_TEMP "dxc-1.9.2609"
+          Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+          $dxc = Join-Path $root "bin/x64/dxc.exe"
+          if (-not (Test-Path -LiteralPath $dxc)) { throw "dxc.exe not found in the pinned archive" }
+          $actual = (Get-FileHash -LiteralPath $dxc -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $dxcSha) { throw "dxc.exe SHA-256 mismatch: $actual" }
+          "VIKIT_DXC=$dxc" >> $env:GITHUB_ENV
+
+      - name: Compile the source Title Pack with pinned DXC
+        working-directory: .
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE "launcher/src-tauri/target/title-pack"
+          python -I scripts/build_title_pack.py packs/b99f876b74d4a77f $out --dxc $env:VIKIT_DXC --require-count 86
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VIKIT_EMBED_TITLE_PACK=$out" >> $env:GITHUB_ENV
+
+      - name: Download Agility SDK 620 D3D12Core.dll (NuGet, SHA-256 verified)
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP "Microsoft.Direct3D.D3D12.1.620.2.nupkg"
+          $zip = Join-Path $env:RUNNER_TEMP "Microsoft.Direct3D.D3D12.1.620.2.zip"
+          $uri = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg"
+          $nupkgSha = "70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc"
+          $coreSha = "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0"
+          Invoke-WebRequest -Uri $uri -OutFile $package -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $nupkgSha) { throw "Agility SDK package SHA-256 mismatch: $actual" }
+          Copy-Item -LiteralPath $package -Destination $zip -Force
+          $root = Join-Path $env:RUNNER_TEMP "d3d12-1.620.2"
+          Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+          $core = Join-Path $root "build/native/bin/x64/D3D12Core.dll"
+          if (-not (Test-Path -LiteralPath $core)) { throw "D3D12Core.dll not found in the 1.620.2 package" }
+          $actual = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $coreSha) { throw "D3D12Core.dll SHA-256 mismatch: $actual" }
+          "VIKIT_D3D12_CORE=$core" >> $env:GITHUB_ENV
+
+      - name: Download official SDL3 DLL (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip"
+          $zipSha = "274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417"
+          $dllSha = "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1"
+          $zip = Join-Path $env:RUNNER_TEMP "SDL3-3.4.22-win32-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $zipSha) { throw "SDL3 archive SHA-256 mismatch: $actual" }
+          $root = Join-Path $env:RUNNER_TEMP "sdl3-3.4.22"
+          Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+          $dll = Get-ChildItem -LiteralPath $root -Recurse -Filter SDL3.dll | Select-Object -First 1
+          if (-not $dll) { throw "SDL3.dll not found in the verified SDL3 3.4.22 archive" }
+          $actual = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $dllSha) { throw "SDL3.dll SHA-256 mismatch: $actual" }
+          "VIKIT_SDL3=$($dll.FullName)" >> $env:GITHUB_ENV
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Check formatting
+      - name: Check launcher formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
-      - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run launcher tests with embedded manifest
+        shell: pwsh
+        run: |
+          $env:VIKIT_EMBED_LARP = (Resolve-Path "..\larp-core\target\release\larp.exe").Path
+          $env:VIKIT_EMBED_D3D12_CORE = $env:VIKIT_D3D12_CORE
+          $env:VIKIT_EMBED_SDL3 = $env:VIKIT_SDL3
+          cargo test --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
@@ -65,34 +136,52 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
-      - name: Build all-in-one Tauri release (embedded runtime)
+      - name: Build all-in-one Tauri release (embedded larp + SDK DLLs + Title Pack)
         shell: pwsh
         run: |
-          $victory = (Resolve-Path "..\core\target\release\victory.exe").Path
-          if (-not (Test-Path $victory)) { throw "embedded runtime not found: $victory" }
-          $env:VIKIT_EMBED_VICTORY = $victory
-          $diag = (Resolve-Path "..\core\target\diag\victory.exe").Path
-          if (-not (Test-Path $diag)) { throw "embedded diagnostics runtime not found: $diag" }
-          $env:VIKIT_EMBED_VICTORY_DIAG = $diag
+          $larp = (Resolve-Path "..\larp-core\target\release\larp.exe").Path
+          if (-not (Test-Path $larp)) { throw "embedded larp runtime not found: $larp" }
+          if (-not (Test-Path $env:VIKIT_D3D12_CORE)) { throw "D3D12Core.dll not staged" }
+          if (-not (Test-Path $env:VIKIT_SDL3)) { throw "SDL3.dll not staged" }
+          if (-not (Test-Path $env:VIKIT_EMBED_TITLE_PACK)) { throw "compiled Title Pack not staged" }
+          $env:VIKIT_EMBED_LARP = $larp
+          $env:VIKIT_EMBED_D3D12_CORE = $env:VIKIT_D3D12_CORE
+          $env:VIKIT_EMBED_SDL3 = $env:VIKIT_SDL3
+          $env:VIKIT_EMBED_NOTICES = (Resolve-Path "..").Path
           npm run tauri -- build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify standalone exe and create portable archive
+      - name: Verify embedded manifest and create portable archive
         shell: pwsh
         run: |
           $exe = "src-tauri/target/release/vikit-launcher.exe"
           $zip = "src-tauri/target/release/vikit-launcher-portable.zip"
           if (-not (Test-Path $exe)) { throw "portable executable not found: $exe" }
+          $manifestFile = Get-ChildItem "src-tauri/target/release/build" -Recurse -Filter bundle-manifest.json |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $manifestFile) { throw "embedded bundle manifest was not generated" }
+          $manifest = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
+          $names = @($manifest.components | ForEach-Object { $_.name })
+          foreach ($required in @("VIKIT_EMBED_LARP", "VIKIT_EMBED_D3D12_CORE", "VIKIT_EMBED_SDL3", "VIKIT_EMBED_TITLE_PACK", "VIKIT_EMBED_NOTICES")) {
+            if ($names -notcontains $required) { throw "bundle manifest is missing $required" }
+          }
+          $pack = $manifest.components | Where-Object { $_.name -eq "VIKIT_EMBED_TITLE_PACK" } | Select-Object -First 1
+          if ($pack.dxil -ne 86) { throw "embedded Title Pack has $($pack.dxil) DXIL replacements, expected 86" }
           $sizeMb = (Get-Item $exe).Length / 1MB
           Write-Host ("Standalone vikit-launcher.exe size: {0:N2} MB" -f $sizeMb)
-          if ($sizeMb -lt 20) { throw "vikit-launcher.exe is unexpectedly small ($sizeMb MB); the runtimes may not be embedded" }
+          if ($sizeMb -lt 25) { throw "vikit-launcher.exe is unexpectedly small ($sizeMb MB); runtime or pack may be missing" }
+          $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  vikit-launcher.exe" | Set-Content "src-tauri/target/release/vikit-launcher.sha256"
           Compress-Archive -Path $exe -DestinationPath $zip -Force
+          Write-Host "SHA-256: $sha"
 
       - name: Upload standalone executable (no dependencies)
         uses: actions/upload-artifact@v4
         with:
           name: vikit-launcher-standalone-exe
-          path: launcher/src-tauri/target/release/vikit-launcher.exe
+          path: |
+            launcher/src-tauri/target/release/vikit-launcher.exe
+            launcher/src-tauri/target/release/vikit-launcher.sha256
           if-no-files-found: error
 
       - name: Upload installer artifact
@@ -115,5 +204,6 @@ jobs:
         with:
           files: |
             launcher/src-tauri/target/release/vikit-launcher.exe
+            launcher/src-tauri/target/release/vikit-launcher.sha256
             launcher/src-tauri/target/release/bundle/nsis/*.exe
             launcher/src-tauri/target/release/vikit-launcher-portable.zip

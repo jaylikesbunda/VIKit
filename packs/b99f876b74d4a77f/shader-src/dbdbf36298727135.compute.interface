@@ -1,0 +1,4 @@
+user 7 group-base                              # Other(260) at user-data dword 7: the first group in x
+strides                                        # t255, with the heap's buffer views made ready (the body's buffers)
+sampler 0 00000000 00c00000 18500000 00000000  # s0: the body's alpha-test samples
+sampler 1 00000092 00c00000 14000000 00000000  # s1: the SampleGrad of the texture at slot 1 +0x100

@@ -1,0 +1,868 @@
+//! Offline first-time preparation: a title pack's reconstructed pipeline
+//! recipes are resolved against the user's own game files, their shaders are
+//! translated into the runtime's normal shader cache, and the selected native
+//! PSO descriptors are compiled into the normal blob cache.
+//!
+//! The pack owns every title-specific selector, descriptor, priority key and
+//! recipe. This module only reads that data and drives the title-neutral
+//! translator and D3D12 pipeline builder. It never executes the title.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::created::Listed;
+use super::host::HostPipeline;
+use super::make::Pending;
+use super::Shader;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tier {
+    Playable,
+    Full,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Playable => "playable",
+            Tier::Full => "full",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Tier> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "playable" => Some(Tier::Playable),
+            "full" => Some(Tier::Full),
+            _ => None,
+        }
+    }
+}
+
+/// One title pipeline from the pack's compact recipe metadata.
+#[derive(Clone, Debug)]
+pub struct RecipeRecord {
+    /// Stage and the hash of the shader container it names.
+    pub shaders: Vec<(String, String)>,
+    /// A stream's subobjects, type and data; `None` for a compute creation.
+    pub state: Option<Vec<(u32, Vec<u8>)>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrepareOptions {
+    pub tier: Tier,
+    pub driver_workers: usize,
+    pub translation_workers: usize,
+    pub checkpoint: PathBuf,
+    pub pack_digest: String,
+    pub executable_digest: String,
+    pub settings_hash: String,
+    pub priority_keys: HashSet<String>,
+    pub quad_keys: HashSet<String>,
+    pub records: Vec<RecipeRecord>,
+    pub containers: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrepareReport {
+    pub tier: String,
+    pub planned_title_pipelines: u64,
+    pub unique_native_descriptors: u64,
+    pub aliases_saved: u64,
+    pub root_sigs_interned: u64,
+    pub d3d12_pso_calls: u64,
+    pub cache_hits: u64,
+    pub compiled: u64,
+    pub failed: u64,
+    pub translated: u64,
+    pub translation_cache_hits: u64,
+    pub samplers_primed: u64,
+    pub skipped_complete: u64,
+    pub pause_requested: bool,
+    pub cancel_requested: bool,
+    pub complete: bool,
+    pub translation_ms: u64,
+    pub root_signature_ms: u64,
+    pub driver_wait_ms: u64,
+    pub driver_compile_ms: u64,
+    pub blob_write_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    Pause,
+    Cancel,
+}
+
+#[derive(Default)]
+struct Controller {
+    active: bool,
+    stop: Option<StopReason>,
+    done: BTreeSet<String>,
+    failed: BTreeSet<String>,
+    checkpoint: Option<Checkpoint>,
+    started: Option<Instant>,
+    compiled: u64,
+    cached: u64,
+    last_line: Option<Instant>,
+}
+
+struct Checkpoint {
+    path: PathBuf,
+    header: String,
+    writer: BufWriter<File>,
+    dirty: usize,
+}
+
+static CONTROLLER: Mutex<Controller> = Mutex::new(Controller {
+    active: false,
+    stop: None,
+    done: BTreeSet::new(),
+    failed: BTreeSet::new(),
+    checkpoint: None,
+    started: None,
+    compiled: 0,
+    cached: 0,
+    last_line: None,
+});
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_REASON: AtomicUsize = AtomicUsize::new(0);
+static FINISHED_AT_START: AtomicU64 = AtomicU64::new(0);
+
+fn stop_reason() -> Option<StopReason> {
+    if !STOP_REQUESTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    match STOP_REASON.load(Ordering::Relaxed) {
+        2 => Some(StopReason::Cancel),
+        _ => Some(StopReason::Pause),
+    }
+}
+
+/// Clear a previous stop request at the start of a new preparation command.
+pub fn reset_stop() {
+    STOP_REQUESTED.store(false, Ordering::Relaxed);
+    STOP_REASON.store(0, Ordering::Relaxed);
+}
+
+/// Ask a running preparation to stop admitting work. In-flight driver
+/// compiles finish; completed blobs and checkpoint rows are flushed.
+pub fn request_stop(reason: StopReason) {
+    STOP_REASON.store(if reason == StopReason::Cancel { 2 } else { 1 }, Ordering::Relaxed);
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+    super::make::stop_workers();
+    if let Ok(mut c) = CONTROLLER.lock() {
+        c.stop = Some(reason);
+    }
+}
+
+/// Whether this process is an offline preparation that has been asked to stop.
+pub(crate) fn stopping() -> bool {
+    STOP_REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Public check for the front end's scan phase.
+pub fn stop_requested() -> bool {
+    stopping()
+}
+
+/// `pause`, `cancel`, or `None`, for the front end's scan phase.
+pub fn requested_stop_reason() -> Option<&'static str> {
+    match stop_reason() {
+        Some(StopReason::Pause) => Some("pause"),
+        Some(StopReason::Cancel) => Some("cancel"),
+        None => None,
+    }
+}
+
+fn runtime_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// The current title pack's BLAKE3 over its small metadata and recipe files.
+/// It is the identity mixed into preparation checkpoints; raw shader sources
+/// are deliberately not needed at runtime.
+pub fn current_pack_digest() -> Option<String> {
+    let raw = std::env::var_os("LARP_TITLE_PACK")?;
+    let dir = PathBuf::from(raw);
+    let dir = if dir.is_dir() { dir } else { dir.parent()?.to_path_buf() };
+    let mut files = Vec::new();
+    collect_pack_files(&dir, &dir, &mut files);
+    files.sort();
+    let mut h = blake3::Hasher::new();
+    for (name, path) in files {
+        if let Ok(bytes) = std::fs::read(&path) {
+            h.update(name.as_bytes());
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+    }
+    Some(h.finalize().to_hex()[..32].to_owned())
+}
+
+fn collect_pack_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_pack_files(base, &path, out);
+        } else if path.is_file() {
+            if let Ok(relative) = path.strip_prefix(base) {
+                out.push((relative.to_string_lossy().replace('\\', "/"), path));
+            }
+        }
+    }
+}
+
+/// The switches a preparation and a run must agree on for a checkpoint to
+/// describe the blobs a run will ask for.
+pub fn current_settings_hash() -> String {
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| {
+            let key = key.to_ascii_uppercase();
+            key.starts_with("LARP_")
+                && !matches!(
+                    key.as_str(),
+                    "LARP_CACHE_DIR" | "LARP_GAME_DIR" | "LARP_DATA_DIR" | "LARP_TITLE_PACK"
+                        | "LARP_PIPELINE_WORKERS" | "LARP_DRIVER_WORKERS"
+                )
+        })
+        .collect();
+    vars.sort();
+    let mut h = blake3::Hasher::new();
+    h.update(runtime_version().as_bytes());
+    for (key, value) in vars {
+        h.update(key.as_bytes());
+        h.update(b"=");
+        h.update(value.as_bytes());
+        h.update(&[0]);
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+fn adapter_identity() -> String {
+    crate::host::adapter_identity().unwrap_or_else(|| "unknown-adapter".to_owned())
+}
+
+fn stamp(tier: Tier, pack: &str, exe: &str, settings: &str) -> String {
+    format!(
+        "runtime_version={}\npack_digest={pack}\nexecutable_digest={exe}\nadapter={}\nsettings_hash={settings}\ntier={}",
+        runtime_version(),
+        adapter_identity(),
+        tier.as_str()
+    )
+}
+
+fn default_checkpoint() -> PathBuf {
+    super::blobs::dir()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("prepare-checkpoint.txt")
+}
+
+fn read_checkpoint(path: &Path) -> (String, BTreeSet<String>, bool) {
+    let Ok(file) = File::open(path) else {
+        return (String::new(), BTreeSet::new(), false);
+    };
+    let mut lines = BufReader::new(file).lines();
+    let mut header = String::new();
+    let mut complete = false;
+    for line in lines.by_ref().map_while(Result::ok) {
+        if line == "--" {
+            break;
+        }
+        if line == "complete=true" {
+            complete = true;
+        } else if line != "complete=false" {
+            if !header.is_empty() {
+                header.push('\n');
+            }
+            header.push_str(&line);
+        }
+    }
+    let mut done = BTreeSet::new();
+    for line in lines.map_while(Result::ok) {
+        let key = line.trim();
+        if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            done.insert(key.to_ascii_lowercase());
+        }
+    }
+    (header, done, complete)
+}
+
+fn open_checkpoint(path: &Path, header: &str, done: &BTreeSet<String>) -> Result<Checkpoint, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("opening checkpoint {}: {e}", path.display()))?;
+    writeln!(file, "{header}").map_err(|e| format!("writing {}: {e}", path.display()))?;
+    writeln!(file, "complete=false\n--").map_err(|e| format!("writing {}: {e}", path.display()))?;
+    for key in done {
+        writeln!(file, "{key}").map_err(|e| format!("writing {}: {e}", path.display()))?;
+    }
+    file.sync_data().map_err(|e| format!("syncing {}: {e}", path.display()))?;
+    let writer = BufWriter::new(file);
+    Ok(Checkpoint {
+        path: path.to_path_buf(),
+        header: header.to_owned(),
+        writer,
+        dirty: 0,
+    })
+}
+
+fn checkpoint_note_key(key: &str, cached: bool) {
+    let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.active || !c.done.insert(key.to_owned()) {
+        return;
+    }
+    if cached {
+        c.cached += 1;
+    } else {
+        c.compiled += 1;
+    }
+    if let Some(cp) = c.checkpoint.as_mut() {
+        let _ = writeln!(cp.writer, "{key}");
+        cp.dirty += 1;
+        if cp.dirty >= 64 {
+            let _ = cp.writer.flush();
+            let _ = cp.writer.get_ref().sync_data();
+            cp.dirty = 0;
+        }
+    }
+    let done = c.done.len();
+    drop(c);
+    if done % 512 == 0 {
+        super::blobs::flush_index();
+    }
+}
+
+/// A title pipeline alias whose durable blob was already present.
+pub(crate) fn note_key_cached(key: &str) {
+    checkpoint_note_key(key, true);
+}
+
+/// A title pipeline alias whose native descriptor was just compiled.
+pub(crate) fn note_key_completed(key: &str) {
+    checkpoint_note_key(key, false);
+}
+
+/// A selected title pipeline whose host PSO could not be made.
+pub(crate) fn note_pipeline_failed(key: &str) {
+    let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+    if c.active {
+        c.failed.insert(key.to_owned());
+    }
+}
+
+fn flush_checkpoint() {
+    let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cp) = c.checkpoint.as_mut() {
+        let _ = cp.writer.flush();
+        let _ = cp.writer.get_ref().sync_data();
+        cp.dirty = 0;
+    }
+}
+
+fn finish_checkpoint(complete: bool, total: u64) -> Result<(), String> {
+    let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut cp) = c.checkpoint.take() else {
+        return Ok(());
+    };
+    let _ = cp.writer.flush();
+    let _ = cp.writer.get_ref().sync_data();
+    let tmp = cp.path.with_extension("tmp");
+    let mut file = File::create(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
+    writeln!(file, "{}", cp.header).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    writeln!(file, "complete={complete}").map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    writeln!(file, "planned={total}").map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    writeln!(file, "--").map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    for key in &c.done {
+        writeln!(file, "{key}").map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    }
+    file.sync_data().map_err(|e| format!("syncing {}: {e}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, &cp.path).map_err(|e| format!("publishing {}: {e}", cp.path.display()))?;
+    Ok(())
+}
+
+/// Whether a completed, compatible preparation checkpoint exists. Used by
+/// Play's `--warm` path so it can skip the whole pre-launch pass.
+pub fn checkpoint_complete(tier: Tier) -> bool {
+    if crate::host::adapter_identity().is_none() {
+        let _ = crate::host::ensure();
+    }
+    let path = default_checkpoint();
+    let (header, done, complete) = read_checkpoint(&path);
+    if !complete || done.is_empty() {
+        return false;
+    }
+    let pack = current_pack_digest().unwrap_or_default();
+    let exe = std::env::var("LARP_TITLE_EXE_DIGEST").unwrap_or_default();
+    let settings = current_settings_hash();
+    let wanted = stamp(tier, &pack, &exe, &settings);
+    header == wanted
+        || (tier == Tier::Playable
+            && header == stamp(Tier::Full, &pack, &exe, &settings))
+}
+
+/// The first 32 hex digits of a file's BLAKE3, the preparation identity of
+/// the title executable.
+pub fn executable_digest(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().to_hex()[..32].to_owned())
+}
+
+fn emit(line: &str) {
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
+
+fn emit_progress(c: &mut Controller, phase: &str, done: u64, total: u64, extra: &str) {
+    let elapsed = c.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
+    let speed = if elapsed > 0.0 { done as f64 / elapsed } else { 0.0 };
+    let eta = if speed > 0.0 && total > done {
+        ((total - done) as f64 / speed).ceil() as u64
+    } else {
+        0
+    };
+    emit(&format!(
+        "{{\"event\":\"prepare\",\"phase\":\"{phase}\",\"done\":{done},\"total\":{total},\"compiled\":{},\"cached\":{},\"aliased\":0,\"failed\":{},\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}{extra}}}",
+        c.compiled, c.cached, c.failed.len()
+    ));
+    c.last_line = Some(Instant::now());
+}
+
+fn select_records(options: &PrepareOptions) -> Result<Vec<Listed>, String> {
+    let mut selected = Vec::new();
+    for record in &options.records {
+        let shaders: Vec<(&'static str, String)> = record
+            .shaders
+            .iter()
+            .map(|(stage, hash)| {
+                let stage = match stage.as_str() {
+                    "vertex" => "vertex",
+                    "pixel" => "pixel",
+                    "compute" => "compute",
+                    "mesh" => "mesh",
+                    other => return Err(format!("recipe has unsupported stage '{other}'")),
+                };
+                Ok((stage, hash.clone()))
+            })
+            .collect::<Result<_, String>>()?;
+        let state = record.state.clone();
+        let listed = Listed::from_parts(shaders, state);
+        if options.tier == Tier::Playable {
+            let compute = matches!(listed.shaders.as_slice(), [(stage, _)] if *stage == "compute");
+            let key = listed.key();
+            let priority = options.priority_keys.contains(&key);
+            let quad = options.quad_keys.contains(&key);
+            if !(compute || priority || quad) {
+                continue;
+            }
+        }
+        selected.push(listed);
+    }
+    if selected.is_empty() {
+        return Err(format!(
+            "the title pack planned no pipelines for tier {}; the pack or game dump does not match",
+            options.tier.as_str()
+        ));
+    }
+    Ok(selected)
+}
+
+fn shaders_for(record: &Listed, containers: &HashMap<String, Vec<u8>>) -> Result<Vec<Arc<Shader>>, String> {
+    record
+        .shaders
+        .iter()
+        .map(|(stage, hash)| {
+            containers
+                .get(hash)
+                .map(|container| super::shader(stage, container))
+                .ok_or_else(|| format!("shader {stage} {hash} was not found in the game dump"))
+        })
+        .collect()
+}
+
+fn translate_containers(
+    containers: &HashMap<String, Vec<u8>>,
+    workers: usize,
+    started: Instant,
+    total: u64,
+) -> (u64, u64, Vec<[u32; 10]>) {
+    let mut entries: Vec<(&String, &Vec<u8>)> = containers.iter().collect();
+    entries.sort_by_key(|(hash, _)| hash.as_str());
+    let next = AtomicUsize::new(0);
+    let done = AtomicU64::new(0);
+    let found = Mutex::new(Vec::<([u32; 10], String, usize)>::new());
+    let hits_before = super::super::shader_cache::counts();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                while !stopping() {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((hash, bytes)) = entries.get(i) else { break };
+                    if let Ok(shader) = super::super::shader_cache::host_shader(bytes) {
+                        let mut local = Vec::with_capacity(shader.static_samplers.len());
+                        for (index, sampler) in shader.static_samplers.iter().enumerate() {
+                            local.push((super::samplers::words_of(sampler), (*hash).clone(), index));
+                        }
+                        found.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n % 256 == 0 {
+                            let elapsed = started.elapsed().as_secs_f64();
+                            let speed = n as f64 / elapsed.max(0.001);
+                            let eta = if speed > 0.0 { ((total - n) as f64 / speed).ceil() as u64 } else { 0 };
+                            emit(&format!(
+                                "{{\"event\":\"prepare\",\"phase\":\"translate\",\"done\":{n},\"total\":{total},\"compiled\":0,\"cached\":0,\"aliased\":0,\"failed\":0,\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}}}"
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let hits_after = super::super::shader_cache::counts();
+    let translated = hits_after.1.saturating_sub(hits_before.1);
+    let hits = hits_after.0.saturating_sub(hits_before.0);
+    let mut found = found.into_inner().unwrap_or_else(|e| e.into_inner());
+    found.sort_by(|a, b| (&a.1, a.2).cmp(&(&b.1, b.2)));
+    let mut table = Vec::new();
+    for (words, _, _) in found {
+        if !table.contains(&words) {
+            table.push(words);
+        }
+    }
+    (translated, hits, table)
+}
+
+/// Prepare the selected tier. `options.containers` are the shader containers
+/// already found in the user's game dump by the caller; no title process has
+/// run.
+pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
+    let began = Instant::now();
+    let mut report = PrepareReport {
+        tier: options.tier.as_str().to_owned(),
+        ..PrepareReport::default()
+    };
+    if options.records.is_empty() {
+        return Err("the title pack has no pipeline recipes".into());
+    }
+    // The sampler table is derived from this machine's shader translations
+    // before the first PSO is made. Defer the pack fallback (if any) until
+    // the derived table has been written.
+    // SAFETY: no pipeline worker exists yet.
+    unsafe { std::env::set_var("LARP_DEFER_SAMPLER_PRIME", "1") };
+    if !crate::host::ensure() {
+        return Err("no D3D12 device is available for preparation".into());
+    }
+    let selected = select_records(&options)?;
+    report.planned_title_pipelines = selected.len() as u64;
+    let checkpoint_path = if options.checkpoint.as_os_str().is_empty() {
+        default_checkpoint()
+    } else {
+        options.checkpoint.clone()
+    };
+    let header = stamp(
+        options.tier,
+        &options.pack_digest,
+        &options.executable_digest,
+        &options.settings_hash,
+    );
+    let (old_header, mut done, old_complete) = read_checkpoint(&checkpoint_path);
+    let full_header = stamp(
+        Tier::Full,
+        &options.pack_digest,
+        &options.executable_digest,
+        &options.settings_hash,
+    );
+    let compatible = old_header == header
+        || (options.tier == Tier::Playable && old_header == full_header);
+    if !compatible {
+        done.clear();
+    }
+    if old_complete && done.len() as u64 >= report.planned_title_pipelines {
+        report.skipped_complete = report.planned_title_pipelines;
+        report.complete = true;
+        report.elapsed_ms = began.elapsed().as_millis() as u64;
+        emit(&format!(
+            "{{\"event\":\"prepare_result\",\"tier\":\"{}\",\"complete\":true,\"planned_title_pipelines\":{},\"skipped_complete\":{},\"elapsed_ms\":{}}}",
+            report.tier, report.planned_title_pipelines, report.skipped_complete, report.elapsed_ms
+        ));
+        return Ok(report);
+    }
+    let checkpoint = open_checkpoint(&checkpoint_path, &header, &done)?;
+    {
+        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        *c = Controller {
+            active: true,
+            stop: None,
+            done: std::mem::take(&mut done),
+            failed: BTreeSet::new(),
+            checkpoint: Some(checkpoint),
+            started: Some(began),
+            compiled: 0,
+            cached: 0,
+            last_line: Some(Instant::now()),
+        };
+    }
+    FINISHED_AT_START.store(super::make::finished_count(), Ordering::Relaxed);
+    // Translate every container the selected tier references once, into the
+    // same cache a run uses. The PSO pass below reads those translations
+    // straight back: there is no second translation pass.
+    let needed: HashSet<&str> = selected
+        .iter()
+        .flat_map(|record| record.shaders.iter().map(|(_, hash)| hash.as_str()))
+        .collect();
+    let selected_containers: HashMap<String, Vec<u8>> = options
+        .containers
+        .iter()
+        .filter(|(hash, _)| needed.contains(hash.as_str()))
+        .map(|(hash, bytes)| (hash.clone(), bytes.clone()))
+        .collect();
+    let unique_containers = selected_containers.len() as u64;
+    let translation_started = Instant::now();
+    let (translated, translation_hits, sampler_table) = translate_containers(
+        &selected_containers,
+        options.translation_workers.max(1),
+        began,
+        unique_containers,
+    );
+    report.translation_ms = translation_started.elapsed().as_millis() as u64;
+    report.translated = translated;
+    report.translation_cache_hits = translation_hits;
+    report.samplers_primed = sampler_table.len() as u64;
+    if !stopping() {
+        super::samplers::write_derived_table(&sampler_table)?;
+        if let Some(host) = crate::host::host() {
+            super::samplers::prime_table(&host.device, crate::host::adapter_vendor(), &sampler_table);
+        }
+        emit(&format!(
+            "{{\"event\":\"prepare\",\"phase\":\"samplers\",\"done\":0,\"total\":0,\"compiled\":0,\"cached\":0,\"aliased\":0,\"failed\":0,\"samplers\":{},\"eta_secs\":0}}",
+            sampler_table.len()
+        ));
+    }
+    if stopping() {
+        let reason = stop_reason();
+        report.pause_requested = reason == Some(StopReason::Pause);
+        report.cancel_requested = reason == Some(StopReason::Cancel);
+        report.elapsed_ms = began.elapsed().as_millis() as u64;
+        flush_checkpoint();
+        let _ = finish_checkpoint(false, report.planned_title_pipelines);
+        emit(&format!(
+            "{{\"event\":\"prepare_result\",\"tier\":\"{}\",\"complete\":false,\"paused\":{},\"cancelled\":{},\"planned_title_pipelines\":{},\"elapsed_ms\":{}}}",
+            report.tier,
+            report.pause_requested,
+            report.cancel_requested,
+            report.planned_title_pipelines,
+            report.elapsed_ms
+        ));
+        return Ok(report);
+    }
+    // Count the native descriptors after translation so alias suppression is
+    // exact, and skip title aliases whose blob is already durable.
+    let mut native_names = HashSet::new();
+    let mut queued = Vec::new();
+    let mut already = 0u64;
+    for listed in &selected {
+        let key = listed.key();
+        let shaders = match shaders_for(listed, &options.containers) {
+            Ok(s) => s,
+            Err(e) => {
+                CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).failed.insert(e);
+                continue;
+            }
+        };
+        let graphics = listed.graphics();
+        for shader in &shaders {
+            let _ = shader.translated();
+        }
+        if let Some(name) = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), false) {
+            native_names.insert(name);
+        }
+        let quad = options.quad_keys.contains(&key);
+        if quad {
+            if let Some(pixel) = shaders.iter().find(|s| s.stage == "pixel") {
+                let _ = pixel.quad_translated();
+            }
+            if let Some(name) = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), true) {
+                native_names.insert(name);
+            }
+        }
+        if CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).done.contains(&key)
+            || super::blobs::has_blob_for_key(&key)
+        {
+            already += 1;
+            note_key_cached(&key);
+            continue;
+        }
+        queued.push((key, shaders, graphics, quad));
+    }
+    report.unique_native_descriptors = native_names.len() as u64;
+    report.aliases_saved = report
+        .planned_title_pipelines
+        .saturating_sub(report.unique_native_descriptors);
+    report.cache_hits = super::blobs::cache_hits();
+    emit_progress(
+        &mut CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()),
+        "compile",
+        already,
+        report.planned_title_pipelines,
+        "",
+    );
+    // SAFETY: no pipeline worker has started yet in this process. The tier
+    // selection above is authoritative: `used`/`used_only` must not defer a
+    // full-tier record or a playable record the launcher's environment names.
+    unsafe {
+        std::env::set_var("LARP_WARM", "0");
+        std::env::set_var(
+            "LARP_PIPELINE_WORKERS",
+            options.driver_workers.clamp(1, 64).to_string(),
+        );
+        std::env::set_var(
+            "LARP_DRIVER_WORKERS",
+            options.driver_workers.clamp(1, 64).to_string(),
+        );
+    }
+    let mut admitted = 0u64;
+    for (key, shaders, graphics, quad) in queued {
+        if stopping() {
+            break;
+        }
+        let p = super::make::shared(Pending::new(shaders, graphics));
+        super::make::queue(&p);
+        if quad {
+            super::make::queue(&super::make::shared(Pending::quad_of(&p)));
+        }
+        let _ = key;
+        admitted += 1;
+        if admitted % 512 == 0 {
+            let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+            let done = already + c.compiled;
+            emit_progress(&mut c, "compile", done, report.planned_title_pipelines, "");
+        }
+    }
+    // Wait for admitted work. On a cooperative stop, let in-flight driver
+    // calls return and the writer flush; do not admit anything else.
+    let mut last_made = super::make::finished_count();
+    let mut still = Instant::now();
+    loop {
+        let made = super::make::finished_count();
+        if made != last_made {
+            last_made = made;
+            still = Instant::now();
+        }
+        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        let done = c.done.len() as u64;
+        if c.last_line.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            emit_progress(&mut c, "compile", done, report.planned_title_pipelines, "");
+        }
+        let waiting = super::make::waiting();
+        let busy = super::make::busy();
+        let stop = c.stop.is_some();
+        drop(c);
+        if stop && busy == 0 {
+            break;
+        }
+        if !stop && waiting == 0 && still.elapsed() >= Duration::from_millis(250) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    flush_checkpoint();
+    report.pause_requested = stop_reason() == Some(StopReason::Pause);
+    report.cancel_requested = stop_reason() == Some(StopReason::Cancel);
+    report.compiled = {
+        let c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        c.compiled
+    };
+    report.cache_hits = super::blobs::cache_hits();
+    report.failed = CONTROLLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed
+        .len() as u64;
+    report.d3d12_pso_calls = super::blobs::pso_calls();
+    report.root_sigs_interned = crate::pipeline::host::root_signatures_interned();
+    report.root_signature_ms = crate::pipeline::host::root_signature_ms();
+    let driver = super::blobs::driver_timings();
+    report.driver_wait_ms = driver.0;
+    report.driver_compile_ms = driver.1;
+    report.blob_write_ms = super::blobs::write_ms();
+    report.complete = !report.pause_requested
+        && !report.cancel_requested
+        && report.failed == 0
+        && (already + report.compiled) >= report.planned_title_pipelines;
+    let done_count = {
+        let c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        c.done.len() as u64
+    };
+    if report.complete {
+        finish_checkpoint(true, report.planned_title_pipelines)?;
+    } else {
+        finish_checkpoint(false, report.planned_title_pipelines)?;
+    }
+    {
+        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        c.active = false;
+    }
+    report.elapsed_ms = began.elapsed().as_millis() as u64;
+    emit(&format!(
+        "{{\"event\":\"prepare_result\",\"tier\":\"{}\",\"complete\":{},\"paused\":{},\"cancelled\":{},\"planned_title_pipelines\":{},\"unique_native_descriptors\":{},\"aliases_saved\":{},\"root_sigs_interned\":{},\"d3d12_pso_calls\":{},\"cache_hits\":{},\"compiled\":{},\"failed\":{},\"translated\":{},\"translation_cache_hits\":{},\"samplers\":{},\"skipped_complete\":{},\"done\":{},\"elapsed_ms\":{},\"translation_ms\":{},\"root_signature_ms\":{},\"driver_wait_ms\":{},\"driver_compile_ms\":{},\"blob_write_ms\":{}}}",
+        report.tier,
+        report.complete,
+        report.pause_requested,
+        report.cancel_requested,
+        report.planned_title_pipelines,
+        report.unique_native_descriptors,
+        report.aliases_saved,
+        report.root_sigs_interned,
+        report.d3d12_pso_calls,
+        report.cache_hits,
+        report.compiled,
+        report.failed,
+        report.translated,
+        report.translation_cache_hits,
+        report.samplers_primed,
+        report.skipped_complete,
+        done_count,
+        report.elapsed_ms,
+        report.translation_ms,
+        report.root_signature_ms,
+        report.driver_wait_ms,
+        report.driver_compile_ms,
+        report.blob_write_ms
+    ));
+    Ok(report)
+}
+
+/// Read the default checkpoint's header only, for diagnostics.
+pub fn checkpoint_summary() -> Option<String> {
+    let (header, done, complete) = read_checkpoint(&default_checkpoint());
+    if header.is_empty() {
+        None
+    } else {
+        Some(format!("{header}\ncomplete={complete}\ndone={}", done.len()))
+    }
+}

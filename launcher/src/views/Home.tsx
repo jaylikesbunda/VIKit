@@ -16,19 +16,44 @@ interface Props {
 
 export function Home({ games, jobs, actions, onOpenGame }: Props) {
   const continueGame = [...games].filter((g) => g.lastPlayedAt).sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))[0] ?? games[0];
-  const recent = [...games].sort((a, b) => b.addedAt - a.addedAt).slice(0, 6);
+  const recent = [...games].filter((g) => g.id !== continueGame?.id).sort((a, b) => b.addedAt - a.addedAt).slice(0, 6);
 
   if (!continueGame) {
     return (
-      <div className="flex h-full items-center justify-center p-8">
-        <div className="max-w-sm text-center">
+      <div className="flex h-full items-center justify-center overflow-y-auto p-8">
+        <div className="w-full max-w-lg">
           <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-lg bg-white/[0.05] text-mist-300"><Icon name="library" width={22} height={22} /></div>
-          <h1 className="text-xl font-semibold text-mist-50">Welcome</h1>
-          <p className="mt-2 text-sm text-mist-400">Add a game executable or scan a folder to build your library.</p>
-          <div className="mt-5 flex justify-center gap-2">
-            <Button variant="primary" icon="plus" onClick={actions.addExecutable}>Add game</Button>
-            <Button icon="folder" onClick={actions.scanFolder}>Scan folder</Button>
-          </div>
+          <h1 className="text-center text-xl font-semibold text-mist-50">Welcome</h1>
+          <p className="mt-2 text-center text-sm text-mist-400">
+            The launcher already carries the runtime, the D3D12 core and SDL3. Start with your own game dump.
+          </p>
+          <ol className="mt-6 space-y-3">
+            <li className="flex gap-3 rounded-lg border border-white/[0.06] bg-ink-900/60 p-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-[11px] font-semibold text-mist-200">1</span>
+              <div className="min-w-0">
+                <div className="text-sm text-mist-100">Add your game dump</div>
+                <div className="mt-0.5 text-xs leading-5 text-mist-500">Point at the title's .exe or scan the dump folder. Nothing is uploaded.</div>
+                <div className="mt-2 flex gap-2">
+                  <Button size="sm" variant="primary" icon="plus" onClick={actions.addExecutable}>Add game</Button>
+                  <Button size="sm" icon="folder" onClick={actions.scanFolder}>Scan folder</Button>
+                </div>
+              </div>
+            </li>
+            <li className="flex gap-3 rounded-lg border border-white/[0.06] bg-ink-900/60 p-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-[11px] font-semibold text-mist-200">2</span>
+              <div className="min-w-0">
+                <div className="text-sm text-mist-100">Optional: attach a Title Pack</div>
+                <div className="mt-0.5 text-xs leading-5 text-mist-500">A pack adds the title's shader rules and pipeline list. It is found automatically beside the game or under the launcher data folder.</div>
+              </div>
+            </li>
+            <li className="flex gap-3 rounded-lg border border-white/[0.06] bg-ink-900/60 p-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-[11px] font-semibold text-mist-200">3</span>
+              <div className="min-w-0">
+                <div className="text-sm text-mist-100">Prepare once, then Play</div>
+                <div className="mt-0.5 text-xs leading-5 text-mist-500">Prepare translates shaders and pre-compiles the essential pipelines with visible progress. Play works too: the first launch compiles once and caches the result.</div>
+              </div>
+            </li>
+          </ol>
         </div>
       </div>
     );

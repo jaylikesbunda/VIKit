@@ -1,4 +1,4 @@
-import type { GameEntry, JobSnapshot } from './types';
+import type { GameEntry, JobSnapshot, Resolution, RuntimeStatusEntry } from './types';
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null) return '—';
@@ -53,11 +53,90 @@ export function latestJobForGame(jobs: JobSnapshot[], gameId: string): JobSnapsh
 
 export function jobKindLabel(kind: JobSnapshot['kind']): string {
   return {
-    shaders: 'Shader translation',
-    'warm-used': 'Used pipeline warm',
-    'warm-full': 'Full pipeline warm',
+    shaders: 'Shader translation (diagnostic)',
+    'warm-used': 'Essential pipeline warm (diagnostic)',
+    'warm-full': 'Full pipeline warm (diagnostic)',
+    'prepare-playable': 'First-time preparation · playable',
+    'prepare-full': 'First-time preparation · full catalog',
     run: 'Game run',
   }[kind];
+}
+
+/** Whether the active runtime is the bundled `larp` runtime. */
+export function isLarpActive(runtimes: RuntimeStatusEntry[]): boolean {
+  if (runtimes.length === 0) {
+    // Before the first runtime scan: the bundled runtime is the default.
+    return true;
+  }
+  const active = runtimes.find((runtime) => runtime.isActive);
+  return active?.capabilities.supportsLarp ?? true;
+}
+
+/** The output size a resolution choice stands for (auto: a 1080p example). */
+export function resolutionPixels(resolution: Resolution): [number, number] {
+  switch (resolution) {
+    case '1080p':
+      return [1920, 1080];
+    case '1080p-1440p':
+    case '1440p':
+      return [2560, 1440];
+    case '1664x936':
+      return [1664, 936];
+    case '4k':
+      return [3840, 2160];
+    case 'auto':
+    default:
+      return [1920, 1080];
+  }
+}
+
+/** The title's own render ratios (`LARP_SCALING_MODE`), nearest first. */
+export const TITLE_SCALE_CHOICES: Array<{ text: string; factor: number }> = [
+  { text: '1/1', factor: 1 },
+  { text: '1/2', factor: 0.5 },
+  { text: '2/3', factor: 2 / 3 },
+  { text: '3/4', factor: 0.75 },
+  { text: '4/5', factor: 0.8 },
+  { text: '5/6', factor: 5 / 6 },
+  { text: '7/8', factor: 0.875 },
+  { text: '9/10', factor: 0.9 },
+  { text: '11/12', factor: 11 / 12 },
+  { text: '14/15', factor: 14 / 15 },
+  { text: '29/30', factor: 29 / 30 },
+];
+
+/** The title ratio closest to a percent (33..=100). */
+export function titleScaleForPercent(percent: number): { text: string; factor: number } {
+  const wanted = Math.min(100, Math.max(33, percent)) / 100;
+  return TITLE_SCALE_CHOICES.reduce((best, choice) =>
+    Math.abs(choice.factor - wanted) < Math.abs(best.factor - wanted) ? choice : best,
+  );
+}
+
+/** A render size on the runtime's 16-pixel grid. */
+export function scaledPixels(width: number, height: number, factor: number): [number, number] {
+  const grid = (value: number) => Math.max(16, Math.round((value * factor) / 16) * 16);
+  return [grid(width), grid(height)];
+}
+
+/**
+ * The live Render Scale preview: `1920×1080 × 67% → 1280×720`. With no
+ * upscaler the title's nearest listed ratio is shown, because that is what
+ * `LARP_SCALING_MODE` accepts.
+ */
+export function renderScalePreview(
+  resolution: Resolution,
+  percent: number,
+  presetFactor: number,
+  upscalerOn: boolean,
+): string {
+  const [width, height] = resolutionPixels(resolution);
+  const factor = upscalerOn
+    ? (percent > 0 ? percent / 100 : presetFactor)
+    : titleScaleForPercent(percent > 0 ? percent : presetFactor * 100).factor;
+  const [renderWidth, renderHeight] = scaledPixels(width, height, factor);
+  const shown = Math.round(factor * 100);
+  return `${width}×${height} × ${shown}% → ${renderWidth}×${renderHeight}`;
 }
 
 export function cacheStatus(game: GameEntry): string {

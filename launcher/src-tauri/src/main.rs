@@ -1,19 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod catalog;
 mod config;
 mod dump;
 mod env;
+mod ffx_setup;
 mod hardware;
+mod job_object;
 mod jobs;
 mod metadata;
+mod mods;
 mod runtime;
+mod sha256;
+mod streamline_setup;
 mod util;
 
 use std::path::PathBuf;
 
-use config::{ConfigStore, GameEntry, GlobalSettings, LauncherConfig};
+use catalog::{CatalogFetchResult, CatalogMod};
+use config::{ConfigStore, GameEntry, GlobalSettings, LauncherConfig, ModFeed, RuntimeProfile};
 use jobs::JobSnapshot;
-use runtime::{CacheStats, ScanCandidate, VictoryStatus};
+use mods::{GameModsSnapshot, ModPreflight, ModPreflightAction, UltrawideOptions};
+use runtime::{CacheStats, RuntimeStatusEntry, ScanCandidate, VictoryStatus};
 use tauri::{Manager, State};
 use util::{normalize_path_input, now_ts, title_from_executable};
 
@@ -25,24 +33,24 @@ struct AppState {
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> LauncherConfig {
     let config = state.config.get();
-    // A new runtime (an updated launcher, or another victory.exe) has none of
-    // the old translations: show those games as needing preparation again.
-    let runtime =
-        runtime::resolve_victory_path(&config.settings).and_then(|p| runtime::runtime_id(&p));
-    if let Some(runtime) = runtime {
-        if config
-            .games
-            .iter()
-            .any(|g| g.clone().forget_stale_preparation(&runtime))
-        {
-            if let Ok(updated) = state.config.mutate(|c| {
-                for game in &mut c.games {
-                    game.forget_stale_preparation(&runtime);
+    let needs_sync = config.games.iter().any(|g| {
+        runtime::resolve_runtime_for_game(&config.settings, Some(g))
+            .and_then(|(p, _)| runtime::runtime_id(&p))
+            .is_some_and(|rt| g.clone().forget_stale_preparation(&rt))
+    });
+    if needs_sync {
+        if let Ok(updated) = state.config.mutate(|c| {
+            let settings = c.settings.clone();
+            for game in &mut c.games {
+                if let Some(rt) = runtime::resolve_runtime_for_game(&settings, Some(game))
+                    .and_then(|(p, _)| runtime::runtime_id(&p))
+                {
+                    game.forget_stale_preparation(&rt);
                 }
-                c.clone()
-            }) {
-                return updated;
             }
+            c.clone()
+        }) {
+            return updated;
         }
     }
     config
@@ -107,6 +115,14 @@ fn add_game(
             publishers: dump_meta.publisher.into_iter().collect(),
             ..metadata::GameMetadata::default()
         });
+    }
+    // Selecting a dump resolves, extracts and hash-verifies the matching
+    // bundled Title Pack immediately. An explicit external override remains
+    // possible and is validated by the same preflight.
+    if let Ok(sha) = sha256::sha256_file(&game.exe_path) {
+        if let Ok(pack) = runtime::ensure_embedded_title_pack(&sha) {
+            game.title_pack_dir_override = Some(pack);
+        }
     }
     state.config.upsert_game(game)
 }
@@ -211,10 +227,12 @@ async fn apply_metadata(
     let (meta, art) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let app_id = match app_id {
             Some(id) => id,
-            None => metadata::search_steam(&title)?
-                .first()
-                .map(|m| m.app_id)
-                .ok_or_else(|| format!("no store match for \"{title}\""))?,
+            None => {
+                let matches = metadata::search_steam(&title)?;
+                metadata::best_auto_match(&title, &matches)
+                    .map(|m| m.app_id)
+                    .ok_or_else(|| format!("no exact store match for \"{title}\""))?
+            }
         };
         let meta = metadata::fetch_steam_details(app_id, now_ts())?;
         let mut art = Vec::new();
@@ -312,8 +330,12 @@ fn prepare_game(
 }
 
 #[tauri::command]
-fn play_game(state: State<'_, AppState>, game_id: String) -> Result<JobSnapshot, String> {
-    state.jobs.enqueue_play(&game_id)
+fn play_game(
+    state: State<'_, AppState>,
+    game_id: String,
+    no_mods: Option<bool>,
+) -> Result<JobSnapshot, String> {
+    state.jobs.enqueue_play(&game_id, no_mods.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -355,6 +377,623 @@ fn get_victory_status(state: State<'_, AppState>) -> VictoryStatus {
 }
 
 #[tauri::command]
+async fn list_runtimes(state: State<'_, AppState>) -> Result<Vec<RuntimeStatusEntry>, String> {
+    let settings = state.config.get().settings;
+    tauri::async_runtime::spawn_blocking(move || runtime::list_runtime_statuses(&settings))
+        .await
+        .map_err(|e| format!("runtime scan task failed: {e}"))
+}
+
+#[tauri::command]
+fn upsert_runtime(
+    state: State<'_, AppState>,
+    mut runtime: RuntimeProfile,
+) -> Result<LauncherConfig, String> {
+    runtime.path = normalize_path_input(&runtime.path.to_string_lossy());
+    if let Some(ref cache) = runtime.cache_dir {
+        let trimmed = cache.to_string_lossy().trim().to_string();
+        runtime.cache_dir = if trimmed.is_empty() {
+            None
+        } else {
+            Some(normalize_path_input(&trimmed))
+        };
+    }
+    if runtime.id.trim().is_empty() {
+        runtime.id = uuid::Uuid::new_v4().to_string();
+    }
+    if runtime.added_at == 0 {
+        runtime.added_at = now_ts();
+    }
+    state.config.upsert_runtime(runtime)
+}
+
+#[tauri::command]
+fn remove_runtime(
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> Result<LauncherConfig, String> {
+    state.config.remove_runtime(&runtime_id)
+}
+
+#[tauri::command]
+fn set_active_runtime(
+    state: State<'_, AppState>,
+    runtime_id: Option<String>,
+) -> Result<LauncherConfig, String> {
+    state.config.set_active_runtime(runtime_id)
+}
+
+#[tauri::command]
+async fn get_game_mods(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || mods::inspect_game_mods(&dir, &settings, &game))
+        .await
+        .map_err(|e| format!("mod scan failed: {e}"))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpscalerStatus {
+    fsr_ready: bool,
+    fsr_dir: Option<PathBuf>,
+    dlss_ready: bool,
+    dlss_dir: Option<PathBuf>,
+    is_nvidia: bool,
+}
+
+#[tauri::command]
+fn get_upscaler_status(state: State<'_, AppState>) -> Result<UpscalerStatus, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let hw = hardware::detect_hardware();
+    let fsr_dir = env::resolve_fsr_dir_in(&settings, &dir);
+    let dlss_dir = env::resolve_streamline_dir(&settings, &dir);
+    Ok(UpscalerStatus {
+        fsr_ready: fsr_dir.is_some(),
+        fsr_dir,
+        dlss_ready: dlss_dir.is_some(),
+        dlss_dir,
+        is_nvidia: hw.is_nvidia(),
+    })
+}
+
+#[tauri::command]
+async fn install_nvidia_streamline(state: State<'_, AppState>) -> Result<PathBuf, String> {
+    let dir = config_dir(&state)?;
+    let installed = tauri::async_runtime::spawn_blocking(move || streamline_setup::install(&dir))
+        .await
+        .map_err(|e| format!("Streamline install failed: {e}"))??;
+    let saved = installed.clone();
+    let _ = state.config.mutate(|cfg| {
+        cfg.settings.dlss_dir = Some(saved);
+    });
+    Ok(installed)
+}
+
+#[tauri::command]
+async fn install_amd_fidelityfx(state: State<'_, AppState>) -> Result<PathBuf, String> {
+    let dir = config_dir(&state)?;
+    let installed = tauri::async_runtime::spawn_blocking(move || ffx_setup::install(&dir))
+        .await
+        .map_err(|e| format!("AMD FidelityFX install failed: {e}"))??;
+    let saved = installed.clone();
+    let _ = state.config.mutate(|cfg| {
+        cfg.settings.fsr_dir = Some(saved);
+    });
+    Ok(installed)
+}
+
+#[tauri::command]
+async fn check_mod_preflight(
+    state: State<'_, AppState>,
+    game_id: String,
+    action: ModPreflightAction,
+) -> Result<ModPreflight, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::check_mod_preflight(&dir, &settings, &game, action)
+    })
+    .await
+    .map_err(|e| format!("mod preflight failed: {e}"))?
+}
+
+#[tauri::command]
+async fn toggle_mod(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_id: String,
+    enabled: bool,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::toggle_mod(&dir, &settings, &game, &mod_id, enabled)
+    })
+    .await
+    .map_err(|e| format!("toggle mod task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn reorder_mods(
+    state: State<'_, AppState>,
+    game_id: String,
+    ordered_ids: Vec<String>,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::reorder_mods(&dir, &settings, &game, ordered_ids)
+    })
+    .await
+    .map_err(|e| format!("reorder mods failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_all_mods_enabled(
+    state: State<'_, AppState>,
+    game_id: String,
+    enabled: bool,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::set_all_mods_enabled(&dir, &settings, &game, enabled)
+    })
+    .await
+    .map_err(|e| format!("bulk mod toggle failed: {e}"))?
+}
+
+#[tauri::command]
+async fn save_mod_profile(
+    state: State<'_, AppState>,
+    game_id: String,
+    name: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::save_mod_profile(&dir, &settings, &game, &name)
+    })
+    .await
+    .map_err(|e| format!("save profile failed: {e}"))?
+}
+
+#[tauri::command]
+async fn switch_mod_profile(
+    state: State<'_, AppState>,
+    game_id: String,
+    name: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::switch_mod_profile(&dir, &settings, &game, &name)
+    })
+    .await
+    .map_err(|e| format!("switch profile failed: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_mod_profile(
+    state: State<'_, AppState>,
+    game_id: String,
+    name: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::delete_mod_profile(&dir, &settings, &game, &name)
+    })
+    .await
+    .map_err(|e| format!("delete profile failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_mod_any(
+    state: State<'_, AppState>,
+    game_id: String,
+    source_path: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    let source = normalize_path_input(&source_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::import_mod_any(&dir, &settings, &game, &source)
+    })
+    .await
+    .map_err(|e| format!("import mod task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_mod_file(
+    state: State<'_, AppState>,
+    game_id: String,
+    source_path: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    let source = normalize_path_input(&source_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::import_mod_file(&dir, &settings, &game, &source)
+    })
+    .await
+    .map_err(|e| format!("import mod task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_mod_folder(
+    state: State<'_, AppState>,
+    game_id: String,
+    source_dir: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    let source = normalize_path_input(&source_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::import_mod_folder(&dir, &settings, &game, &source)
+    })
+    .await
+    .map_err(|e| format!("import mod folder task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn remove_mod(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_id: String,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || mods::remove_mod(&dir, &settings, &game, &mod_id))
+        .await
+        .map_err(|e| format!("remove mod task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_v1_mod_setting(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_id: String,
+    key: String,
+    value: serde_json::Value,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::set_v1_setting(&game, &mod_id, &key, value)?;
+        Ok::<_, String>(mods::inspect_game_mods(&dir, &settings, &game))
+    })
+    .await
+    .map_err(|e| format!("v1 mod setting task failed: {e}"))?
+}
+
+#[tauri::command]
+fn read_viper_config(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_stem: String,
+) -> Result<String, String> {
+    let game = find_game(&state, &game_id)?;
+    mods::read_viper_config(&game, &mod_stem)
+}
+
+#[tauri::command]
+fn write_viper_config(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_stem: String,
+    content: String,
+) -> Result<(), String> {
+    let game = find_game(&state, &game_id)?;
+    mods::write_viper_config(&game, &mod_stem, &content)
+}
+
+#[tauri::command]
+fn read_viper_ui_html(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_stem: String,
+) -> Result<String, String> {
+    let game = find_game(&state, &game_id)?;
+    mods::read_viper_ui_html(&game, &mod_stem)
+}
+
+#[tauri::command]
+fn read_ultrawide_options(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<UltrawideOptions, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    Ok(mods::read_ultrawide_options(&dir, &settings, &game))
+}
+
+#[tauri::command]
+fn write_ultrawide_options(
+    state: State<'_, AppState>,
+    game_id: String,
+    options: UltrawideOptions,
+) -> Result<(), String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    mods::write_ultrawide_options(&dir, &settings, &game, &options)
+}
+
+#[tauri::command]
+async fn run_viper_patch(state: State<'_, AppState>, game_id: String) -> Result<String, String> {
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || mods::run_viper_patch(&settings, &game))
+        .await
+        .map_err(|e| format!("VIper patch task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_archive_mod(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_id: String,
+    variant: String,
+) -> Result<String, String> {
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || mods::apply_archive_mod(&game, &mod_id, &variant))
+        .await
+        .map_err(|e| format!("archive patch task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn disable_archive_mod(
+    state: State<'_, AppState>,
+    game_id: String,
+    mod_id: String,
+) -> Result<String, String> {
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || mods::disable_archive_mod(&game, &mod_id))
+        .await
+        .map_err(|e| format!("archive disable task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_archive_backups(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<String, String> {
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || mods::restore_archive_backups(&game))
+        .await
+        .map_err(|e| format!("archive restore task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn fetch_mod_catalog(state: State<'_, AppState>) -> Result<CatalogFetchResult, String> {
+    let feeds = state.config.get().settings.mod_feeds;
+    tauri::async_runtime::spawn_blocking(move || catalog::fetch_catalog(&feeds))
+        .await
+        .map_err(|e| format!("catalog fetch failed: {e}"))
+}
+
+#[tauri::command]
+async fn inspect_github_mod(
+    repo: String,
+    asset_match: Option<String>,
+) -> Result<CatalogMod, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        catalog::inspect_github_repo(&repo, asset_match.as_deref())
+    })
+    .await
+    .map_err(|e| format!("GitHub lookup failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_catalog_mod(
+    state: State<'_, AppState>,
+    game_id: String,
+    item: CatalogMod,
+) -> Result<GameModsSnapshot, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        catalog::install_catalog_mod(&dir, &settings, &game, &item)
+    })
+    .await
+    .map_err(|e| format!("mod install failed: {e}"))?
+}
+
+#[tauri::command]
+fn update_mod_feeds(
+    state: State<'_, AppState>,
+    feeds: Vec<ModFeed>,
+) -> Result<LauncherConfig, String> {
+    state.config.mutate(|c| {
+        c.settings.mod_feeds = feeds;
+        c.clone()
+    })
+}
+
+#[tauri::command]
+async fn export_diagnostics_bundle(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<PathBuf, String> {
+    let dir = config_dir(&state)?;
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    let recent_logs: Vec<String> = state
+        .jobs
+        .list()
+        .into_iter()
+        .find(|j| j.game_id == game_id)
+        .map(|j| j.log_tail)
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::export_diagnostics_bundle(&dir, &settings, &game, &recent_logs)
+    })
+    .await
+    .map_err(|e| format!("diagnostics export failed: {e}"))?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TitlePackStatus {
+    path: Option<String>,
+    exists: bool,
+    profile: bool,
+    shader_rules: bool,
+    shader_replace: bool,
+    drawn_pipelines: bool,
+    dualsense_hooks: bool,
+    pipeline_recipes: bool,
+    valid: bool,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn inspect_title_pack(path: Option<String>) -> TitlePackStatus {
+    let Some(path) = path.map(|p| normalize_path_input(&p)) else {
+        return TitlePackStatus {
+            path: None,
+            exists: false,
+            profile: false,
+            shader_rules: false,
+            shader_replace: false,
+            drawn_pipelines: false,
+            dualsense_hooks: false,
+            pipeline_recipes: false,
+            valid: false,
+            error: Some("no Title Pack selected".into()),
+        };
+    };
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().map(PathBuf::from).unwrap_or(path)
+    };
+    let has = |name: &str| dir.join(name).is_file();
+    let has_dir = |name: &str| dir.join(name).is_dir();
+    let validation = env::validate_title_pack_dir(&dir);
+    TitlePackStatus {
+        path: Some(dir.to_string_lossy().to_string()),
+        exists: dir.is_dir(),
+        profile: has("profile.json"),
+        shader_rules: has("shader-rules.json"),
+        shader_replace: has_dir("shader-replace"),
+        drawn_pipelines: has("drawn-pipelines.txt") || has("early-pipelines.txt"),
+        dualsense_hooks: has("dualsense-hooks.txt"),
+        pipeline_recipes: has("pipeline-recipes/manifest.json"),
+        valid: validation.is_ok(),
+        error: validation.err(),
+    }
+}
+
+#[tauri::command]
+fn embedded_bundle_manifest() -> String {
+    runtime::bundle_manifest().to_owned()
+}
+
+#[tauri::command]
+fn supported_title_executables() -> Vec<String> {
+    runtime::supported_title_executables()
+}
+
+fn save_dir_for(state: &AppState, game: &GameEntry) -> String {
+    let settings = state.config.get().settings;
+    let profile =
+        runtime::resolve_runtime_for_game(&settings, Some(game)).and_then(|(_, profile)| profile);
+    env::effective_save_data_dir(&settings, profile.as_ref(), game)
+        .to_string_lossy()
+        .to_string()
+}
+
+#[tauri::command]
+fn get_save_dir(state: State<'_, AppState>, game_id: String) -> Result<String, String> {
+    let game = find_game(&state, &game_id)?;
+    Ok(save_dir_for(&state, &game))
+}
+
+#[tauri::command]
+fn open_saves_folder(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    let game = find_game(&state, &game_id)?;
+    let path = normalize_path_input(&save_dir_for(&state, &game));
+    std::fs::create_dir_all(&path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+    runtime::open_folder(&path)
+}
+
+/// A short, plain-text bundle for the Copy diagnostics button: paths, the
+/// last job's command and its tail. Written to the clipboard by the UI.
+#[tauri::command]
+fn copy_diagnostics(state: State<'_, AppState>, game_id: String) -> Result<String, String> {
+    let settings = state.config.get().settings;
+    let game = find_game(&state, &game_id)?;
+    let save_dir = save_dir_for(&state, &game);
+    let (runtime_path, profile) = runtime::resolve_runtime_for_game(&settings, Some(&game))
+        .map(|(path, profile)| (Some(path), profile))
+        .unwrap_or((None, None));
+    let cache = config::effective_cache_dir_for_runtime(&settings, profile.as_ref());
+    let job = state.jobs.list().into_iter().find(|j| j.game_id == game_id);
+    let mut text = String::new();
+    text.push_str("VIKit Launcher diagnostics\n");
+    text.push_str(&format!("game: {}\n", game.title));
+    text.push_str(&format!("executable: {}\n", game.exe_path.display()));
+    text.push_str(&format!("game folder: {}\n", game.game_dir.display()));
+    text.push_str(&format!(
+        "runtime: {}\n",
+        runtime_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(not found)".into())
+    ));
+    text.push_str(&format!("cache: {}\n", cache.display()));
+    text.push_str(&format!("saves: {save_dir}\n"));
+    text.push_str(&format!(
+        "console: {}\n",
+        env::effective_profile(&settings, &game, &hardware::detect_hardware()).label()
+    ));
+    if let Some(job) = job {
+        text.push_str(&format!("last job: {:?} {:?}\n", job.kind, job.status));
+        text.push_str(&format!("command: {}\n", job.command));
+        if let Some(error) = &job.error {
+            text.push_str(&format!("error: {error}\n"));
+        }
+        text.push_str("last output:\n");
+        for line in job
+            .log_tail
+            .iter()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            text.push_str(&format!("  {line}\n"));
+        }
+    } else {
+        text.push_str("last job: none\n");
+    }
+    Ok(text)
+}
+
+#[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
     runtime::open_folder(&normalize_path_input(&path))
 }
@@ -384,9 +1023,23 @@ fn open_config_folder(state: State<'_, AppState>) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let state = window.app_handle().state::<AppState>();
+                state.jobs.stop_all();
+            }
+        })
         .setup(|app| {
             let config = ConfigStore::load()
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            for game in config.get().games {
+                if let Err(err) = mods::recover_interrupted_mod_operations(&game) {
+                    eprintln!(
+                        "could not recover interrupted mod operation for {}: {err}",
+                        game.game_dir.display()
+                    );
+                }
+            }
             let jobs = jobs::ProcessManager::new(app.handle().clone(), config.clone());
             app.manage(AppState { config, jobs });
             Ok(())
@@ -413,10 +1066,50 @@ fn main() {
             get_cache_stats,
             get_hardware_info,
             get_victory_status,
+            list_runtimes,
+            upsert_runtime,
+            remove_runtime,
+            set_active_runtime,
+            get_game_mods,
+            check_mod_preflight,
+            get_upscaler_status,
+            install_nvidia_streamline,
+            install_amd_fidelityfx,
+            toggle_mod,
+            reorder_mods,
+            set_all_mods_enabled,
+            save_mod_profile,
+            switch_mod_profile,
+            delete_mod_profile,
+            import_mod_any,
+            import_mod_file,
+            import_mod_folder,
+            remove_mod,
+            set_v1_mod_setting,
+            read_viper_config,
+            write_viper_config,
+            read_viper_ui_html,
+            read_ultrawide_options,
+            write_ultrawide_options,
+            run_viper_patch,
+            apply_archive_mod,
+            disable_archive_mod,
+            restore_archive_backups,
+            fetch_mod_catalog,
+            inspect_github_mod,
+            install_catalog_mod,
+            update_mod_feeds,
+            export_diagnostics_bundle,
             open_folder,
             open_cache_folder,
             open_logs_folder,
             open_config_folder,
+            get_save_dir,
+            open_saves_folder,
+            copy_diagnostics,
+            inspect_title_pack,
+            embedded_bundle_manifest,
+            supported_title_executables,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VIKit Launcher");

@@ -4,11 +4,22 @@ import type {
   ArtworkOption,
   MetadataMatch,
   CacheStats,
+  CatalogFetchResult,
+  CatalogMod,
   GameEntry,
+  GameModsSnapshot,
   HardwareInfo,
   JobSnapshot,
   LauncherConfig,
+  ModFeed,
+  ModPreflight,
+  ModPreflightAction,
+  RuntimeProfile,
+  RuntimeStatusEntry,
   ScanCandidate,
+  TitlePackStatus,
+  UltrawideOptions,
+  UpscalerStatus,
   VictoryStatus,
 } from './types';
 
@@ -32,7 +43,8 @@ const realApi = {
   readImage: (path: string) => invoke<string>('read_image', { path }),
   prepareGame: (gameId: string, full = false) =>
     invoke<JobSnapshot[]>('prepare_game', { gameId, full }),
-  playGame: (gameId: string) => invoke<JobSnapshot>('play_game', { gameId }),
+  playGame: (gameId: string, noMods = false) =>
+    invoke<JobSnapshot>('play_game', { gameId, noMods }),
   pauseJob: (jobId: string) => invoke<JobSnapshot>('pause_job', { jobId }),
   resumeJob: (jobId: string) => invoke<JobSnapshot>('resume_job', { jobId }),
   cancelJob: (jobId: string) => invoke<JobSnapshot>('cancel_job', { jobId }),
@@ -40,10 +52,76 @@ const realApi = {
   getCacheStats: () => invoke<CacheStats>('get_cache_stats'),
   getHardwareInfo: () => invoke<HardwareInfo>('get_hardware_info'),
   getVictoryStatus: () => invoke<VictoryStatus>('get_victory_status'),
+  listRuntimes: () => invoke<RuntimeStatusEntry[]>('list_runtimes'),
+  upsertRuntime: (runtime: RuntimeProfile) =>
+    invoke<LauncherConfig>('upsert_runtime', { runtime }),
+  removeRuntime: (runtimeId: string) =>
+    invoke<LauncherConfig>('remove_runtime', { runtimeId }),
+  setActiveRuntime: (runtimeId: string | null) =>
+    invoke<LauncherConfig>('set_active_runtime', { runtimeId }),
+  getGameMods: (gameId: string) => invoke<GameModsSnapshot>('get_game_mods', { gameId }),
+  toggleMod: (gameId: string, modId: string, enabled: boolean) =>
+    invoke<GameModsSnapshot>('toggle_mod', { gameId, modId, enabled }),
+  getUpscalerStatus: () => invoke<UpscalerStatus>('get_upscaler_status'),
+  installNvidiaStreamline: () => invoke<string>('install_nvidia_streamline'),
+  installAmdFidelityFx: () => invoke<string>('install_amd_fidelityfx'),
+  checkModPreflight: (gameId: string, action: ModPreflightAction) =>
+    invoke<ModPreflight>('check_mod_preflight', { gameId, action }),
+  reorderMods: (gameId: string, orderedIds: string[]) =>
+    invoke<GameModsSnapshot>('reorder_mods', { gameId, orderedIds }),
+  setAllModsEnabled: (gameId: string, enabled: boolean) =>
+    invoke<GameModsSnapshot>('set_all_mods_enabled', { gameId, enabled }),
+  saveModProfile: (gameId: string, name: string) =>
+    invoke<GameModsSnapshot>('save_mod_profile', { gameId, name }),
+  switchModProfile: (gameId: string, name: string) =>
+    invoke<GameModsSnapshot>('switch_mod_profile', { gameId, name }),
+  deleteModProfile: (gameId: string, name: string) =>
+    invoke<GameModsSnapshot>('delete_mod_profile', { gameId, name }),
+  importModAny: (gameId: string, sourcePath: string) =>
+    invoke<GameModsSnapshot>('import_mod_any', { gameId, sourcePath }),
+  importModFile: (gameId: string, sourcePath: string) =>
+    invoke<GameModsSnapshot>('import_mod_file', { gameId, sourcePath }),
+  importModFolder: (gameId: string, sourceDir: string) =>
+    invoke<GameModsSnapshot>('import_mod_folder', { gameId, sourceDir }),
+  removeMod: (gameId: string, modId: string) =>
+    invoke<GameModsSnapshot>('remove_mod', { gameId, modId }),
+  setV1ModSetting: (gameId: string, modId: string, key: string, value: unknown) =>
+    invoke<GameModsSnapshot>('set_v1_mod_setting', { gameId, modId, key, value }),
+  readViperConfig: (gameId: string, modStem: string) =>
+    invoke<string>('read_viper_config', { gameId, modStem }),
+  writeViperConfig: (gameId: string, modStem: string, content: string) =>
+    invoke<void>('write_viper_config', { gameId, modStem, content }),
+  readViperUiHtml: (gameId: string, modStem: string) =>
+    invoke<string>('read_viper_ui_html', { gameId, modStem }),
+  readUltrawideOptions: (gameId: string) =>
+    invoke<UltrawideOptions>('read_ultrawide_options', { gameId }),
+  writeUltrawideOptions: (gameId: string, options: UltrawideOptions) =>
+    invoke<void>('write_ultrawide_options', { gameId, options }),
+  runViperPatch: (gameId: string) => invoke<string>('run_viper_patch', { gameId }),
+  applyArchiveMod: (gameId: string, modId: string, variant: string) =>
+    invoke<string>('apply_archive_mod', { gameId, modId, variant }),
+  disableArchiveMod: (gameId: string, modId: string) =>
+    invoke<string>('disable_archive_mod', { gameId, modId }),
+  restoreArchiveBackups: (gameId: string) =>
+    invoke<string>('restore_archive_backups', { gameId }),
+  fetchModCatalog: () => invoke<CatalogFetchResult>('fetch_mod_catalog'),
+  inspectGithubMod: (repo: string, assetMatch?: string | null) =>
+    invoke<CatalogMod>('inspect_github_mod', { repo, assetMatch: assetMatch ?? null }),
+  installCatalogMod: (gameId: string, item: CatalogMod) =>
+    invoke<GameModsSnapshot>('install_catalog_mod', { gameId, item }),
+  updateModFeeds: (feeds: ModFeed[]) =>
+    invoke<LauncherConfig>('update_mod_feeds', { feeds }),
+  exportDiagnosticsBundle: (gameId: string) =>
+    invoke<string>('export_diagnostics_bundle', { gameId }),
   openFolder: (path: string) => invoke<void>('open_folder', { path }),
   openCacheFolder: () => invoke<void>('open_cache_folder'),
   openLogsFolder: () => invoke<void>('open_logs_folder'),
   openConfigFolder: () => invoke<void>('open_config_folder'),
+  getSaveDir: (gameId: string) => invoke<string>('get_save_dir', { gameId }),
+  openSavesFolder: (gameId: string) => invoke<void>('open_saves_folder', { gameId }),
+  copyDiagnostics: (gameId: string) => invoke<string>('copy_diagnostics', { gameId }),
+  inspectTitlePack: (path: string | null) =>
+    invoke<TitlePackStatus>('inspect_title_pack', { path }),
 };
 
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -55,7 +133,7 @@ function mockGame(id: string, title: string, addedDaysAgo: number, playedAgo: nu
     metadata: prepared ? { steamAppId: null, description: 'A short store description appears here once metadata has been fetched for this title.', developers: ['Example Studio'], publishers: ['Example Publisher'], releaseDate: 'Mar 3, 2025', genres: ['Action', 'Adventure'], website: null, fetchedAt: now } : null,
     addedAt: now - addedDaysAgo * 86400, lastPlayedAt: playedAgo == null ? null : now - playedAgo, playtimeSeconds: playtime,
     preparedShadersAt: prepared ? now - 86400 : null, preparedWarmUsedAt: prepared ? now - 80000 : null, preparedWarmFullAt: null,
-    profileOverride: null, resolutionOverride: null, fpsCapOverride: null, rayTracingOverride: null, dlssModeOverride: null, frameGenOverride: null, envOverrides: {},
+    runtimeOverride: null, titlePackDirOverride: null, profileOverride: null, resolutionOverride: null, displayRefreshOverride: null, fpsCapOverride: null, renderScaleOverride: null, rayTracingOverride: null, dlssModeOverride: null, dlssPresetOverride: null, fsrSharpnessOverride: null, frameGenOverride: null, frameGenMultiplierOverride: null, menuOverride: null, upscalerOverride: null, frameGenModeOverride: null, textureDetailOverride: null, cardBudgetMbOverride: null, borderlessOverride: null, motionBlurOverride: null, disableVignetteOverride: null, weatherFixOverride: null, dualsenseOverride: null, suppressSdlRumbleOverride: null, fastWarmOverride: null, dstorageCacheGbOverride: null, saveDataDirOverride: null, perfHudOverride: null, psoBlobsOverride: null, dstorageStoreOverride: null, reflexModeOverride: null, sdlPadsOverride: null, envOverrides: {},
   };
 }
 
@@ -71,18 +149,49 @@ const browserConfig: LauncherConfig = {
   settings: {
     victoryPath: null,
     cacheDir: null,
+    titlePackDir: null,
     profile: 'auto',
     resolution: '1440p',
+    displayRefresh: 0,
     fpsCap: 0,
+    renderScale: 0,
     rayTracing: 'off',
     dlssDir: null,
     dlssMode: 'off',
+    dlssPreset: 'auto',
     frameGen: false,
+    menu: false,
+    upscaler: 'off',
+    fsrDir: null,
+    fsrSharpness: 0,
+    frameGenMode: 'off',
+    frameGenMultiplier: 2,
+    textureDetail: 'full',
+    cardBudgetMb: null,
+    borderless: true,
+    motionBlur: 'auto',
+    disableVignette: false,
+    weatherFix: false,
+    dualsense: true,
+    suppressSdlRumble: true,
+    fastWarm: true,
+    dstorageCacheGb: 64,
+    saveDataDir: null,
+    perfHud: false,
+    psoBlobs: true,
+    dstorageStore: true,
+    reflexMode: 'off',
+    sdlPads: true,
     prepareJobs: null,
+    prepareDriverWorkers: null,
     envOverrides: {},
     steamgriddbKey: null,
     autoFetchMetadata: true,
     diagnostics: { enabled: false, profileAt: '', profileFrames: 0, ab: '' },
+    runtimes: [],
+    activeRuntimeId: null,
+    viperPatcherPath: null,
+    modFeeds: [],
   },
   games: [
     mockGame('preview-1', 'Example Title', 2, 3600, 7320, true),
@@ -128,10 +237,58 @@ const browserApi: typeof realApi = {
     vramBytes: 16 * 1024 ** 3,
     gpuNames: ['Browser preview GPU'],
     gpuVendor: 'unknown',
+    cpuName: 'Browser preview CPU',
+    cpuCores: 6,
+    cpuThreads: 12,
     suggestedProfile: 'series-x',
     suggestionReason: 'browser preview',
   }),
   getVictoryStatus: async () => ({ configured: null, detected: null, resolved: null, available: false, embedded: false, diagnostics: null }),
+  listRuntimes: async () => [{
+    id: null,
+    name: 'Built-in VIKit Runtime',
+    path: null,
+    cacheDir: 'Browser preview cache',
+    isBuiltin: true,
+    isActive: true,
+    notes: 'Primary launcher runtime',
+    capabilities: { exists: true, sizeBytes: null, modifiedAt: null, runtimeId: null, supportsLoadDlls: true, supportsLarp: true, supportsDlss: true, supportsFsr: true, supportsRt: false, hasDxgiProxy: false },
+  }],
+  upsertRuntime: async (runtime) => ({ ...browserConfig, settings: { ...browserConfig.settings, runtimes: [...browserConfig.settings.runtimes.filter((r) => r.id !== runtime.id), runtime] } }),
+  removeRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, runtimes: browserConfig.settings.runtimes.filter((r) => r.id !== runtimeId) } }),
+  setActiveRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, activeRuntimeId: runtimeId } }),
+  getUpscalerStatus: async () => ({ fsrReady: false, fsrDir: null, dlssReady: false, dlssDir: null, isNvidia: false }),
+  installNvidiaStreamline: async () => { throw new Error('Installing Streamline requires the Windows desktop app.'); },
+  installAmdFidelityFx: async () => { throw new Error('Installing AMD FidelityFX SDK requires the Windows desktop app.'); },
+  checkModPreflight: async () => { throw new Error('Mod preflight requires the desktop app to read local game files.'); },
+  getGameMods: async (gameId) => ({
+    gameId,
+    runtimeName: 'Built-in VIKit Runtime',
+    runtimePath: null,
+    runtimeSupportsLoadDlls: true,
+    mods: [],
+    viper: { patcherPath: null, patchedExePath: 'title.viper', patchedExeExists: false, needsRepatch: false },
+    scripthook: { corePresent: false, corePath: 'shvi/shvi_core.dll', nativeTables: [], runtimeSupported: true },
+    ultrawide: null,
+    conflicts: [],
+    backupCount: 0,
+    backupBytes: 0,
+    dirtyArchiveSlugs: [],
+    staleStageCount: 0,
+    hasUntrackedArchivePatches: false,
+    activeProfile: 'Default',
+    profiles: ['Default'],
+  }),
+  fetchModCatalog: async () => ({ mods: [], errors: [] }),
+  inspectGithubMod: async () => { throw new Error('GitHub mod lookup requires the desktop app window (not the browser preview)'); },
+  installCatalogMod: async () => { throw new Error('Mod installation requires the desktop app window (not the browser preview)'); },
+  importModAny: async () => { throw new Error('Mod import requires the desktop app window (not the browser preview)'); },
+  importModFile: async () => { throw new Error('Mod import requires the desktop app window (not the browser preview)'); },
+  importModFolder: async () => { throw new Error('Mod import requires the desktop app window (not the browser preview)'); },
+  toggleMod: async () => { throw new Error('Mod toggling requires the desktop app window (not the browser preview)'); },
+  removeMod: async () => { throw new Error('Mod removal requires the desktop app window (not the browser preview)'); },
+  setV1ModSetting: async () => { throw new Error('V1 mod settings require the desktop app window (not the browser preview)'); },
+  updateModFeeds: async (feeds) => ({ ...browserConfig, settings: { ...browserConfig.settings, modFeeds: feeds } }),
   scanFolder: async () => [],
   searchMetadata: async (query) => [1, 2, 3].map((n) => ({ appId: n, name: `${query} ${n > 1 ? n : ''}`.trim(), thumb: null })),
   applyMetadata: async () => { throw new Error('metadata fetching requires the desktop app'); },
@@ -141,6 +298,21 @@ const browserApi: typeof realApi = {
     if (/^https?:\/\//.test(path)) return path;
     throw new Error('artwork preview requires the desktop app');
   },
+  getSaveDir: async () => 'Browser preview saves',
+  openSavesFolder: async () => { throw new Error('Opening the saves folder requires the desktop app.'); },
+  copyDiagnostics: async (gameId) => `VIKit Launcher diagnostics\nbrowser preview\n${gameId}`,
+  inspectTitlePack: async (path) => ({
+    path,
+    exists: Boolean(path),
+    profile: Boolean(path),
+    shaderRules: Boolean(path),
+    shaderReplace: Boolean(path),
+    drawnPipelines: Boolean(path),
+    dualsenseHooks: false,
+    pipelineRecipes: Boolean(path),
+    valid: Boolean(path),
+    error: null,
+  }),
 };
 
 export const api = isTauri ? realApi : browserApi;

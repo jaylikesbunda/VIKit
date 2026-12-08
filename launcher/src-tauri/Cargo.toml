@@ -1,13 +1,14 @@
 [package]
 name = "vikit-launcher"
-version = "0.0.1"
+version = "0.1.0"
 description = "A clean Windows launcher for VIKit"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 edition = "2021"
 rust-version = "1.90"
 
 [build-dependencies]
 tauri-build = { version = "=2.7.5", features = [] }
+serde_json = "=1.0.145"
 
 [dependencies]
 tauri = { version = "=2.12.5", features = [] }
@@ -16,17 +17,22 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 uuid = { version = "=1.11.0", features = ["v4", "serde"] }
 base64 = "=0.22.1"
+blake3 = "=1.8.7"
 walkdir = "=2.5.1"
 shared_child = "=1.1.2"
 ureq = "=2.12.1"
+tempfile = "=3.27.0"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "=0.52.0"
 windows-sys = { version = "=0.59.0", features = [
   "Win32_Foundation",
+  "Win32_Security",
   "Win32_System_Console",
+  "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_Storage_FileSystem"
 ] }
 

@@ -34,7 +34,10 @@ const icons = {
   terminal: ['m5 8 4 4-4 4', 'M12 17h7'],
   layers: ['m12 3 9 5-9 5-9-5z', 'm3 13 9 5 9-5'],
   bolt: ['M13 3 5 14h6l-1 7 8-11h-6z'],
+  gauge: ['M4 16a8 8 0 1 1 16 0', 'M12 16l4-5', 'M4 16h2', 'M18 16h2'],
+  monitor: ['M4 4h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1', 'M9 20h6', 'M12 16v4'],
   info: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18', 'M12 11v5', 'M12 8h.01'],
+  copy: ['M9 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1', 'M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1'],
 } satisfies Record<string, string[]>;
 
 export type IconName = keyof typeof icons;

@@ -1,4 +1,4 @@
-import type { ArtworkKind, GameEntry, GlobalSettings, JobSnapshot } from './types';
+import type { ArtworkKind, GameEntry, GlobalSettings, JobSnapshot, ModFeed, RuntimeProfile } from './types';
 import type { NavKey } from './components/NavRail';
 
 export interface LauncherActions {
@@ -7,7 +7,7 @@ export interface LauncherActions {
   addExecutable: () => Promise<void>;
   scanFolder: () => Promise<void>;
   prepare: (game: GameEntry, full?: boolean) => Promise<void>;
-  play: (game: GameEntry) => Promise<void>;
+  play: (game: GameEntry, noMods?: boolean) => Promise<void>;
   locateExecutable: (game: GameEntry) => Promise<void>;
   stopJob: (job: JobSnapshot) => Promise<void>;
   pauseJob: (job: JobSnapshot) => Promise<void>;
@@ -18,9 +18,16 @@ export interface LauncherActions {
   applyRemoteArtwork: (game: GameEntry, kind: ArtworkKind, url: string) => Promise<void>;
   fetchMetadata: (game: GameEntry, appId: number | null, replaceArtwork: boolean) => Promise<void>;
   updateSettings: (settings: GlobalSettings) => Promise<boolean>;
+  upsertRuntime: (runtime: RuntimeProfile) => Promise<boolean>;
+  removeRuntime: (runtimeId: string) => Promise<void>;
+  setActiveRuntime: (runtimeId: string | null) => Promise<void>;
+  refreshRuntimes: () => Promise<void>;
+  updateModFeeds: (feeds: ModFeed[]) => Promise<void>;
   openFolder: (path: string) => Promise<void>;
   openCacheFolder: () => Promise<void>;
   openLogsFolder: () => Promise<void>;
   openConfigFolder: () => Promise<void>;
+  openSavesFolder: (game: GameEntry) => Promise<void>;
+  copyDiagnostics: (game: GameEntry) => Promise<void>;
   refreshCacheStats: () => Promise<void>;
 }

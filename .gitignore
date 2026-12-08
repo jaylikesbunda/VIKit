@@ -26,6 +26,7 @@ launcher/settings.json
 *.bin
 # BCPack decoding tables, compiled into the runtime (open source, see LICENSES/PROVENANCE.md)
 !core/crates/victory-formats/src/bcpack-tables.bin
+!larp-core/crates/larp-formats/src/bcpack-tables.bin
 *.dat
 *.rpf
 *.ttpf
@@ -53,7 +54,12 @@ Thumbs.db
 launcher/node_modules/
 launcher/dist/
 launcher/src-tauri/target/
+larp-core/target/
 core/target/
+# Compiled Title Pack output is always build state, never source.
+packs/**/shader-replace/
+packs/**/*.dxil
+packs/**/*.dxbc
 *.jpeg
 *.gif
 *.zip
@@ -62,3 +68,11 @@ core/target/
 *.jsonl
 *.tsv
 *.sqlite
+
+# Scratch validation output, trace captures and extraction temp files
+core/mesh-validate.txt
+core/trace/
+core/r2d-extraction*
+
+# Alternate cargo target dirs (feature/profile builds)
+**/target-*/
