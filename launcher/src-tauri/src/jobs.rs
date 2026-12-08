@@ -644,7 +644,7 @@ impl ProcessManager {
                     .filter(|n| *n > 0)
                     .unwrap_or_else(|| {
                         std::thread::available_parallelism()
-                            .map_or(4, |n| (n.get() / 4).clamp(2, 8))
+                            .map_or(4, |n| (n.get().saturating_mul(3) / 4).clamp(4, 16))
                     });
                 args.extend(["--driver-workers".into(), drivers.to_string()]);
             }
@@ -1207,23 +1207,20 @@ impl ProcessManager {
             return;
         }
         let mut progress_update = None;
+        let mut log_line = true;
         {
             let mut state = lock(&self.inner.state);
             let Some(record) = state.jobs.get_mut(job_id) else {
                 return;
             };
-            record.push_log(line.clone());
             let elapsed = record
                 .snapshot
                 .started_at
                 .map(|started| now_ts().saturating_sub(started).max(1))
                 .unwrap_or(1);
-            if let Some((progress, phase)) = parse_prepare_event(&line, &record.snapshot.progress) {
-                if let Some(phase) = phase {
-                    record.snapshot.phase = phase;
-                }
-                if progress != record.snapshot.progress {
-                    record.snapshot.progress = progress;
+            if let Some((changed, is_progress)) = apply_prepare_event(&line, &mut record.snapshot) {
+                log_line = !is_progress;
+                if changed {
                     progress_update = Some(record.public_snapshot());
                 }
             } else if let Some(progress) = parse_progress(
@@ -1237,16 +1234,21 @@ impl ProcessManager {
                     progress_update = Some(record.public_snapshot());
                 }
             }
+            if log_line {
+                record.push_log(line.clone());
+            }
         }
-        let _ = self.inner.app.emit(
-            "job-log",
-            JobLogEvent {
-                job_id: job_id.to_string(),
-                line,
-                stream: stream.to_string(),
-                at: now_ts(),
-            },
-        );
+        if log_line {
+            let _ = self.inner.app.emit(
+                "job-log",
+                JobLogEvent {
+                    job_id: job_id.to_string(),
+                    line,
+                    stream: stream.to_string(),
+                    at: now_ts(),
+                },
+            );
+        }
         if let Some(snapshot) = progress_update {
             self.emit_job(snapshot);
         }
@@ -1428,10 +1430,21 @@ fn parse_warm_counts(trimmed: &str, progress: &mut JobProgress) -> bool {
 
 /// The versioned, line-flushed events `larp prepare` writes: exact phase,
 /// done/total, compiled/cached/aliased/failed, speed and ETA.
+fn apply_prepare_event(line: &str, snapshot: &mut JobSnapshot) -> Option<(bool, bool)> {
+    let (progress, phase, is_progress) = parse_prepare_event(line, &snapshot.progress)?;
+    let changed = progress != snapshot.progress
+        || phase.as_ref().is_some_and(|phase| phase != &snapshot.phase);
+    snapshot.progress = progress;
+    if let Some(phase) = phase {
+        snapshot.phase = phase;
+    }
+    Some((changed, is_progress))
+}
+
 fn parse_prepare_event(
     line: &str,
     previous: &JobProgress,
-) -> Option<(JobProgress, Option<String>)> {
+) -> Option<(JobProgress, Option<String>, bool)> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return None;
@@ -1468,6 +1481,10 @@ fn parse_prepare_event(
             *field = n;
         }
     }
+    if event == "prepare" {
+        progress.speed_per_second = None;
+        progress.eta_seconds = None;
+    }
     if let Some(speed) = value
         .get("speed_per_sec")
         .and_then(serde_json::Value::as_f64)
@@ -1479,10 +1496,13 @@ fn parse_prepare_event(
     }
     if let Some(total) = progress.total.filter(|n| *n > 0) {
         progress.percent = Some((progress.current as f32 / total as f32).clamp(0.0, 1.0) * 100.0);
+    } else {
+        progress.percent = None;
     }
     let friendly = match phase {
         Some("scan") => Some("Scanning game files…".to_string()),
         Some("translate") => Some("Translating shaders…".to_string()),
+        Some("samplers") => Some("Preparing samplers…".to_string()),
         Some("compile") => Some("Compiling native pipelines…".to_string()),
         Some("commit") => Some("Committing cache…".to_string()),
         _ if event == "prepare_result" => {
@@ -1498,7 +1518,7 @@ fn parse_prepare_event(
         }
         _ => None,
     };
-    Some((progress, friendly))
+    Some((progress, friendly, event == "prepare"))
 }
 
 fn parse_progress(
@@ -1619,6 +1639,48 @@ fn parse_leading_number(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_phase_only_updates_and_progress_lines_stay_out_of_logs() {
+        let mut snapshot = JobSnapshot {
+            id: String::new(),
+            game_id: String::new(),
+            game_title: String::new(),
+            kind: JobKind::PreparePlayable,
+            status: JobStatus::Running,
+            phase: "Scanning game files…".into(),
+            command: String::new(),
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            progress: JobProgress {
+                total: Some(0),
+                ..JobProgress::default()
+            },
+            exit_code: None,
+            error: None,
+            log_tail: Vec::new(),
+        };
+        let line = r#"{"event":"prepare","phase":"translate","done":0,"total":0}"#;
+        assert_eq!(apply_prepare_event(line, &mut snapshot), Some((true, true)));
+        assert_eq!(snapshot.phase, "Translating shaders…");
+        assert_eq!(
+            apply_prepare_event(line, &mut snapshot),
+            Some((false, true))
+        );
+        let sampler = r#"{"event":"prepare","phase":"samplers","done":0,"total":0}"#;
+        assert_eq!(
+            apply_prepare_event(sampler, &mut snapshot),
+            Some((true, true))
+        );
+        assert_eq!(snapshot.phase, "Preparing samplers…");
+        let result = r#"{"event":"prepare_result","complete":true}"#;
+        assert_eq!(
+            apply_prepare_event(result, &mut snapshot),
+            Some((true, false))
+        );
+        assert_eq!(snapshot.phase, "Ready");
+    }
 
     #[test]
     fn parses_warm_total_from_summary() {

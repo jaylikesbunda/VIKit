@@ -107,9 +107,9 @@ struct Controller {
     failed: BTreeSet<String>,
     checkpoint: Option<Checkpoint>,
     started: Option<Instant>,
+    phase_start_done: u64,
     compiled: u64,
     cached: u64,
-    last_line: Option<Instant>,
 }
 
 struct Checkpoint {
@@ -126,9 +126,9 @@ static CONTROLLER: Mutex<Controller> = Mutex::new(Controller {
     failed: BTreeSet::new(),
     checkpoint: None,
     started: None,
+    phase_start_done: 0,
     compiled: 0,
     cached: 0,
-    last_line: None,
 });
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -210,9 +210,19 @@ fn collect_pack_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+        let is_link = metadata.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_link = {
+            use std::os::windows::fs::MetadataExt;
+            is_link || metadata.file_attributes() & 0x400 != 0
+        };
+        if is_link {
+            continue;
+        }
+        if metadata.is_dir() {
             collect_pack_files(base, &path, out);
-        } else if path.is_file() {
+        } else if metadata.is_file() {
             if let Ok(relative) = path.strip_prefix(base) {
                 out.push((relative.to_string_lossy().replace('\\', "/"), path));
             }
@@ -440,17 +450,28 @@ fn emit(line: &str) {
 
 fn emit_progress(c: &mut Controller, phase: &str, done: u64, total: u64, extra: &str) {
     let elapsed = c.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
-    let speed = if elapsed > 0.0 { done as f64 / elapsed } else { 0.0 };
+    let (speed, eta) = phase_rate(done, c.phase_start_done, total, elapsed);
+    emit(&format!(
+        "{{\"event\":\"prepare\",\"phase\":\"{phase}\",\"done\":{done},\"total\":{total},\"compiled\":{},\"cached\":{},\"aliased\":0,\"failed\":{},\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}{extra}}}",
+        c.compiled, c.cached, c.failed.len()
+    ));
+}
+
+fn phase_rate(done: u64, baseline: u64, total: u64, elapsed: f64) -> (f64, u64) {
+    let speed = if elapsed > 0.0 { done.saturating_sub(baseline) as f64 / elapsed } else { 0.0 };
     let eta = if speed > 0.0 && total > done {
         ((total - done) as f64 / speed).ceil() as u64
     } else {
         0
     };
+    (speed, eta)
+}
+
+fn emit_translate_progress(done: u64, total: u64, started: Instant) {
+    let (speed, eta) = phase_rate(done, 0, total, started.elapsed().as_secs_f64());
     emit(&format!(
-        "{{\"event\":\"prepare\",\"phase\":\"{phase}\",\"done\":{done},\"total\":{total},\"compiled\":{},\"cached\":{},\"aliased\":0,\"failed\":{},\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}{extra}}}",
-        c.compiled, c.cached, c.failed.len()
+        "{{\"event\":\"prepare\",\"phase\":\"translate\",\"done\":{done},\"total\":{total},\"compiled\":0,\"cached\":0,\"aliased\":0,\"failed\":0,\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}}}"
     ));
-    c.last_line = Some(Instant::now());
 }
 
 fn select_records(options: &PrepareOptions) -> Result<Vec<Listed>, String> {
@@ -517,9 +538,21 @@ fn translate_containers(
     let done = AtomicU64::new(0);
     let found = Mutex::new(Vec::<([u32; 10], String, usize)>::new());
     let hits_before = super::super::shader_cache::counts();
+    emit_translate_progress(0, total, started);
     std::thread::scope(|scope| {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let done_ref = &done;
+        scope.spawn(move || loop {
+            match stop_rx.recv_timeout(Duration::from_millis(250)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    emit_translate_progress(done_ref.load(Ordering::Relaxed), total, started);
+                }
+                _ => break,
+            }
+        });
+        let mut threads = Vec::new();
         for _ in 0..workers.max(1) {
-            scope.spawn(|| {
+            threads.push(scope.spawn(|| {
                 while !stopping() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((hash, bytes)) = entries.get(i) else { break };
@@ -529,20 +562,17 @@ fn translate_containers(
                             local.push((super::samplers::words_of(sampler), (*hash).clone(), index));
                         }
                         found.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
-                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n % 256 == 0 {
-                            let elapsed = started.elapsed().as_secs_f64();
-                            let speed = n as f64 / elapsed.max(0.001);
-                            let eta = if speed > 0.0 { ((total - n) as f64 / speed).ceil() as u64 } else { 0 };
-                            emit(&format!(
-                                "{{\"event\":\"prepare\",\"phase\":\"translate\",\"done\":{n},\"total\":{total},\"compiled\":0,\"cached\":0,\"aliased\":0,\"failed\":0,\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}}}"
-                            ));
-                        }
+                        done.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-            });
+            }));
         }
+        for thread in threads {
+            thread.join().expect("translation worker panicked");
+        }
+        let _ = stop_tx.send(());
     });
+    emit_translate_progress(done.load(Ordering::Relaxed), total, started);
     let hits_after = super::super::shader_cache::counts();
     let translated = hits_after.1.saturating_sub(hits_before.1);
     let hits = hits_after.0.saturating_sub(hits_before.0);
@@ -622,9 +652,9 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             failed: BTreeSet::new(),
             checkpoint: Some(checkpoint),
             started: Some(began),
+            phase_start_done: 0,
             compiled: 0,
             cached: 0,
-            last_line: Some(Instant::now()),
         };
     }
     FINISHED_AT_START.store(super::make::finished_count(), Ordering::Relaxed);
@@ -643,10 +673,15 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         .collect();
     let unique_containers = selected_containers.len() as u64;
     let translation_started = Instant::now();
+    {
+        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        c.started = Some(translation_started);
+        c.phase_start_done = 0;
+    }
     let (translated, translation_hits, sampler_table) = translate_containers(
         &selected_containers,
         options.translation_workers.max(1),
-        began,
+        translation_started,
         unique_containers,
     );
     report.translation_ms = translation_started.elapsed().as_millis() as u64;
@@ -724,13 +759,14 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         .planned_title_pipelines
         .saturating_sub(report.unique_native_descriptors);
     report.cache_hits = super::blobs::cache_hits();
-    emit_progress(
-        &mut CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()),
-        "compile",
-        already,
-        report.planned_title_pipelines,
-        "",
-    );
+    let cached_baseline = {
+        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        c.started = Some(Instant::now());
+        c.phase_start_done = already;
+        let cached = c.cached;
+        emit_progress(&mut c, "compile", already, report.planned_title_pipelines, "");
+        cached
+    };
     // SAFETY: no pipeline worker has started yet in this process. The tier
     // selection above is authoritative: `used`/`used_only` must not defer a
     // full-tier record or a playable record the launcher's environment names.
@@ -745,7 +781,18 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             options.driver_workers.clamp(1, 64).to_string(),
         );
     }
-    let mut admitted = 0u64;
+    let (stop_report, report_stop) = std::sync::mpsc::channel::<()>();
+    let total = report.planned_title_pipelines;
+    let reporter = std::thread::spawn(move || loop {
+        match report_stop.recv_timeout(Duration::from_millis(250)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+                let done = (already + c.compiled + c.cached.saturating_sub(cached_baseline)).min(total);
+                emit_progress(&mut c, "compile", done, total, "");
+            }
+            _ => break,
+        }
+    });
     for (key, shaders, graphics, quad) in queued {
         if stopping() {
             break;
@@ -756,12 +803,6 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             super::make::queue(&super::make::shared(Pending::quad_of(&p)));
         }
         let _ = key;
-        admitted += 1;
-        if admitted % 512 == 0 {
-            let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
-            let done = already + c.compiled;
-            emit_progress(&mut c, "compile", done, report.planned_title_pipelines, "");
-        }
     }
     // Wait for admitted work. On a cooperative stop, let in-flight driver
     // calls return and the writer flush; do not admit anything else.
@@ -773,11 +814,7 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             last_made = made;
             still = Instant::now();
         }
-        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
-        let done = c.done.len() as u64;
-        if c.last_line.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
-            emit_progress(&mut c, "compile", done, report.planned_title_pipelines, "");
-        }
+        let c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
         let waiting = super::make::waiting();
         let busy = super::make::busy();
         let stop = c.stop.is_some();
@@ -789,6 +826,13 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = stop_report.send(());
+    let _ = reporter.join();
+    {
+        let mut c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        let done = (already + c.compiled + c.cached.saturating_sub(cached_baseline)).min(total);
+        emit_progress(&mut c, "compile", done, total, "");
     }
     flush_checkpoint();
     report.pause_requested = stop_reason() == Some(StopReason::Pause);
@@ -864,5 +908,18 @@ pub fn checkpoint_summary() -> Option<String> {
         None
     } else {
         Some(format!("{header}\ncomplete={complete}\ndone={}", done.len()))
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::phase_rate;
+
+    #[test]
+    fn rate_excludes_checkpoint_baseline() {
+        assert_eq!(phase_rate(90, 80, 100, 2.0), (5.0, 2));
+        assert_eq!(phase_rate(80, 80, 100, 2.0), (0.0, 0));
+        assert_eq!(phase_rate(70, 80, 100, 2.0), (0.0, 0));
+        assert_eq!(phase_rate(100, 80, 100, 0.0), (0.0, 0));
     }
 }

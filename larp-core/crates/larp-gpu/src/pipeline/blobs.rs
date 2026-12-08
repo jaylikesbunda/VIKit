@@ -769,7 +769,7 @@ fn driver() -> &'static (Mutex<DriverSlots>, Condvar) {
             .map_or_else(
                 || {
                     std::thread::available_parallelism()
-                        .map_or(4, |n| (n.get() / 4).clamp(2, 8))
+                        .map_or(4, |n| (n.get().saturating_mul(3) / 4).clamp(4, 16))
                 },
                 |n| n.clamp(1, 64),
             );
