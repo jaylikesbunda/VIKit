@@ -1018,6 +1018,41 @@ fn build_larp_environment(
     if game.menu_override.unwrap_or(settings.menu) {
         env.insert("LARP_MENU".into(), "1".into());
     }
+    // Diagnostics. DRED auto-breadcrumbs and page-fault reporting cost
+    // nothing measurable and answer "what faulted" when the device is
+    // removed; the debug layer names API misuse exactly but is slow enough
+    // to halve the frame rate, so it is for reproductions only. The
+    // performance capture is measurement-only (`LARP_SUBMIT_SPLIT=report`
+    // documents "no change of behaviour"): a per-frame CSV the user can
+    // share, with the CPU stage and per-thread breakdown and the card's
+    // time beside it.
+    if settings.crash_diagnostics {
+        env.insert("LARP_D3D12_DRED".into(), "1".into());
+    }
+    if settings.debug_layer {
+        env.insert("LARP_D3D12_DEBUG".into(), "1".into());
+    }
+    if settings.perf_capture {
+        let dir = crate::config::diagnostics_dir();
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                let csv = dir.join(format!(
+                    "frames-{}-{}.csv",
+                    crate::config::timestamp_now(),
+                    std::process::id()
+                ));
+                env.insert("LARP_BENCH_CSV".into(), csv.to_string_lossy().to_string());
+                env.insert("LARP_SUBMIT_SPLIT".into(), "report".into());
+                env.insert("LARP_CARD_FRAME_MS".into(), "report".into());
+                env.insert("LARP_STALL_STACKS".into(), "report".into());
+                env.insert("LARP_FRAME_TIMES".into(), "1".into());
+            }
+            Err(error) => warnings.push(format!(
+                "performance capture: cannot create {}: {error}",
+                dir.display()
+            )),
+        }
+    }
     if let Some(profile) = runtime_profile {
         for (key, value) in &profile.env_overrides {
             env.insert(key.clone(), value.clone());
@@ -1925,6 +1960,60 @@ mod tests {
         on.menu_override = Some(true);
         let plan = larp_plan(&GlobalSettings::default(), &on, &nvidia());
         assert_eq!(plan.env["LARP_MENU"], "1");
+    }
+
+    #[test]
+    fn larp_diagnostics_toggles_wire_dred_debug_layer_and_perf_capture() {
+        let defaults = larp_plan(&GlobalSettings::default(), &game(), &nvidia());
+        for key in [
+            "LARP_D3D12_DRED",
+            "LARP_D3D12_DEBUG",
+            "LARP_BENCH_CSV",
+            "LARP_SUBMIT_SPLIT",
+            "LARP_CARD_FRAME_MS",
+            "LARP_STALL_STACKS",
+            "LARP_FRAME_TIMES",
+        ] {
+            assert!(!defaults.env.contains_key(key), "{key} set by default");
+        }
+
+        let settings = GlobalSettings {
+            crash_diagnostics: true,
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        assert_eq!(plan.env["LARP_D3D12_DRED"], "1");
+        assert!(!plan.env.contains_key("LARP_D3D12_DEBUG"));
+        assert!(!plan.env.contains_key("LARP_BENCH_CSV"));
+
+        let settings = GlobalSettings {
+            debug_layer: true,
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        assert_eq!(plan.env["LARP_D3D12_DEBUG"], "1");
+        assert!(!plan.env.contains_key("LARP_D3D12_DRED"));
+
+        let settings = GlobalSettings {
+            perf_capture: true,
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        let csv = plan.env["LARP_BENCH_CSV"].clone();
+        assert!(
+            csv.contains("diagnostics"),
+            "capture in the diagnostics folder: {csv}"
+        );
+        assert!(csv.ends_with(".csv"), "capture is a CSV: {csv}");
+        assert_eq!(plan.env["LARP_SUBMIT_SPLIT"], "report");
+        assert_eq!(plan.env["LARP_CARD_FRAME_MS"], "report");
+        assert_eq!(plan.env["LARP_STALL_STACKS"], "report");
+        assert_eq!(plan.env["LARP_FRAME_TIMES"], "1");
+        // The name carries the launcher pid: two launches inside one second
+        // still name fresh files (the runtime expects one that does not
+        // exist yet).
+        let again = larp_plan(&settings, &game(), &nvidia());
+        assert_eq!(plan.env["LARP_BENCH_CSV"], again.env["LARP_BENCH_CSV"]);
     }
 
     #[test]

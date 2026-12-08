@@ -1010,6 +1010,13 @@ fn open_logs_folder() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_diagnostics_folder() -> Result<(), String> {
+    let dir = config::diagnostics_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    runtime::open_folder(&dir)
+}
+
+#[tauri::command]
 fn open_config_folder(state: State<'_, AppState>) -> Result<(), String> {
     let dir = state
         .config
@@ -1103,6 +1110,7 @@ fn main() {
             open_folder,
             open_cache_folder,
             open_logs_folder,
+            open_diagnostics_folder,
             open_config_folder,
             get_save_dir,
             open_saves_folder,

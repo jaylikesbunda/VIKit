@@ -195,6 +195,12 @@ export interface GlobalSettings {
   dlssPreset: DlssPreset;
   frameGen: boolean;
   menu: boolean;
+  /** GPU crash diagnostics (DRED breadcrumbs + page fault in the job log). */
+  crashDiagnostics: boolean;
+  /** D3D12 debug layer; very slow, for crash reproduction only. */
+  debugLayer: boolean;
+  /** Per-frame performance CSV capture into the diagnostics folder. */
+  perfCapture: boolean;
   upscaler: UpscalerBackend;
   fsrDir: string | null;
   /** Upscaler sharpening 0..100 (NIS under DLSS, FSR's own under FSR). */

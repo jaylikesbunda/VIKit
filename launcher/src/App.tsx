@@ -270,6 +270,7 @@ export default function App() {
     openCacheFolder: async () => guarded(async () => { await api.openCacheFolder(); }),
     openLogsFolder: async () => guarded(async () => { await api.openLogsFolder(); }),
     openConfigFolder: async () => guarded(async () => { await api.openConfigFolder(); }),
+    openDiagnosticsFolder: async () => guarded(async () => { await api.openDiagnosticsFolder(); }),
     openSavesFolder: async (game) => guarded(async () => { await api.openSavesFolder(game.id); }),
     copyDiagnostics: async (game) => guarded(async () => {
       const text = await api.copyDiagnostics(game.id);

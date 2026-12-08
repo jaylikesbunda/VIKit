@@ -27,6 +27,7 @@ export interface LauncherActions {
   openCacheFolder: () => Promise<void>;
   openLogsFolder: () => Promise<void>;
   openConfigFolder: () => Promise<void>;
+  openDiagnosticsFolder: () => Promise<void>;
   openSavesFolder: (game: GameEntry) => Promise<void>;
   copyDiagnostics: (game: GameEntry) => Promise<void>;
   refreshCacheStats: () => Promise<void>;

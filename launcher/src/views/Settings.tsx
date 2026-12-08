@@ -571,14 +571,24 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
 
           {tab === 'diagnostics' && isLarp && (
             <div className="space-y-8">
-              <Section title="Diagnostics" description="The bundled runtime keeps its own log and crash reports.">
+              <Section title="Crash diagnostics" description="Turn these on, reproduce the crash, then check the job log on the Downloads page.">
                 <Group>
+                  <div className="py-4"><Toggle checked={draft.crashDiagnostics} onChange={(crashDiagnostics) => set({ crashDiagnostics })} label="GPU crash breadcrumbs" description="A device removal then names the exact faulting pipelines, commands and GPU address in the job log (DRED). Negligible cost; safe to leave on." /></div>
+                  <div className="py-4"><Toggle checked={draft.debugLayer} onChange={(debugLayer) => set({ debugLayer })} label="D3D12 debug layer" description="Exact API misuse errors in the job log. Very slow — half the frame rate or worse — so enable only while reproducing a crash, then turn it back off." /></div>
                   <div className="py-4 text-xs leading-5 text-mist-400">
                     Add <span className="font-mono text-mist-200">LARP_LOG=info,larp_gpu=trace</span> under Advanced → Environment overrides for a more detailed log. The runtime writes to the cache folder; the launcher's Downloads page keeps the last 500 lines per job.
                   </div>
                   <div className="flex flex-wrap gap-2 py-4">
                     <Button size="sm" icon="terminal" onClick={actions.openLogsFolder}>Open logs</Button>
                     <Button size="sm" icon="folder" onClick={actions.openConfigFolder}>Launcher data</Button>
+                  </div>
+                </Group>
+              </Section>
+              <Section title="Performance capture" description="Per-frame timing written to a CSV you can share; measurement only, no change of behaviour.">
+                <Group>
+                  <div className="py-4"><Toggle checked={draft.perfCapture} onChange={(perfCapture) => set({ perfCapture })} label="Capture frame timings" description="Every launch starts a new CSV in the capture folder: frame time, CPU stage breakdown (simulation, recording, submit, present), per-thread CPU cycles by class, GPU time and the longest waits. Turn it off when you are done measuring." /></div>
+                  <div className="flex flex-wrap gap-2 py-4">
+                    <Button size="sm" icon="folder" onClick={actions.openDiagnosticsFolder}>Open capture folder</Button>
                   </div>
                 </Group>
               </Section>

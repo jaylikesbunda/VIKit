@@ -344,6 +344,22 @@ pub struct GlobalSettings {
     /// `VICTORY_MENU=1` on the legacy runtime). Off by default.
     #[serde(default)]
     pub menu: bool,
+    /// GPU crash diagnostics (`LARP_D3D12_DRED=1` on the larp runtime): a
+    /// device removal then names the exact faulting pipelines and the GPU
+    /// address in the job log. Negligible cost.
+    #[serde(default)]
+    pub crash_diagnostics: bool,
+    /// D3D12 debug layer (`LARP_D3D12_DEBUG=1` on the larp runtime): exact
+    /// API misuse errors. Very slow; enable only to reproduce a crash.
+    #[serde(default)]
+    pub debug_layer: bool,
+    /// Performance capture on the larp runtime: a per-frame CSV of frame,
+    /// CPU stage, per-thread CPU and GPU times written to `diagnostics\`
+    /// beside the config (`LARP_BENCH_CSV` with `LARP_SUBMIT_SPLIT=report`,
+    /// `LARP_CARD_FRAME_MS=report`, `LARP_STALL_STACKS=report`,
+    /// `LARP_FRAME_TIMES=1`). Measurement only; no change of behaviour.
+    #[serde(default)]
+    pub perf_capture: bool,
     #[serde(default)]
     pub upscaler: UpscalerBackend,
     #[serde(default)]
@@ -488,6 +504,9 @@ impl Default for GlobalSettings {
             dlss_mode: DlssMode::Off,
             frame_gen: false,
             menu: false,
+            crash_diagnostics: false,
+            debug_layer: false,
+            perf_capture: false,
             upscaler: UpscalerBackend::Auto,
             fsr_dir: None,
             fsr_sharpness: 0,
@@ -1071,6 +1090,38 @@ pub fn default_logs_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("victory")
         .join("logs")
+}
+
+/// Captured performance CSVs and crash reports (`Settings > Diagnostics`).
+pub fn diagnostics_dir() -> PathBuf {
+    default_config_dir().join("diagnostics")
+}
+
+/// The current UTC time as `yyyymmdd-hhmmss`, for unique, sortable capture
+/// file names without a date crate (Howard Hinnant's civil-from-days).
+pub fn timestamp_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let day_secs = secs % 86400;
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        day_secs / 3600,
+        (day_secs / 60) % 60,
+        day_secs % 60
+    )
 }
 
 pub fn effective_cache_dir(settings: &GlobalSettings) -> PathBuf {
