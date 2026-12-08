@@ -793,6 +793,20 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             _ => break,
         }
     });
+    // The blob names by key for the reconciliation sweep after the wait:
+    // the admission loop consumes `queued`.
+    let sweep: Vec<(String, Option<String>, Option<String>)> = queued
+        .iter()
+        .map(|(key, shaders, graphics, quad)| {
+            let base = HostPipeline::blob_name_if_translated(shaders, graphics.as_deref(), false);
+            let quad_name = if *quad {
+                HostPipeline::blob_name_if_translated(shaders, graphics.as_deref(), true)
+            } else {
+                None
+            };
+            (key.clone(), base, quad_name)
+        })
+        .collect();
     for (key, shaders, graphics, quad) in queued {
         if stopping() {
             break;
@@ -834,6 +848,19 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         let done = (already + c.compiled + c.cached.saturating_sub(cached_baseline)).min(total);
         emit_progress(&mut c, "compile", done, total, "");
     }
+    // Reconcile before judging completion: a `Pending` shared by aliased
+    // recipes notes one key when it finishes, so the other keys the same
+    // blob covers stay invisible to the counters even though their blob is
+    // durable. Sweep the admitted keys: a durable blob (the base's, and the
+    // quad variant's where the key has one) means the key is done, however
+    // its compile was signalled. `note_key_cached` writes a key once.
+    for (key, base, quad_blob) in &sweep {
+        let durable = base.as_ref().is_some_and(|name| super::blobs::has_blob_name(name))
+            && quad_blob.as_ref().map_or(true, |name| super::blobs::has_blob_name(name));
+        if durable {
+            note_key_cached(key);
+        }
+    }
     flush_checkpoint();
     report.pause_requested = stop_reason() == Some(StopReason::Pause);
     report.cancel_requested = stop_reason() == Some(StopReason::Cancel);
@@ -854,10 +881,23 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     report.driver_wait_ms = driver.0;
     report.driver_compile_ms = driver.1;
     report.blob_write_ms = super::blobs::write_ms();
+    // Completion is coverage, not counters: every selected key with a row
+    // in the checkpoint (durable blob, however it was noted — compiled,
+    // cache-hit, aliased onto a shared pending, or reconciled above).
+    let covered = {
+        let c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
+        selected
+            .iter()
+            .filter(|listed| {
+                let key = listed.key();
+                c.done.contains(&key)
+            })
+            .count() as u64
+    };
     report.complete = !report.pause_requested
         && !report.cancel_requested
         && report.failed == 0
-        && (already + report.compiled) >= report.planned_title_pipelines;
+        && covered >= report.planned_title_pipelines;
     let done_count = {
         let c = CONTROLLER.lock().unwrap_or_else(|e| e.into_inner());
         c.done.len() as u64
