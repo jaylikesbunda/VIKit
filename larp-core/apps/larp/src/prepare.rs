@@ -380,6 +380,7 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
         });
         let mut sgd5_files = Vec::new();
         let mut shader_named = Vec::new();
+        let mut executables = Vec::new();
         let mut other_files = Vec::new();
         // A shader archive's records may sit inside a container whose own
         // header comes first (the magic can start tens of KiB in), so probe
@@ -394,15 +395,16 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
             {
                 continue;
             }
-            let Ok(mut file) = std::fs::File::open(entry.path()) else { continue };
             let len = entry.metadata().map_or(0, |m| m.len()).min(PREFIX_PROBE);
             if len < 4 {
                 continue;
             }
+            let Ok(mut file) = std::fs::File::open(entry.path()) else { continue };
             let mut head = vec![0u8; len as usize];
             if file.read_exact(&mut head).is_err() {
                 continue;
             }
+            let size = entry.metadata().map_or(0, |m| m.len());
             if larp_game::sgd5::is_sgd5(&head) {
                 sgd5_files.push(entry.into_path());
             } else if entry
@@ -414,11 +416,20 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
                 // Plausible homes for a deeper archive: ahead of the full
                 // fallback scan, behind proven magic.
                 shader_named.push(entry.into_path());
+            } else if entry.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                // Executables embed shader containers of their own (the
+                // title's boot and materials shaders), so they are cheap,
+                // small and required for completion.
+                executables.push(entry.into_path());
             } else {
-                other_files.push(entry.into_path());
+                other_files.push((size, entry.into_path()));
             }
         }
-        for path in sgd5_files.into_iter().chain(shader_named).chain(other_files) {
+        // The fallback scan takes the cheapest files first: completion ends
+        // it, and the containers are rarely in the big data archives.
+        other_files.sort_unstable();
+        let other_files = other_files.into_iter().map(|(_, path)| path);
+        for path in sgd5_files.into_iter().chain(shader_named).chain(executables).chain(other_files) {
             if gpu_prepare::stop_requested() || complete.load(Ordering::Relaxed) {
                 break;
             }

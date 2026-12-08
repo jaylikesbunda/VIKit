@@ -150,8 +150,8 @@ enum Command {
         /// reconstructible catalog.
         #[arg(long, value_enum, default_value = "playable")]
         tier: prepare::TierArg,
-        /// D3D12 driver-compile workers (default: one quarter of the CPU
-        /// count, 2 to 8).
+        /// D3D12 driver-compile workers (default: three quarters of the CPU
+        /// count, 4 to 16).
         #[arg(long)]
         driver_workers: Option<usize>,
         /// CPU translation workers (default: all but two logical CPUs).
