@@ -1020,16 +1020,15 @@ impl Presenting {
         // before a list of ours writes a buffer of the swap chain.
         crate::host::presentq::behind(host);
         // SAFETY: our swap chain.
-        let back = unsafe {
+        let (index, back) = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<ID3D12Resource>(index)
+            (index, self.swap_chain.GetBuffer::<ID3D12Resource>(index))
         };
         let Ok(back) = back else { return };
         crate::host::presentq::back_buffer_written(host);
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
-        let sent = self.sent as usize;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1066,7 +1065,7 @@ impl Presenting {
                 // the buffer in the present state when it draws.
                 if larp_core::menu::is_open() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    if crate::menu::draw(host, list, &back, (size[0], size[1]), format, sent) {
+                    if crate::menu::draw(host, list, &back, (size[0], size[1]), format, index as usize) {
                         state = D3D12_RESOURCE_STATE_PRESENT;
                     }
                 }

@@ -13929,7 +13929,7 @@ impl Host {
             // The VIKit in-game menu over the frame, if open; it leaves the
             // buffer in the present state when it draws.
             let menu = larp_core::menu::is_open()
-                && crate::menu::draw(self, list, &back, (width, height), format, frame as usize);
+                && crate::menu::draw(self, list, &back, (width, height), format, index as usize);
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
