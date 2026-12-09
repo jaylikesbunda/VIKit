@@ -395,6 +395,8 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Title-allocated portion of `lds_dwords` (before internal exchange slots).
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -481,6 +483,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -881,7 +884,17 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: self.threads.is_some()
+                    && self.mesh.is_none()
+                    && self.geometry.is_none(),
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.title_lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with(passes, &ctx);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

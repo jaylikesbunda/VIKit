@@ -190,6 +190,16 @@ fn remat() -> bool {
     *ENABLED.get_or_init(|| opt_in(std::env::var("LARP_REMAT").ok().as_deref()))
 }
 
+pub(crate) fn fast_legacy_mul() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| opt_in(std::env::var("LARP_FAST_LEGACY_MUL").ok().as_deref()))
+}
+
+pub(crate) fn guard_shifts() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| opt_in(std::env::var("LARP_GUARD_SHIFTS").ok().as_deref()))
+}
+
 pub fn static_samplers() -> &'static [[u32; 10]] {
     title_pack::active().static_samplers
 }

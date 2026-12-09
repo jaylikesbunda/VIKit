@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+mod d2;
 pub mod opt;
 mod pairs;
 
@@ -317,6 +318,24 @@ impl Module {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The value of an f32 constant (including `bitcast i32 const to float`); `None` otherwise.
+    pub fn float_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            V::Inst(id) => match self.insts[id as usize].op {
+                Op::Cast(Cast::Bitcast, V::Const(ci)) => match self.consts[ci as usize].1 {
+                    Const::Int(bits) => Some(f32::from_bits(bits as u32)),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,

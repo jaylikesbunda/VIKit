@@ -2875,6 +2875,7 @@ impl<'a> Lower<'a> {
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
+            s.title_lds_dwords = s.lds_dwords;
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
@@ -3079,6 +3080,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -5698,8 +5700,18 @@ impl<'a> Lower<'a> {
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
-        if self.same_fsrc(inst, 0, 1) {
-            return self.s.m.bin(c, Bin::Mul, a, a);
+        let fa = self.s.m.float_value(a);
+        let fb = self.s.m.float_value(b);
+        if fa == Some(0.0) || fb == Some(0.0) {
+            return self.s.m.f32(0);
+        }
+        let finite_nonzero = |f: Option<f32>| f.is_some_and(|x| x.is_finite() && x != 0.0);
+        if self.same_fsrc(inst, 0, 1)
+            || super::fast_legacy_mul()
+            || finite_nonzero(fa)
+            || finite_nonzero(fb)
+        {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -8842,26 +8854,8 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
+            let loaded = self.smem_raw_load_dwords(h, addr, shift, count);
+            for x in loaded {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
@@ -8886,25 +8880,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            let loaded = self.smem_raw_load_dwords(h, addr, shift, count);
+            for (k, x) in loaded.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -8921,10 +8898,10 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
+            match constant {
+                Some(base) => {
+                    let mut rows: HashMap<u32, V> = HashMap::new();
+                    for k in 0..count {
                         let byte = base + 4 * k;
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
@@ -8935,15 +8912,16 @@ impl<'a> Lower<'a> {
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                }
+                None => {
+                    let loaded = self.constants_dwords(h, at, addr, count);
+                    for (k, x) in loaded.into_iter().enumerate() {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -10039,9 +10017,90 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Loads `count` consecutive dwords from raw buffer `h` starting at byte `addr`
+    /// (with optional `view_shift`), coalescing into up to 4-dword vector `rawBufferLoad`s.
+    fn smem_raw_load_dwords(
+        &mut self,
+        h: V,
+        addr: V,
+        shift: Option<V>,
+        count: u32,
+    ) -> Vec<V> {
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0u32;
+        while k < count {
+            let b = self.cur;
+            let width = (count - k).min(4);
+            let a = if k == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            let a = match shift {
+                Some(shift) => self.shifted(a, shift),
+                None => a,
+            };
+            let mask = self.s.m.i8((1u8 << width) - 1);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for lane in 0..width {
+                let x = self.s.m.extract(b, r, lane);
+                out.push(self.as_int(x));
+            }
+            k += width;
+        }
+        out
+    }
+
+    /// Loads `count` consecutive dwords from table constants `h` at byte `at + (addr & !3)`,
+    /// coalescing into up to 4-dword vector `rawBufferLoad`s.
+    fn constants_dwords(&mut self, h: V, at: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let whole = self.s.m.i32(!3);
+        let base = self.s.m.bin(c, Bin::And, addr, whole);
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0u32;
+        while k < count {
+            let width = (count - k).min(4);
+            let a = if k == 0 {
+                base
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(c, Bin::Add, base, off)
+            };
+            let byte = self.s.m.bin(c, Bin::Add, at, a);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8((1u8 << width) - 1);
+            let align = self.s.m.i32(4);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            for lane in 0..width {
+                let x = self.s.m.extract(c, r, lane);
+                out.push(self.as_int(x));
+            }
+            k += width;
+        }
+        out
+    }
+
     /// The dword at the computed byte `a` (taken down to a dword's start,
     /// as a constant buffer's rows are read) of the constants at byte `at`
     /// of raw buffer `h` ([`Self::table_constants`]).
+    #[allow(dead_code)]
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
@@ -11148,6 +11207,7 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
+                    _ if super::fast_legacy_mul() => self.fmad(a, bb, acc),
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -11157,12 +11217,16 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" && super::fast_legacy_mul() {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = if name == "v_mad_legacy_f32" {
+                        self.legacy_mul(inst, a, bb)
+                    } else {
+                        self.s.m.bin(c, Bin::Mul, a, bb)
+                    };
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12139,13 +12203,22 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
-        if self.f16_sm62_active() && self.mode16 != Some(3) && v.omod == 0 && !v.clamp {
+        if self.f16_sm62_active() && self.mode16 != Some(3) && v.omod == 0 {
+            let maybe_clamp = |l: &mut Self, val: V| -> V {
+                if v.clamp {
+                    let half = l.s.m.half();
+                    l.s.op(l.cur, "unary.f16", Attr::ReadNone, half, 7, &[val])
+                } else {
+                    val
+                }
+            };
             if matches!(name, "v_min_f16" | "v_max_f16") {
                 let (a, b) = (
                     self.half_src_native(inst, 0)?,
                     self.half_src_native(inst, 1)?,
                 );
                 let result = self.half_minmax_native(name == "v_max_f16", a, b);
+                let result = maybe_clamp(self, result);
                 let bits = self.half_to_bits(result);
                 return self.write_half(inst, bits, guard);
             }
@@ -12177,6 +12250,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(c, "unary.f16", Attr::ReadNone, half, opcode, &[a])
                 };
+                let result = maybe_clamp(self, result);
                 let bits = self.half_to_bits(result);
                 return self.write_half(inst, bits, guard);
             }
@@ -12195,6 +12269,7 @@ impl<'a> Lower<'a> {
                     _ => (Bin::Mul, a, b),
                 };
                 let result = self.s.m.bin(c, op, a, b);
+                let result = maybe_clamp(self, result);
                 let bits = self.half_to_bits(result);
                 return self.write_half(inst, bits, guard);
             }
@@ -12217,6 +12292,7 @@ impl<'a> Lower<'a> {
                     self.half_src_native(inst, 2)?
                 };
                 let result = self.half_fmad_native(a, b, acc);
+                let result = maybe_clamp(self, result);
                 let bits = self.half_to_bits(result);
                 return self.write_half(inst, bits, guard);
             }
@@ -12547,7 +12623,6 @@ impl<'a> Lower<'a> {
         let mut halves = Vec::new();
         let native = self.f16_sm62_active()
             && self.mode16 != Some(3)
-            && !v.clamp
             && v.omod == 0
             && matches!(
                 op,
@@ -12579,13 +12654,17 @@ impl<'a> Lower<'a> {
                 }
             }
             let r = if native {
-                let half = match op {
+                let mut half = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.half_minmax_native(false, xs[0], xs[1]),
                     "max_f16" => self.half_minmax_native(true, xs[0], xs[1]),
                     _ => self.half_fmad_native(xs[0], xs[1], xs[2]),
                 };
+                if v.clamp {
+                    let ht = self.s.m.half();
+                    half = self.s.op(c, "unary.f16", Attr::ReadNone, ht, 7, &[half]);
+                }
                 self.half_to_bits(half)
             } else if float {
                 let mut f = match op {
