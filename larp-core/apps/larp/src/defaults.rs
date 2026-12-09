@@ -80,7 +80,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("RANGE_PATCH", "1"),
     ("ROWS_KEEP", "1"),
     ("JOIN_WAKE", "1"),
-    ("HEAPL_KEEP", "1"),
 ];
 
 /// Names whose parser takes `0` or `off` as off with a warning ("none of

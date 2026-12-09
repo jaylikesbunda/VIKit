@@ -229,6 +229,7 @@ fn override_replacement(letter: u16, tail: &[u16]) -> Option<Vec<u16>> {
 }
 
 fn translated_parts(path: &[u16]) -> Option<(u16, Vec<u16>, Vec<u16>)> {
+    let host = translate(path)?;
     let rest = path.strip_prefix(&VERBATIM[..]).unwrap_or(path);
     let &[letter, colon, ..] = rest else {
         return None;
@@ -238,12 +239,7 @@ fn translated_parts(path: &[u16]) -> Option<(u16, Vec<u16>, Vec<u16>)> {
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
-    let tail_vec = tail.to_vec();
-    let host = translate(path)?;
-    Some((letter, tail_vec, host))
+    Some((letter, rest[2..].to_vec(), host))
 }
 
 fn wide(path: *const u16) -> Wide {
@@ -1080,6 +1076,17 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn translated_parts_does_not_deadlock_on_mounted_drive() {
+        let root = std::env::temp_dir().join("larp-files-mounted-test");
+        mount_at('Q', &root);
+        let input: Vec<u16> = "Q:\\data\\config.xml".encode_utf16().collect();
+        let (letter, tail, host) = translated_parts(&input).expect("mounted virtual drive");
+        assert_eq!(letter, u16::from(b'Q'));
+        assert_eq!(String::from_utf16_lossy(&tail), "\\data\\config.xml");
+        assert!(String::from_utf16_lossy(&host).contains("config.xml"));
+    }
+
     #[test]
     fn package_override_maps_the_verified_replacement() {
         static LOCK: Mutex<()> = Mutex::new(());
