@@ -774,9 +774,35 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = larp_gpu::title_memory_remapping(from, to - from);
+    // Release `PHYSICAL` before waiting for in-place GPU readers, then
+    // re-acquire and re-verify that the affected range stays inside the
+    // remapping guard (strict lock order: remapping wait -> PHYSICAL).
+    let (mut from, mut to) = reach(&physical, base, n * PAGE);
+    if !pages.is_null() {
+        (from, to) = joins(&physical, from, to);
+    }
+    let _changing = loop {
+        drop(physical);
+        let guard = larp_gpu::title_memory_remapping(from, to - from);
+        physical = self::physical();
+        if !pages.is_null() && n > 0 {
+            // SAFETY: the title passes `n` page numbers.
+            let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
+            if shown_already(&physical, base, wanted) {
+                larp_gpu::mapping_note(3, n as u64);
+                return address;
+            }
+        }
+        let (next_from, next_to) = reach(&physical, base, n * PAGE);
+        let (next_from, next_to) =
+            if pages.is_null() { (next_from, next_to) } else { joins(&physical, next_from, next_to) };
+        if next_from >= from && next_to <= to {
+            break guard;
+        }
+        from = from.min(next_from);
+        to = to.max(next_to);
+        drop(guard);
+    };
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
         return address;

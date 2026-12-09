@@ -354,6 +354,7 @@ fn frame_thread() {
     if recordside::on() {
         let class = recordside::frame_thread_class();
         recordside::register(current_thread(), class, 0, false);
+        recordside::created(current_thread(), class);
         bind_class(current_thread(), Side::Layer, class);
         return;
     }

@@ -719,9 +719,13 @@ fn urgent_thread(i: usize) {
     let watched = urgent_mode() != Urgent::Off;
     let live = urgent_mode() == Urgent::Live;
     // SAFETY: plain calls on our own thread.
+    // Keep fast blob-loading urgent-blob at highest priority, while heavy
+    // shader-compiling urgent threads stay at normal priority so an uncached
+    // compile does not preempt frame recording/render/relay threads.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), if live { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_NORMAL });
+        let prio = if live && i == BLOB_THREAD { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_NORMAL };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
     if live {
         // (The layer's binding for its frame threads: the fast processors

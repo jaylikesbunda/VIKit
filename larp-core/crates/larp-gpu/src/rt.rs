@@ -97,7 +97,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -165,6 +165,56 @@ pub(crate) fn is_positions_slot(slot: u8) -> bool {
 /// An instance array's dword for an instance whose bottom level has no copy.
 const NONE: u32 = u32::MAX;
 
+/// Exact D3D12 prebuild-info cache key for one triangle geometry description.
+/// Captures every non-pointer field plus pointer nullness (D3D12 prebuild reads
+/// no GPU address).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct GeomPrebuildKey {
+    flags: i32,
+    index_format: i32,
+    vertex_format: i32,
+    index_count: u32,
+    vertex_count: u32,
+    vertex_stride: u64,
+    non_null_mask: u8,
+}
+
+impl GeomPrebuildKey {
+    fn from_desc(
+        desc: &D3D12_RAYTRACING_GEOMETRY_DESC,
+        force_transform: bool,
+        force_ib: bool,
+        force_vb: bool,
+    ) -> Self {
+        // SAFETY: `describe` produces triangle geometry descriptions only.
+        let t = unsafe { &desc.Anonymous.Triangles };
+        let non_null_mask = u8::from(force_transform || t.Transform3x4 != 0)
+            | (u8::from(force_ib || t.IndexBuffer != 0) << 1)
+            | (u8::from(force_vb || t.VertexBuffer.StartAddress != 0) << 2);
+        Self {
+            flags: desc.Flags.0,
+            index_format: t.IndexFormat.0,
+            vertex_format: t.VertexFormat.0,
+            index_count: t.IndexCount,
+            vertex_count: t.VertexCount,
+            vertex_stride: t.VertexBuffer.StrideInBytes,
+            non_null_mask,
+        }
+    }
+}
+
+/// Exact cache key for `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo`.
+/// Top-level and single-geometry bottom-level keys stay inline with no heap allocation.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum PrebuildKey {
+    Top { flags: u32, count: u32 },
+    Bottom0 { flags: u32 },
+    Bottom1 { flags: u32, geom: GeomPrebuildKey },
+    BottomN { flags: u32, geoms: Box<[GeomPrebuildKey]> },
+}
+
+const PREBUILD_CACHE_CAP: usize = 65_536;
+
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
 /// the empty top level and the counters' buffer.
 struct Ready {
@@ -179,6 +229,9 @@ struct Ready {
     #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
+    /// Cached `GetRaytracingAccelerationStructurePrebuildInfo` answers keyed by
+    /// the exact non-address D3D12 input shape (avoids 240+ COM/driver calls per frame).
+    prebuild_cache: RwLock<HashMap<PrebuildKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>,
 }
 
 /// The positions' pool and passes.
@@ -287,6 +340,7 @@ fn make_ready() -> Option<Ready> {
         #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
+        prebuild_cache: RwLock::new(HashMap::new()),
     })
 }
 
@@ -2940,10 +2994,102 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+fn lookup_prebuild(
+    ready: &Ready,
+    key: &PrebuildKey,
+) -> Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> {
+    ready
+        .prebuild_cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied()
+}
+
+fn store_prebuild(
+    ready: &Ready,
+    key: PrebuildKey,
+    info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+) {
+    let mut cache = ready
+        .prebuild_cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= PREBUILD_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(key, info);
+}
+
+fn prebuild_key_from_slice(
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+) -> PrebuildKey {
+    let eff_flags = crate::renderfast::rt_flags(top, flags);
+    if top {
+        return PrebuildKey::Top {
+            flags: eff_flags,
+            count,
+        };
+    }
+    match geometries {
+        [] => PrebuildKey::Bottom0 { flags: eff_flags },
+        [g] => PrebuildKey::Bottom1 {
+            flags: eff_flags,
+            geom: GeomPrebuildKey::from_desc(g, false, false, false),
+        },
+        many => PrebuildKey::BottomN {
+            flags: eff_flags,
+            geoms: many
+                .iter()
+                .map(|g| GeomPrebuildKey::from_desc(g, false, false, false))
+                .collect(),
+        },
+    }
+}
+
+fn prebuild_key_for_job(job: &Job) -> PrebuildKey {
+    let eff_flags = crate::renderfast::rt_flags(job.top, job.flags & !0x20);
+    if job.top {
+        return PrebuildKey::Top {
+            flags: eff_flags,
+            count: job.count,
+        };
+    }
+    let geom_key = |i: usize, g: &D3D12_RAYTRACING_GEOMETRY_DESC| {
+        let force_transform = job.transforms.iter().any(|t| t.0 == i);
+        let force_ib = job.decodes.iter().any(|d| d.0 == i);
+        let force_vb = job.positions.iter().any(|p| p.0 == i);
+        GeomPrebuildKey::from_desc(g, force_transform, force_ib, force_vb)
+    };
+    match job.geometries.as_slice() {
+        [] => PrebuildKey::Bottom0 { flags: eff_flags },
+        [g] => PrebuildKey::Bottom1 {
+            flags: eff_flags,
+            geom: geom_key(0, g),
+        },
+        many => PrebuildKey::BottomN {
+            flags: eff_flags,
+            geoms: many
+                .iter()
+                .enumerate()
+                .map(|(i, g)| geom_key(i, g))
+                .collect(),
+        },
+    }
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    let key = prebuild_key_for_job(job);
+    if let Some(info) = lookup_prebuild(ready, &key) {
+        job.info = info;
+        return;
+    }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = unsafe { ready.empty.GetGPUVirtualAddress() };
     let mut geometries = job.geometries.clone();
@@ -2974,6 +3120,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
             .device
             .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info)
     };
+    store_prebuild(ready, key, job.info);
 }
 
 thread_local! {
@@ -3207,14 +3354,21 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe {
-            ready
-                .device
-                .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info)
+        let key = prebuild_key_from_slice(h.top, h.flags, h.count, &geometries);
+        let info = if let Some(cached) = lookup_prebuild(ready, &key) {
+            cached
+        } else {
+            let instances = if h.top && h.count > 0 { stand_in } else { 0 };
+            let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe {
+                ready
+                    .device
+                    .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info)
+            };
+            store_prebuild(ready, key, info);
+            info
         };
         Ok((h.top, h.top.then_some(h.count), info))
     });
@@ -6303,6 +6457,67 @@ pub(crate) fn report(frames: f64) {
         tracing::debug!(
             "  host ray tracing, committed hits' samples (lanes since the last report):\n{}",
             examples.join("\n")
+        );
+    }
+}
+
+#[cfg(test)]
+mod prebuild_cache_tests {
+    use super::*;
+
+    fn tri_desc(
+        flags: i32,
+        v_count: u32,
+        i_count: u32,
+        v_addr: u64,
+        i_addr: u64,
+        transform: u64,
+    ) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: i_count,
+                    VertexCount: v_count,
+                    IndexBuffer: i_addr,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: v_addr,
+                        StrideInBytes: 12,
+                    },
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn prebuild_key_ignores_non_null_addresses_but_distinguishes_null_and_counts() {
+        let a = tri_desc(1, 100, 300, 0x1000, 0x2000, 0x3000);
+        let b = tri_desc(1, 100, 300, 0x9000, 0xA000, 0xB000);
+        let no_xf = tri_desc(1, 100, 300, 0x1000, 0x2000, 0);
+        let diff_v = tri_desc(1, 101, 300, 0x1000, 0x2000, 0x3000);
+        assert_eq!(
+            prebuild_key_from_slice(false, 0x4, 1, &[a]),
+            prebuild_key_from_slice(false, 0x4, 1, &[b])
+        );
+        assert_ne!(
+            prebuild_key_from_slice(false, 0x4, 1, &[a]),
+            prebuild_key_from_slice(false, 0x4, 1, &[no_xf])
+        );
+        assert_ne!(
+            prebuild_key_from_slice(false, 0x4, 1, &[a]),
+            prebuild_key_from_slice(false, 0x4, 1, &[diff_v])
+        );
+        assert_eq!(
+            prebuild_key_from_slice(true, 0x4, 256, &[]),
+            prebuild_key_from_slice(true, 0x4, 256, &[])
+        );
+        assert_ne!(
+            prebuild_key_from_slice(true, 0x4, 256, &[]),
+            prebuild_key_from_slice(true, 0x4, 257, &[])
         );
     }
 }

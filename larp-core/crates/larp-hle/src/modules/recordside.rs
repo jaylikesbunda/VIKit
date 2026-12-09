@@ -120,11 +120,33 @@ fn parts_text() -> String {
     }
 }
 
+/// Whether `priority` is active without a cycle: asked for directly, or as
+/// the fallback when `reserve` was asked for on a host that cannot split.
+fn effective_priority() -> bool {
+    parts().priority || (parts().reserve && split().is_err())
+}
+
+/// Optional priority override for job pools 0 and 1 (`LARP_RECORD_SIDE_POOL_PRIO`):
+/// unset/`0` leaves them at the title's level (highest, 10); `above` sets
+/// above normal (9); `normal` sets normal (8).
+fn pool_priority() -> Option<i32> {
+    static PRIO: OnceLock<Option<i32>> = OnceLock::new();
+    *PRIO.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_POOL_PRIO").as_deref().map(str::trim) {
+        Err(_) | Ok("") | Ok("0") | Ok("highest") => None,
+        Ok("above") | Ok("9") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+        Ok("normal") | Ok("8") => Some(THREAD_PRIORITY_NORMAL),
+        Ok(other) => {
+            tracing::warn!("record side: LARP_RECORD_SIDE_POOL_PRIO={other} is none of highest, above and normal; highest");
+            None
+        }
+    })
+}
+
 /// Whether `1` sets priorities (under the cycle: the arm now has them).
 fn live_priority() -> bool {
     match cycle() {
         Some(_) => ARM.load(Relaxed) & ARM_PRIORITY != 0,
-        None => mode() == Mode::Live && parts().priority,
+        None => mode() == Mode::Live && effective_priority(),
     }
 }
 
@@ -538,9 +560,14 @@ impl Class {
     }
 
     /// What `1`'s `priority` sets (relative to the process's class): the
-    /// job pools' level, highest.
+    /// job pools' level (highest) for render, recording, relay, and lander,
+    /// and optionally `LARP_RECORD_SIDE_POOL_PRIO` for job pools 0 and 1.
     fn mapped_priority(self) -> Option<i32> {
-        matches!(self, Class::Render | Class::Recorder).then_some(THREAD_PRIORITY_HIGHEST)
+        match self {
+            Class::Render | Class::Recorder | Class::Relay | Class::Lander => Some(THREAD_PRIORITY_HIGHEST),
+            Class::Pool0 | Class::Pool1 => pool_priority(),
+            _ => None,
+        }
     }
 
     /// What `1`'s `reserve` binds to; `None`: as without the switch.
@@ -556,6 +583,8 @@ impl Class {
     }
 }
 
+const THREAD_PRIORITY_NORMAL: i32 = 0;
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7fff_ffff;
 const STILL_ACTIVE: u32 = 259;
@@ -981,7 +1010,7 @@ fn line(label: &str) -> String {
             let verb = if mode() == Mode::Verify { "would set" } else { "set" };
             let (with_priority, with_reserve) = match cycle() {
                 Some(_) => (live_priority(), live_reserve()),
-                None => (parts().priority, parts().reserve),
+                None => (effective_priority(), parts().reserve),
             };
             let prio = class.mapped_priority().filter(|_| with_priority).map(|r| base_priority(base, r).to_string());
             let mask = class.mapped_mask().filter(|_| with_reserve).map(super::listed);
@@ -1016,7 +1045,7 @@ fn line(label: &str) -> String {
                 super::listed(if wide_now() { s.rest_slow } else { s.rest }),
                 super::listed(s.rest_slow)
             )),
-            Err(why) => text.push_str(&format!("; reserve off ({why})")),
+            Err(why) => text.push_str(&format!("; reserve off ({why}; priority fallback on)")),
         }
     }
     let unclassified = format!("{}", NOT_CLASSIFIED.load(Relaxed));
@@ -1083,7 +1112,11 @@ pub(super) fn start() {
             Mode::Verify => "as report, with what 1 would set; nothing is changed".to_string(),
             _ => format!(
                 "{}{}",
-                if p.priority { "render and recording threads at the job pools' level (highest), held there; " } else { "" },
+                if effective_priority() {
+                    "render, recording, relay and lander threads at highest priority, held there; "
+                } else {
+                    ""
+                },
                 if !p.reserve {
                     "no reserve".to_string()
                 } else {
@@ -1103,7 +1136,7 @@ pub(super) fn start() {
         }
     );
     if let (Mode::Live, true, Err(why)) = (mode(), p.reserve, split()) {
-        tracing::warn!("record side: LARP_RECORD_SIDE_PARTS has reserve, but {why}; the reserve is not live");
+        tracing::info!("record side: LARP_RECORD_SIDE_PARTS has reserve, but {why}; falling back to priority");
     }
     if let Some(seconds) = cycle() {
         tracing::info!(
