@@ -164,12 +164,10 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
               <Section title="Library & menu" description="What the launcher fetches and what it shows in game.">
                 <Group>
                   <div className="py-4"><Toggle checked={draft.autoFetchMetadata} onChange={(autoFetchMetadata) => set({ autoFetchMetadata })} label="Fetch details and artwork automatically" description="Looks up new games on the Steam store when they are added." /></div>
-                  {!isLarp && (
-                    <div className="py-4"><Toggle checked={draft.menu} onChange={(menu) => set({ menu })} label="In-game menu" description="Draws VIKit Menu over the game and captures input while it is open. Off by default; open it with F7 or RB + D-pad left." /></div>
-                  )}
-                  {isLarp && (
+                  <div className="py-4"><Toggle checked={draft.menu} onChange={(menu) => set({ menu })} label="In-game menu" description="Draws VIKit Menu over the game and captures input while it is open. Off by default; open it with F7 or RB + D-pad left." /></div>
+                  {isLarp && draft.menu && (
                     <div className="py-4 text-xs leading-5 text-mist-500">
-                      The bundled runtime has its own in-game menu: <span className="text-mist-300">F10</span> opens the settings menu and <span className="text-mist-300">F9</span> toggles the performance overlay.
+                      VIKit Menu defaults to <span className="text-mist-300">F7</span>, while the runtime uses <span className="text-mist-300">F9</span>/<span className="text-mist-300">F10</span> and Viper mods often use the same keys. Set LARP_MENU_KEYS (for example open=F8) in environment overrides to avoid a hotkey conflict.
                     </div>
                   )}
                   <Row label="SteamGridDB API key" description="Optional. Unlocks community covers, backgrounds and logos.">
@@ -224,6 +222,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                           <div className="mt-2.5 flex flex-wrap gap-1.5">
                             {rt.capabilities.supportsLarp && <span className="rounded bg-emerald-400/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">Bundled larp</span>}
                             <CapBadge label="Script mods" ok={rt.capabilities.supportsLoadDlls} />
+                            <CapBadge label="Viper" ok={rt.capabilities.supportsViper} />
                             <CapBadge label="DLSS" ok={rt.capabilities.supportsDlss} />
                             <CapBadge label="FSR 3.1" ok={rt.capabilities.supportsFsr} />
                             {rt.capabilities.supportsLarp ? (
@@ -345,7 +344,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                   <Row label="Resolution"><div className="w-80"><select value={draft.resolution} onChange={(e) => set({ resolution: e.target.value as GlobalSettings['resolution'] })} className={selectClass}><option value="auto">Auto (match monitor)</option><option value="1080p">1080p</option><option value="1080p-1440p">1080p → 1440p</option><option value="1440p">1440p</option><option value="4k">4K</option></select></div></Row>
                   <Row label="Render scale" description="Lower or raise the 3D resolution; the UI stays sharp. Ignored when an upscaler sets its own render size."><div className="w-80"><select value={draft.renderScale} onChange={(e) => set({ renderScale: Number(e.target.value) })} className={selectClass}><option value={0}>Game default (67%)</option><option value={100}>100% (native)</option><option value={85}>85%</option><option value={75}>75%</option><option value={67}>67%</option><option value={50}>50%</option><option value={33}>33%</option></select></div></Row>
                   <Row label="FPS cap" description="0 means uncapped."><div className="w-80"><input type="number" min={0} max={1000} value={draft.fpsCap} onChange={(e) => set({ fpsCap: Number(e.target.value) })} className={inputClass} /></div></Row>
-                  <Row label="Ray tracing" description="Requires a Ray Tracing capable GPU and the matching runtime build."><div className="w-80"><select value={draft.rayTracing} onChange={(e) => set({ rayTracing: e.target.value as GlobalSettings['rayTracing'] })} className={selectClass}><option value="off">Off</option><option value="rt-dxr">RT + Native DXR 1.1</option><option value="rt-trace">RT Trace (software)</option><option value="rt-bvh-aperture">RT + BVH Aperture</option></select></div></Row>
+                  <Row label="Ray tracing" description="Requires a Ray Tracing capable GPU and the matching runtime build."><div className="w-80"><select value={draft.rayTracing === 'auto' ? 'off' : draft.rayTracing} onChange={(e) => set({ rayTracing: e.target.value as GlobalSettings['rayTracing'] })} className={selectClass}><option value="off">Off</option><option value="rt-dxr">RT + Native DXR 1.1</option><option value="rt-trace">RT Trace (software)</option><option value="rt-bvh-aperture">RT + BVH Aperture</option></select></div></Row>
                 </Group>
               </Section>
 
@@ -860,13 +859,13 @@ function LarpGraphics({
         </Group>
       </Section>
 
-      <Section title="Upscaling" description={nvidia ? 'DLSS comes from the installed NVIDIA driver — no Streamline download is needed. FSR needs the AMD FidelityFX SDK.' : 'AMD FSR works on every DX12 GPU and needs the FidelityFX SDK (downloaded on Play when missing).'}>
+      <Section title="Upscaling" description="Download official NVIDIA DLSS (nvngx_dlss.dll / nvngx_dlssg.dll) and AMD FidelityFX SDK v2.3.0 (FSR 3.1 / 4 + FG) directly in the launcher. DLSS upscaling can be combined with AMD FSR 3.1 Frame Generation.">
         <UpscalerAlert
           upscaler={draft.upscaler}
           frameGenMode={draft.frameGenMode}
           isLarp
           className="mb-3"
-          onInstalled={(kind, dir) => kind === 'fsr' && set({ fsrDir: dir })}
+          onInstalled={(kind, dir) => set(kind === 'fsr' ? { fsrDir: dir } : { dlssDir: dir })}
         />
         <Group>
           <Row label="Upscaler" description="Auto picks DLSS on an RTX card, else FSR.">
@@ -938,7 +937,15 @@ function LarpGraphics({
               <span className="w-10 text-right text-xs tabular-nums text-mist-200">{draft.fsrSharpness}%</span>
             </div>
           </Row>
-          <Row label="AMD FidelityFX SDK" description="Folder containing amd_fidelityfx_loader_dx12.dll. Download it on Play if blank.">
+          <Row label="NVIDIA DLSS DLLs" description="Folder containing nvngx_dlss.dll (and nvngx_dlssg.dll for RTX 40+ FG). Auto-downloads on Play if blank.">
+            <PathInput value={draft.dlssDir} placeholder="Auto-download on Play" onChange={(v) => set({ dlssDir: v })} onBrowse={() => { void open({ directory: true }).then((p) => typeof p === 'string' && set({ dlssDir: p })); }} />
+          </Row>
+          <div className="space-y-2 py-4">
+            <Button size="sm" icon="downloads" disabled={installingStreamline} onClick={onInstallStreamline}>{installingStreamline ? 'Downloading and verifying…' : 'Download NVIDIA DLSS DLLs'}</Button>
+            <p className="text-xs text-mist-500">Official NVIDIA Streamline v2.14.16 (nvngx_dlss.dll + nvngx_dlssg.dll), SHA-256 verified.</p>
+            {streamlineStatus && <p role={streamlineStatus.error ? 'alert' : 'status'} className={clsx('text-xs', streamlineStatus.error ? 'text-red-300' : 'text-emerald-300')}>{streamlineStatus.message}</p>}
+          </div>
+          <Row label="AMD FidelityFX SDK" description="Folder containing amd_fidelityfx_loader_dx12.dll (needed for FSR upscaling and FSR 3.1 FG). Auto-downloads on Play if blank.">
             <PathInput value={draft.fsrDir} placeholder="Auto-download on Play" onChange={(v) => set({ fsrDir: v })} onBrowse={() => { void open({ directory: true }).then((p) => typeof p === 'string' && set({ fsrDir: p })); }} />
           </Row>
           <div className="space-y-2 py-4">
@@ -974,11 +981,9 @@ function LarpGraphics({
           {dlssFgUnsupported && (
             <div className="rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">This looks like an RTX 30-series card: DLSS FG needs RTX 40+. Choose <button type="button" className="underline" onClick={() => set({ frameGenMode: 'fsr', frameGenMultiplier: 2 })}>AMD FSR 3.1 Frame Generation (2x)</button> — it works with DLSS upscaling.</div>
           )}
-          {draft.frameGenMode === 'dlss' && nvidia && (
+          {draft.frameGenMode === 'dlss' && nvidia && !dlssFgUnsupported && (
             <div className="space-y-2 rounded-md bg-white/[0.03] px-3 py-2.5">
-              <p className="text-xs leading-5 text-mist-400">DLSS FG also needs NVIDIA's model file (<span className="font-mono text-[11px]">nvngx_dlssg.dll</span>). DLSS upscaling itself already works from the driver.</p>
-              <Button size="sm" icon="downloads" disabled={installingStreamline} onClick={onInstallStreamline}>{installingStreamline ? 'Downloading and verifying…' : 'Download NVIDIA DLSS model files'}</Button>
-              {streamlineStatus && <p role={streamlineStatus.error ? 'alert' : 'status'} className={clsx('text-xs', streamlineStatus.error ? 'text-red-300' : 'text-emerald-300')}>{streamlineStatus.message}</p>}
+              <p className="text-xs leading-5 text-mist-400">DLSS FG uses <span className="font-mono text-[11px]">nvngx_dlssg.dll</span> from the NVIDIA DLSS package above (downloaded automatically on Play if missing).</p>
             </div>
           )}
           <Row label="NVIDIA Reflex" description="Low-latency tick pacing. Boost also holds the card at its highest clock.">
@@ -1002,6 +1007,18 @@ function LarpGraphics({
                 <option value="manual">Manual</option>
               </select>
               {draft.cardBudgetMb != null && <input type="number" min={256} max={262144} value={draft.cardBudgetMb} onChange={(e) => set({ cardBudgetMb: Number(e.target.value) })} className={inputClass} />}
+            </div>
+          </Row>
+          <Row label="Ray-traced shadows" description="Off sets the title's ray-traced shadow fields to 0/off; On leaves the console profile's own RT settings intact.">
+            <div className="w-80">
+              <select
+                value={draft.rayTracing === 'off' ? 'off' : 'auto'}
+                onChange={(e) => set({ rayTracing: e.target.value as GlobalSettings['rayTracing'] })}
+                className={selectClass}
+              >
+                <option value="auto">On (console default)</option>
+                <option value="off">Off</option>
+              </select>
             </div>
           </Row>
           <Row label="Motion blur">

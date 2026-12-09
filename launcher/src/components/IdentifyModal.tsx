@@ -10,7 +10,7 @@ export function IdentifyModal({ game, actions, onClose }: { game: GameEntry; act
   const [results, setResults] = useState<MetadataMatch[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [replaceArt, setReplaceArt] = useState(false);
-  const [busy, setBusy] = useState<number | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
 
   const search = async (term: string) => {
     if (!term.trim()) return;
@@ -27,8 +27,9 @@ export function IdentifyModal({ game, actions, onClose }: { game: GameEntry; act
   }, [onClose]);
 
   const pick = async (match: MetadataMatch) => {
-    setBusy(match.appId);
-    try { await actions.fetchMetadata(game, match.appId, replaceArt); onClose(); } finally { setBusy(null); }
+    const key = `${match.source}:${match.appId}`;
+    setBusy(key);
+    try { await actions.fetchMetadata(game, match.appId, replaceArt, match.source); onClose(); } finally { setBusy(null); }
   };
 
   return (
@@ -37,7 +38,7 @@ export function IdentifyModal({ game, actions, onClose }: { game: GameEntry; act
         <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div>
             <h2 className="text-base font-semibold text-mist-50">Identify game</h2>
-            <p className="mt-0.5 text-xs text-mist-500">Match this entry to a store listing for details and artwork.</p>
+            <p className="mt-0.5 text-xs text-mist-500">Match to Steam or SteamGridDB (title or SteamGridDB URL/ID) for details and artwork.</p>
           </div>
           <IconButton icon="x" label="Close" onClick={onClose} className="bg-transparent" />
         </div>
@@ -53,13 +54,19 @@ export function IdentifyModal({ game, actions, onClose }: { game: GameEntry; act
             <div className="space-y-1 px-2">{[0, 1, 2].map((i) => <div key={i} className="h-12 animate-pulse rounded-md bg-white/[0.04]" />)}</div>
           ) : results.length === 0 ? (
             <div className="px-2 py-8 text-center text-sm text-mist-500">{error ?? 'No matches'}</div>
-          ) : results.map((match) => (
-            <button key={match.appId} type="button" disabled={busy != null} onClick={() => pick(match)} className="flex w-full items-center gap-3 rounded-md px-2 py-2 text-left transition hover:bg-white/[0.05] disabled:opacity-60">
-              {match.thumb ? <img src={match.thumb} alt="" className="h-9 w-[86px] shrink-0 rounded-sm object-cover" /> : <span className="h-9 w-[86px] shrink-0 rounded-sm bg-white/[0.05]" />}
-              <span className="min-w-0 flex-1 truncate text-[13px] text-mist-100">{match.name}</span>
-              <span className="text-xs text-mist-500">{busy === match.appId ? 'Applying…' : 'Select'}</span>
-            </button>
-          ))}
+          ) : results.map((match) => {
+            const key = `${match.source}:${match.appId}`;
+            return (
+              <button key={key} type="button" disabled={busy != null} onClick={() => pick(match)} className="flex w-full items-center gap-3 rounded-md px-2 py-2 text-left transition hover:bg-white/[0.05] disabled:opacity-60">
+                {match.thumb ? <img src={match.thumb} alt="" className="h-9 w-[86px] shrink-0 rounded-sm object-cover" /> : <span className="flex h-9 w-[86px] shrink-0 items-center justify-center rounded-sm bg-white/[0.05] text-[10px] font-medium uppercase tracking-wider text-mist-500">{match.source}</span>}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] text-mist-100">{match.name}</span>
+                  <span className="block text-[11px] text-mist-500">{match.source} · #{match.appId}</span>
+                </span>
+                <span className="text-xs text-mist-500">{busy === key ? 'Applying…' : 'Select'}</span>
+              </button>
+            );
+          })}
         </div>
         <div className="border-t border-white/[0.06] bg-ink-925 px-5 py-3">
           <Toggle checked={replaceArt} onChange={setReplaceArt} label="Replace existing artwork" description="Otherwise only empty cover, background and logo slots are filled." />

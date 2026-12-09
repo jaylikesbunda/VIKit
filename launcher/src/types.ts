@@ -1,7 +1,7 @@
 export type ConsoleProfile = 'series-s' | 'series-x';
 export type ProfileChoice = 'auto' | ConsoleProfile;
 export type Resolution = 'auto' | '1080p' | '1080p-1440p' | '1440p' | '1664x936' | '4k';
-export type RayTracingMode = 'off' | 'rt-trace' | 'rt-bvh-aperture' | 'rt-dxr';
+export type RayTracingMode = 'auto' | 'off' | 'rt-trace' | 'rt-bvh-aperture' | 'rt-dxr';
 export type DlssMode = 'off' | 'dlaa' | 'quality' | 'balanced' | 'performance' | 'ultra-performance';
 export type DlssPreset = 'auto' | 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm';
 export type TextureDetail = 'full' | 'one-level-down' | 'two-levels-down';
@@ -34,6 +34,7 @@ export interface RuntimeCapabilities {
   modifiedAt: number | null;
   runtimeId: string | null;
   supportsLoadDlls: boolean;
+  supportsViper: boolean;
   /** The bundled `larp` runtime (`LARP_*` switches). */
   supportsLarp: boolean;
   supportsDlss: boolean;
@@ -395,6 +396,7 @@ export type ArtworkKind = 'cover' | 'hero' | 'logo';
 
 export interface GameMetadata {
   steamAppId: number | null;
+  sgdbGameId?: number | null;
   description: string | null;
   developers: string[];
   publishers: string[];
@@ -408,6 +410,7 @@ export interface MetadataMatch {
   appId: number;
   name: string;
   thumb: string | null;
+  source: string;
 }
 
 export interface ArtworkOption {

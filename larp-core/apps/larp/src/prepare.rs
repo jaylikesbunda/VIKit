@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -32,6 +32,19 @@ impl TierArg {
             TierArg::Playable => gpu_prepare::Tier::Playable,
             TierArg::Full => gpu_prepare::Tier::Full,
         }
+    }
+}
+
+fn canonical_exe_digest(game_exe: &Path) -> Result<String> {
+    let actual = gpu_prepare::executable_digest(game_exe).map_err(anyhow::Error::msg)?;
+    let Ok(base) = std::env::var("LARP_TITLE_BASE_BLAKE3") else {
+        return Ok(actual);
+    };
+    let base = base.trim().to_ascii_lowercase();
+    if base.len() == 64 && base.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(base[..32].to_owned())
+    } else {
+        bail!("LARP_TITLE_BASE_BLAKE3 is not a 64-digit BLAKE3 hex hash")
     }
 }
 
@@ -68,7 +81,7 @@ pub fn run(
     // SAFETY: no pipeline worker exists yet.
     unsafe { std::env::set_var("LARP_TITLE_PACK", &pack) };
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    let exe_digest = gpu_prepare::executable_digest(game_exe).map_err(anyhow::Error::msg)?;
+    let exe_digest = canonical_exe_digest(game_exe)?;
     // SAFETY: no pipeline worker exists yet.
     unsafe { std::env::set_var("LARP_TITLE_EXE_DIGEST", &exe_digest) };
     let recipes = read_recipes(&pack, &exe_digest)?;
@@ -116,8 +129,7 @@ pub fn run(
     );
     let _ = std::io::stdout().flush();
     let translation_workers = jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map_or(4, |n| n.get().saturating_sub(2).max(1))
+        std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1))
     });
     let driver_workers = driver_workers.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -196,7 +208,10 @@ fn title_pack_dir(game_dir: &Path) -> Result<PathBuf> {
 fn validate_pack(pack: &Path) -> Result<()> {
     for name in ["profile.json", "shader-rules.json"] {
         if !pack.join(name).is_file() {
-            bail!("Title Pack is incomplete: {} is missing", pack.join(name).display());
+            bail!(
+                "Title Pack is incomplete: {} is missing",
+                pack.join(name).display()
+            );
         }
     }
     let replace = pack.join("shader-replace");
@@ -204,8 +219,11 @@ fn validate_pack(pack: &Path) -> Result<()> {
         && std::fs::read_dir(&replace)
             .map(|mut it| {
                 it.any(|e| {
-                    e.ok()
-                        .is_some_and(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dxil")))
+                    e.ok().is_some_and(|e| {
+                        e.path()
+                            .extension()
+                            .is_some_and(|x| x.eq_ignore_ascii_case("dxil"))
+                    })
                 })
             })
             .unwrap_or(false);
@@ -266,7 +284,14 @@ fn read_recipes(pack: &Path, exe_digest: &str) -> Result<Vec<gpu_prepare::Recipe
         }
     }
     let shader_sets = arr(&manifest, "shader_sets")?;
-    let states_doc = read_json(&dir.join(manifest.get("state_shard").and_then(Value::as_str).unwrap_or("states.json")))?;
+    let states_doc = read_json(
+        &dir.join(
+            manifest
+                .get("state_shard")
+                .and_then(Value::as_str)
+                .unwrap_or("states.json"),
+        ),
+    )?;
     let states = arr(&states_doc, "states")?;
     let pipeline_shards = manifest
         .get("pipeline_shards")
@@ -275,33 +300,59 @@ fn read_recipes(pack: &Path, exe_digest: &str) -> Result<Vec<gpu_prepare::Recipe
         .unwrap_or_else(|| vec![Value::String("pipelines.json".into())]);
     let mut records = Vec::new();
     for shard in pipeline_shards {
-        let name = shard.as_str().ok_or_else(|| anyhow::anyhow!("pipeline shard name"))?;
+        let name = shard
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("pipeline shard name"))?;
         let doc = read_json(&dir.join(name))?;
         for row in arr(&doc, "pipelines")? {
-            let row = row.as_array().ok_or_else(|| anyhow::anyhow!("pipeline row"))?;
-            let set = shader_sets.get(index(row.first().ok_or_else(|| anyhow::anyhow!("pipeline set"))?)?)
+            let row = row
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("pipeline row"))?;
+            let set = shader_sets
+                .get(index(
+                    row.first().ok_or_else(|| anyhow::anyhow!("pipeline set"))?,
+                )?)
                 .ok_or_else(|| anyhow::anyhow!("pipeline shader set out of range"))?;
             let shaders = set
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("shader set"))?
                 .iter()
                 .map(|pair| {
-                    let pair = pair.as_array().ok_or_else(|| anyhow::anyhow!("stage/hash pair"))?;
-                    let stage = pair.first().and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("stage"))?;
-                    let hash = pair.get(1).and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("hash"))?;
+                    let pair = pair
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("stage/hash pair"))?;
+                    let stage = pair
+                        .first()
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("stage"))?;
+                    let hash = pair
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("hash"))?;
                     Ok((stage.to_owned(), hash.to_owned()))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let state = match row.get(1) {
                 None | Some(Value::Null) => None,
                 Some(value) => {
-                    let parts = states.get(index(value)?).and_then(Value::as_array)
+                    let parts = states
+                        .get(index(value)?)
+                        .and_then(Value::as_array)
                         .ok_or_else(|| anyhow::anyhow!("state out of range"))?;
                     let mut out = Vec::with_capacity(parts.len());
                     for part in parts {
-                        let part = part.as_array().ok_or_else(|| anyhow::anyhow!("state part"))?;
-                        let kind = part.first().and_then(Value::as_u64).ok_or_else(|| anyhow::anyhow!("state kind"))? as u32;
-                        let data = part.get(1).and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("state data"))?;
+                        let part = part
+                            .as_array()
+                            .ok_or_else(|| anyhow::anyhow!("state part"))?;
+                        let kind = part
+                            .first()
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| anyhow::anyhow!("state kind"))?
+                            as u32;
+                        let data = part
+                            .get(1)
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow::anyhow!("state data"))?;
                         out.push((kind, hex_bytes(data)?));
                     }
                     Some(out)
@@ -353,7 +404,11 @@ fn scan_progress(
     }
     let done = found.lock().unwrap_or_else(|e| e.into_inner()).len();
     let speed = done as f64 / started.elapsed().as_secs_f64().max(0.001);
-    let eta = if speed > 0.0 { ((total.saturating_sub(done)) as f64 / speed).ceil() as u64 } else { 0 };
+    let eta = if speed > 0.0 {
+        ((total.saturating_sub(done)) as f64 / speed).ceil() as u64
+    } else {
+        0
+    };
     println!(
         "{{\"event\":\"prepare\",\"phase\":\"scan\",\"done\":{done},\"total\":{total},\"compiled\":0,\"cached\":0,\"aliased\":0,\"failed\":0,\"speed_per_sec\":{speed:.3},\"eta_secs\":{eta}}}"
     );
@@ -361,7 +416,10 @@ fn scan_progress(
     *last = Instant::now();
 }
 
-fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMap<String, Vec<u8>>> {
+fn scan_containers(
+    game_dir: &Path,
+    required: &HashSet<String>,
+) -> Result<HashMap<String, Vec<u8>>> {
     let found = Mutex::new(HashMap::<String, Vec<u8>>::new());
     let complete = AtomicBool::new(required.is_empty());
     let started = Instant::now();
@@ -370,12 +428,14 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let found_ref = &found;
         let last_ref = &last;
-        scope.spawn(move || loop {
-            match stop_rx.recv_timeout(Duration::from_millis(250)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    scan_progress(found_ref, required.len(), started, last_ref, false);
+        scope.spawn(move || {
+            loop {
+                match stop_rx.recv_timeout(Duration::from_millis(250)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        scan_progress(found_ref, required.len(), started, last_ref, false);
+                    }
+                    _ => break,
                 }
-                _ => break,
             }
         });
         let mut sgd5_files = Vec::new();
@@ -386,12 +446,14 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
         // header comes first (the magic can start tens of KiB in), so probe
         // a prefix deep enough for the archive layouts `is_sgd5` accepts.
         const PREFIX_PROBE: u64 = 128 << 10;
-        for entry in walkdir::WalkDir::new(game_dir).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(game_dir)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             if gpu_prepare::stop_requested() || complete.load(Ordering::Relaxed) {
                 break;
             }
-            if !entry.file_type().is_file()
-                || entry.metadata().map_or(true, |m| m.len() > MAX_FILE)
+            if !entry.file_type().is_file() || entry.metadata().map_or(true, |m| m.len() > MAX_FILE)
             {
                 continue;
             }
@@ -399,7 +461,9 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
             if len < 4 {
                 continue;
             }
-            let Ok(mut file) = std::fs::File::open(entry.path()) else { continue };
+            let Ok(mut file) = std::fs::File::open(entry.path()) else {
+                continue;
+            };
             let mut head = vec![0u8; len as usize];
             if file.read_exact(&mut head).is_err() {
                 continue;
@@ -416,7 +480,11 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
                 // Plausible homes for a deeper archive: ahead of the full
                 // fallback scan, behind proven magic.
                 shader_named.push(entry.into_path());
-            } else if entry.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+            } else if entry
+                .path()
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+            {
                 // Executables embed shader containers of their own (the
                 // title's boot and materials shaders), so they are cheap,
                 // small and required for completion.
@@ -429,33 +497,47 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
         // it, and the containers are rarely in the big data archives.
         other_files.sort_unstable();
         let other_files = other_files.into_iter().map(|(_, path)| path);
-        for path in sgd5_files.into_iter().chain(shader_named).chain(executables).chain(other_files) {
+        for path in sgd5_files
+            .into_iter()
+            .chain(shader_named)
+            .chain(executables)
+            .chain(other_files)
+        {
             if gpu_prepare::stop_requested() || complete.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(data) = std::fs::read(&path) else { continue };
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
             if larp_game::sgd5::is_sgd5(&data) {
                 let records: Vec<_> = larp_game::sgd5::records(&data).collect();
                 let next = AtomicUsize::new(0);
-                let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+                let workers = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .min(16);
                 std::thread::scope(|scope| {
                     for _ in 0..workers {
-                        scope.spawn(|| loop {
-                            if gpu_prepare::stop_requested() || complete.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(record) = records.get(i) else { break };
-                            let Some(bytes) = record.unpack() else { continue };
-                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                            if required.contains(&hash) {
-                                let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
-                                found.entry(hash).or_insert(bytes);
-                                if found.len() == required.len() {
-                                    complete.store(true, Ordering::Relaxed);
+                        scope.spawn(|| {
+                            loop {
+                                if gpu_prepare::stop_requested() || complete.load(Ordering::Relaxed)
+                                {
+                                    break;
                                 }
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(record) = records.get(i) else { break };
+                                let Some(bytes) = record.unpack() else {
+                                    continue;
+                                };
+                                let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                                if required.contains(&hash) {
+                                    let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+                                    found.entry(hash).or_insert(bytes);
+                                    if found.len() == required.len() {
+                                        complete.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                scan_progress(&found, required.len(), started, &last, false);
                             }
-                            scan_progress(&found, required.len(), started, &last, false);
                         });
                     }
                 });
@@ -467,7 +549,9 @@ fn scan_containers(game_dir: &Path, required: &HashSet<String>) -> Result<HashMa
                 if gpu_prepare::stop_requested() {
                     break;
                 }
-                let Ok(container) = larp_shader::Container::parse(&data[offset..]) else { continue };
+                let Ok(container) = larp_shader::Container::parse(&data[offset..]) else {
+                    continue;
+                };
                 let bytes = &data[offset..offset + container.size];
                 let hash = blake3::hash(bytes).to_hex()[..16].to_owned();
                 if required.contains(&hash) {
@@ -521,7 +605,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "larp-prepare-scan-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let payload = b"shader-test-container";
@@ -556,7 +643,10 @@ mod tests {
         let mut bytes = b"prefix".to_vec();
         bytes.extend_from_slice(&dxbc);
         std::fs::write(root.join("raw"), bytes).unwrap();
-        assert_eq!(scan_containers(&root, &HashSet::from([hash.clone()])).unwrap()[&hash], dxbc);
+        assert_eq!(
+            scan_containers(&root, &HashSet::from([hash.clone()])).unwrap()[&hash],
+            dxbc
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

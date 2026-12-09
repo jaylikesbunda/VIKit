@@ -230,18 +230,33 @@ fn collect_pack_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
     }
 }
 
+/// Whether an environment variable affects offline shader translation or
+/// native pipeline blob compilation. Runtime-only switches (mods, upscalers,
+/// frame generation, diagnostics/CSV capture, display, audio, menu) must NOT
+/// invalidate a completed preparation checkpoint when clicking Play.
+fn affects_pipeline_blobs(key_upper: &str) -> bool {
+    larp_shader::SWITCHES.contains(&key_upper)
+        || matches!(
+            key_upper,
+            "LARP_HOST_WAVE"
+                | "LARP_F16_NATIVE"
+                | "LARP_F16_SM62"
+                | "LARP_RT_FAST_TRACE"
+                | "LARP_SHADER_REPLACE"
+                | "LARP_VIEW_SHAPES"
+                | "LARP_VIEW_STRIPES"
+                | "LARP_VIEW_PADDING"
+                | "LARP_FAST_HEAP_TABLES"
+        )
+}
+
 /// The switches a preparation and a run must agree on for a checkpoint to
 /// describe the blobs a run will ask for.
 pub fn current_settings_hash() -> String {
     let mut vars: Vec<(String, String)> = std::env::vars()
-        .filter(|(key, _)| {
-            let key = key.to_ascii_uppercase();
-            key.starts_with("LARP_")
-                && !matches!(
-                    key.as_str(),
-                    "LARP_CACHE_DIR" | "LARP_GAME_DIR" | "LARP_DATA_DIR" | "LARP_TITLE_PACK"
-                        | "LARP_PIPELINE_WORKERS" | "LARP_DRIVER_WORKERS"
-                )
+        .filter_map(|(key, value)| {
+            let upper = key.to_ascii_uppercase();
+            affects_pipeline_blobs(&upper).then_some((upper, value))
         })
         .collect();
     vars.sort();
@@ -421,9 +436,16 @@ pub fn checkpoint_complete(tier: Tier) -> bool {
     let exe = std::env::var("LARP_TITLE_EXE_DIGEST").unwrap_or_default();
     let settings = current_settings_hash();
     let wanted = stamp(tier, &pack, &exe, &settings);
-    header == wanted
-        || (tier == Tier::Playable
-            && header == stamp(Tier::Full, &pack, &exe, &settings))
+    let matched = header == wanted
+        || (tier == Tier::Playable && header == stamp(Tier::Full, &pack, &exe, &settings));
+    if !matched {
+        tracing::info!(
+            expected = %wanted.replace('\n', " "),
+            found = %header.replace('\n', " "),
+            "prepare checkpoint did not match current run"
+        );
+    }
+    matched
 }
 
 /// The first 32 hex digits of a file's BLAKE3, the preparation identity of
@@ -562,8 +584,8 @@ fn translate_containers(
                             local.push((super::samplers::words_of(sampler), (*hash).clone(), index));
                         }
                         found.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
-                        done.fetch_add(1, Ordering::Relaxed);
                     }
+                    done.fetch_add(1, Ordering::Relaxed);
                 }
             }));
         }

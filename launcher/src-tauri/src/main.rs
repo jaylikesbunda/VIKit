@@ -31,29 +31,34 @@ struct AppState {
 }
 
 #[tauri::command]
-fn get_config(state: State<'_, AppState>) -> LauncherConfig {
-    let config = state.config.get();
-    let needs_sync = config.games.iter().any(|g| {
-        runtime::resolve_runtime_for_game(&config.settings, Some(g))
-            .and_then(|(p, _)| runtime::runtime_id(&p))
-            .is_some_and(|rt| g.clone().forget_stale_preparation(&rt))
-    });
-    if needs_sync {
-        if let Ok(updated) = state.config.mutate(|c| {
-            let settings = c.settings.clone();
-            for game in &mut c.games {
-                if let Some(rt) = runtime::resolve_runtime_for_game(&settings, Some(game))
-                    .and_then(|(p, _)| runtime::runtime_id(&p))
-                {
-                    game.forget_stale_preparation(&rt);
+async fn get_config(state: State<'_, AppState>) -> Result<LauncherConfig, String> {
+    let store = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = store.get();
+        let needs_sync = config.games.iter().any(|g| {
+            runtime::resolve_runtime_for_game(&config.settings, Some(g))
+                .and_then(|(p, _)| runtime::runtime_id(&p))
+                .is_some_and(|rt| g.clone().forget_stale_preparation(&rt))
+        });
+        if needs_sync {
+            if let Ok(updated) = store.mutate(|c| {
+                let settings = c.settings.clone();
+                for game in &mut c.games {
+                    if let Some(rt) = runtime::resolve_runtime_for_game(&settings, Some(game))
+                        .and_then(|(p, _)| runtime::runtime_id(&p))
+                    {
+                        game.forget_stale_preparation(&rt);
+                    }
                 }
+                c.clone()
+            }) {
+                return updated;
             }
-            c.clone()
-        }) {
-            return updated;
         }
-    }
-    config
+        config
+    })
+    .await
+    .map_err(|e| format!("config task failed: {e}"))
 }
 
 #[tauri::command]
@@ -203,13 +208,17 @@ fn set_art_path(game: &mut GameEntry, kind: &str, path: PathBuf) {
 }
 
 #[tauri::command]
-async fn search_metadata(query: String) -> Result<Vec<metadata::MetadataMatch>, String> {
-    tauri::async_runtime::spawn_blocking(move || metadata::search_steam(&query))
+async fn search_metadata(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<metadata::MetadataMatch>, String> {
+    let key = state.config.get().settings.steamgriddb_key;
+    tauri::async_runtime::spawn_blocking(move || metadata::search_all(&query, key.as_deref()))
         .await
         .map_err(|e| format!("search task failed: {e}"))?
 }
 
-/// Fetches store details for `app_id` (or the best title match when omitted) and,
+/// Fetches store/SteamGridDB details for `app_id` (or the best title match when omitted) and,
 /// when `with_artwork` is set, downloads cover/hero/logo for any slot still empty
 /// (or every slot when `replace_artwork` is set).
 #[tauri::command]
@@ -219,22 +228,33 @@ async fn apply_metadata(
     app_id: Option<u64>,
     with_artwork: bool,
     replace_artwork: bool,
+    source: Option<String>,
 ) -> Result<LauncherConfig, String> {
     let game = find_game(&state, &game_id)?;
     let dir = config_dir(&state)?;
+    let sgdb_key = state.config.get().settings.steamgriddb_key;
     let title = game.title.clone();
     let id = game_id.clone();
     let (meta, art) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-        let app_id = match app_id {
-            Some(id) => id,
+        let (picked_id, picked_source) = match app_id {
+            Some(id) => (id, source.unwrap_or_else(|| "Steam".into())),
             None => {
-                let matches = metadata::search_steam(&title)?;
+                let matches = metadata::search_all(&title, sgdb_key.as_deref())?;
                 metadata::best_auto_match(&title, &matches)
-                    .map(|m| m.app_id)
+                    .map(|m| (m.app_id, m.source.clone()))
                     .ok_or_else(|| format!("no exact store match for \"{title}\""))?
             }
         };
-        let meta = metadata::fetch_steam_details(app_id, now_ts())?;
+        let is_sgdb = picked_source.eq_ignore_ascii_case("SteamGridDB");
+        let meta = if is_sgdb {
+            let key = sgdb_key
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| "SteamGridDB API key is not configured in Settings".to_string())?;
+            metadata::fetch_sgdb_details(key, picked_id, now_ts())?
+        } else {
+            metadata::fetch_steam_details(picked_id, now_ts())?
+        };
         let mut art = Vec::new();
         if with_artwork {
             for (kind, existing) in [
@@ -245,7 +265,15 @@ async fn apply_metadata(
                 if existing.is_some() && !replace_artwork {
                     continue;
                 }
-                for url in metadata::steam_art_urls(app_id, kind) {
+                let urls = if is_sgdb {
+                    sgdb_key
+                        .as_deref()
+                        .map(|k| metadata::sgdb_art_urls(k, picked_id, kind))
+                        .unwrap_or_default()
+                } else {
+                    metadata::steam_art_urls(picked_id, kind)
+                };
+                for url in urls {
                     if let Ok(path) = metadata::download_artwork(&dir, &id, kind, &url, now_ts()) {
                         art.push((kind, path));
                         break;
@@ -263,8 +291,20 @@ async fn apply_metadata(
             if merged.description.is_none() {
                 merged.description = existing.description.clone();
             }
+            if merged.developers.is_empty() {
+                merged.developers = existing.developers.clone();
+            }
             if merged.publishers.is_empty() {
                 merged.publishers = existing.publishers.clone();
+            }
+            if merged.release_date.is_none() {
+                merged.release_date = existing.release_date.clone();
+            }
+            if merged.genres.is_empty() {
+                merged.genres = existing.genres.clone();
+            }
+            if merged.website.is_none() {
+                merged.website = existing.website.clone();
             }
         }
         g.metadata = Some(merged);
@@ -284,8 +324,9 @@ async fn artwork_options(
     let game = find_game(&state, &game_id)?;
     let key = state.config.get().settings.steamgriddb_key;
     let app_id = game.metadata.as_ref().and_then(|m| m.steam_app_id);
+    let sgdb_id = game.metadata.as_ref().and_then(|m| m.sgdb_game_id);
     tauri::async_runtime::spawn_blocking(move || {
-        metadata::artwork_options(&kind, &game.title, app_id, key.as_deref())
+        metadata::artwork_options(&kind, &game.title, app_id, sgdb_id, key.as_deref())
     })
     .await
     .map_err(|e| format!("artwork task failed: {e}"))?
@@ -316,41 +357,61 @@ async fn apply_remote_artwork(
 }
 
 #[tauri::command]
-fn read_image(path: String) -> Result<String, String> {
-    runtime::read_image_data_url(&normalize_path_input(&path))
+async fn read_image(path: String) -> Result<String, String> {
+    let path = normalize_path_input(&path);
+    tauri::async_runtime::spawn_blocking(move || runtime::read_image_data_url(&path))
+        .await
+        .map_err(|e| format!("image read failed: {e}"))?
 }
 
 #[tauri::command]
-fn prepare_game(
+async fn prepare_game(
     state: State<'_, AppState>,
     game_id: String,
     full: Option<bool>,
 ) -> Result<Vec<JobSnapshot>, String> {
-    state.jobs.enqueue_prepare(&game_id, full.unwrap_or(false))
+    let jobs = state.jobs.clone();
+    let full = full.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || jobs.enqueue_prepare(&game_id, full))
+        .await
+        .map_err(|e| format!("prepare task failed: {e}"))?
 }
 
 #[tauri::command]
-fn play_game(
+async fn play_game(
     state: State<'_, AppState>,
     game_id: String,
     no_mods: Option<bool>,
 ) -> Result<JobSnapshot, String> {
-    state.jobs.enqueue_play(&game_id, no_mods.unwrap_or(false))
+    let jobs = state.jobs.clone();
+    let no_mods = no_mods.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || jobs.enqueue_play(&game_id, no_mods))
+        .await
+        .map_err(|e| format!("launch task failed: {e}"))?
 }
 
 #[tauri::command]
-fn pause_job(state: State<'_, AppState>, job_id: String) -> Result<JobSnapshot, String> {
-    state.jobs.pause_job(&job_id)
+async fn pause_job(state: State<'_, AppState>, job_id: String) -> Result<JobSnapshot, String> {
+    let jobs = state.jobs.clone();
+    tauri::async_runtime::spawn_blocking(move || jobs.pause_job(&job_id))
+        .await
+        .map_err(|e| format!("pause task failed: {e}"))?
 }
 
 #[tauri::command]
-fn resume_job(state: State<'_, AppState>, job_id: String) -> Result<JobSnapshot, String> {
-    state.jobs.resume_job(&job_id)
+async fn resume_job(state: State<'_, AppState>, job_id: String) -> Result<JobSnapshot, String> {
+    let jobs = state.jobs.clone();
+    tauri::async_runtime::spawn_blocking(move || jobs.resume_job(&job_id))
+        .await
+        .map_err(|e| format!("resume task failed: {e}"))?
 }
 
 #[tauri::command]
-fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<JobSnapshot, String> {
-    state.jobs.cancel_job(&job_id)
+async fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<JobSnapshot, String> {
+    let jobs = state.jobs.clone();
+    tauri::async_runtime::spawn_blocking(move || jobs.cancel_job(&job_id))
+        .await
+        .map_err(|e| format!("cancel task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -367,13 +428,18 @@ async fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, Strin
 }
 
 #[tauri::command]
-fn get_hardware_info() -> hardware::HardwareInfo {
-    hardware::detect_hardware()
+async fn get_hardware_info() -> Result<hardware::HardwareInfo, String> {
+    tauri::async_runtime::spawn_blocking(hardware::detect_hardware)
+        .await
+        .map_err(|e| format!("hardware detection failed: {e}"))
 }
 
 #[tauri::command]
-fn get_victory_status(state: State<'_, AppState>) -> VictoryStatus {
-    runtime::victory_validation(&state.config.get().settings)
+async fn get_victory_status(state: State<'_, AppState>) -> Result<VictoryStatus, String> {
+    let settings = state.config.get().settings;
+    tauri::async_runtime::spawn_blocking(move || runtime::victory_validation(&settings))
+        .await
+        .map_err(|e| format!("runtime status check failed: {e}"))
 }
 
 #[tauri::command]
@@ -447,19 +513,24 @@ struct UpscalerStatus {
 }
 
 #[tauri::command]
-fn get_upscaler_status(state: State<'_, AppState>) -> Result<UpscalerStatus, String> {
+async fn get_upscaler_status(state: State<'_, AppState>) -> Result<UpscalerStatus, String> {
     let dir = config_dir(&state)?;
     let settings = state.config.get().settings;
-    let hw = hardware::detect_hardware();
-    let fsr_dir = env::resolve_fsr_dir_in(&settings, &dir);
-    let dlss_dir = env::resolve_streamline_dir(&settings, &dir);
-    Ok(UpscalerStatus {
-        fsr_ready: fsr_dir.is_some(),
-        fsr_dir,
-        dlss_ready: dlss_dir.is_some(),
-        dlss_dir,
-        is_nvidia: hw.is_nvidia(),
+    tauri::async_runtime::spawn_blocking(move || {
+        let hw = hardware::detect_hardware();
+        let fsr_dir = env::resolve_fsr_dir_in(&settings, &dir);
+        let dlss_dir = env::resolve_dlss_model_dir_in(&settings, &dir)
+            .or_else(|| env::resolve_streamline_dir(&settings, &dir));
+        UpscalerStatus {
+            fsr_ready: fsr_dir.is_some(),
+            fsr_dir,
+            dlss_ready: dlss_dir.is_some(),
+            dlss_dir,
+            is_nvidia: hw.is_nvidia(),
+        }
     })
+    .await
+    .map_err(|e| format!("upscaler status check failed: {e}"))
 }
 
 #[tauri::command]
@@ -1039,14 +1110,21 @@ fn main() {
         .setup(|app| {
             let config = ConfigStore::load()
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-            for game in config.get().games {
-                if let Err(err) = mods::recover_interrupted_mod_operations(&game) {
-                    eprintln!(
-                        "could not recover interrupted mod operation for {}: {err}",
-                        game.game_dir.display()
-                    );
+            let games = config.get().games;
+            std::thread::spawn(move || {
+                // Warm hardware info and embedded runtime extraction in the background
+                // so the window opens immediately and first clicks never stall.
+                let _ = hardware::detect_hardware();
+                let _ = runtime::ensure_embedded_runtime();
+                for game in games {
+                    if let Err(err) = mods::recover_interrupted_mod_operations(&game) {
+                        eprintln!(
+                            "could not recover interrupted mod operation for {}: {err}",
+                            game.game_dir.display()
+                        );
+                    }
                 }
-            }
+            });
             let jobs = jobs::ProcessManager::new(app.handle().clone(), config.clone());
             app.manage(AppState { config, jobs });
             Ok(())

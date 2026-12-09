@@ -8,7 +8,7 @@ import { Button } from './ui';
 interface Props {
   upscaler: UpscalerBackend;
   frameGenMode: FrameGenMode;
-  /** `larp` uses the driver's NGX core for DLSS, so Streamline is never needed. */
+  /** Whether the active runtime is the bundled `larp` runtime. */
   isLarp?: boolean;
   onInstalled?: (kind: 'fsr' | 'dlss', path: string) => void;
   className?: string;
@@ -63,29 +63,28 @@ export function UpscalerAlert({ upscaler, frameGenMode, isLarp = false, onInstal
 
   if (!status) return null;
 
-  // `larp` loads the driver's `_nvngx.dll` itself: an RTX card needs no
-  // Streamline install for DLSS. Only its FSR path needs the FidelityFX SDK.
+  // Both runtimes need `nvngx_dlss.dll` / `nvngx_dlssg.dll` (via Streamline)
+  // for NVIDIA DLSS and AMD FidelityFX SDK v2.3.0 for FSR upscaling or FSR FG.
+  // Mixing DLSS upscaling with FSR 3.1 FG requires both packages.
+  const dlssNeedsNvidia = isLarp && upscaler === 'dlss' && !status.isNvidia;
   const needsDlss =
-    !isLarp &&
+    status.isNvidia &&
     !status.dlssReady &&
-    (upscaler === 'dlss' || frameGenMode === 'dlss' || (upscaler === 'auto' && status.isNvidia));
+    (upscaler === 'dlss' || frameGenMode === 'dlss' || upscaler === 'auto');
   const needsFsr =
     !status.fsrReady &&
     (upscaler === 'fsr' ||
       frameGenMode === 'fsr' ||
-      (upscaler === 'auto' &&
-        (isLarp ? !status.isNvidia : !status.dlssReady)));
-  const dlssNeedsNvidia = isLarp && upscaler === 'dlss' && !status.isNvidia;
+      dlssNeedsNvidia ||
+      (upscaler === 'auto' && !status.isNvidia));
 
   if (!needsDlss && !needsFsr && !notice && !dlssNeedsNvidia) return null;
 
   const headline =
     needsDlss && needsFsr
-      ? 'Upscaler DLLs needed (NVIDIA DLSS / AMD FSR 3.1)'
+      ? 'Upscaler & Frame Gen DLLs needed (NVIDIA DLSS + AMD FSR 3.1)'
       : needsDlss
-        ? upscaler === 'auto'
-          ? 'NVIDIA DLSS DLLs not installed (Auto falls back to FSR until downloaded)'
-          : 'NVIDIA DLSS / Streamline DLLs are required for this setting'
+        ? 'NVIDIA DLSS model DLLs are not downloaded yet'
         : needsFsr
           ? 'AMD FSR 3.1 / FSR 4 DLLs are not downloaded yet'
           : dlssNeedsNvidia

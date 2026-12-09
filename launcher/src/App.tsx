@@ -216,9 +216,9 @@ export default function App() {
       setConfig(await api.applyRemoteArtwork(game.id, kind, url));
       notify('Artwork updated', 'success');
     }),
-    fetchMetadata: async (game, appId, replaceArtwork) => guarded(async () => {
+    fetchMetadata: async (game, appId, replaceArtwork, source) => guarded(async () => {
       notify(`Fetching details for ${game.title}…`);
-      setConfig(await api.applyMetadata(game.id, appId, true, replaceArtwork));
+      setConfig(await api.applyMetadata(game.id, appId, true, replaceArtwork, source));
       notify('Details updated', 'success');
     }),
     updateSettings: async (settings) => {

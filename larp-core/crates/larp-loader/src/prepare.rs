@@ -12,6 +12,17 @@ pub enum PrepareError {
     Patch(&'static str),
 }
 
+/// The statically linked mod section Viper appends to an image. Detection is
+/// metadata only: preparation neither removes nor rewrites the section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViperSection {
+    pub rva: u32,
+    pub virtual_size: u32,
+    pub file_offset: u32,
+    pub file_size: u32,
+    pub characteristics: u32,
+}
+
 /// A patched copy of an image plus everything we need from the original.
 #[derive(Debug, Clone)]
 pub struct PreparedImage {
@@ -22,6 +33,8 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    /// The Viper section, when the input image carries one.
+    pub viper_section: Option<ViperSection>,
 }
 
 impl PreparedImage {
@@ -43,6 +56,24 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
+    let viper_section = info.sections.iter().find_map(|section| {
+        section
+            .name
+            .trim_end_matches('\0')
+            .eq_ignore_ascii_case(".viper")
+            .then(|| ViperSection {
+                rva: section.rva,
+                virtual_size: section.virtual_size,
+                file_offset: section.file_offset,
+                file_size: section.file_size,
+                characteristics: section.characteristics,
+            })
+    });
+    if viper_section.is_some() && (!info.has_relocations || !info.has_exception_table) {
+        return Err(PrepareError::Patch(
+            "Viper image lacks intact relocation or exception metadata",
+        ));
+    }
     let mut bytes = original.to_vec();
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
@@ -110,6 +141,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         info,
         bytes,
         original_hash: blake3::hash(original),
+        viper_section,
     })
 }
 
@@ -171,4 +203,43 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    fn renamed_current_exe_section(name: &[u8; 8]) -> Vec<u8> {
+        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let pe = layout::read_u32(&bytes, layout::DOS_E_LFANEW).unwrap() as usize;
+        let file_header = pe + layout::NT_SIGNATURE_SIZE;
+        let sections =
+            u16::from_le_bytes([bytes[file_header + 2], bytes[file_header + 3]]) as usize;
+        let opt_size =
+            u16::from_le_bytes([bytes[file_header + 16], bytes[file_header + 17]]) as usize;
+        let first = file_header + layout::FILE_HEADER_SIZE + opt_size;
+        assert!(sections > 0);
+        bytes[first..first + 8].copy_from_slice(name);
+        bytes
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn viper_section_is_recorded_and_image_remains_loadable_metadata() {
+        let bytes = renamed_current_exe_section(b".viper\0\0");
+        let prepared = prepare(&bytes).unwrap();
+        let section = prepared.viper_section.unwrap();
+        assert!(section.virtual_size != 0);
+        assert!(prepared.info.has_relocations);
+        assert!(prepared.info.has_exception_table);
+        assert!(prepared.bytes.len() >= section.file_offset as usize);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unpatched_image_has_no_viper_section() {
+        let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert!(prepare(&bytes).unwrap().viper_section.is_none());
+    }
 }

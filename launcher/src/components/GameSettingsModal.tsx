@@ -185,6 +185,11 @@ export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
                   <Field label="Card budget (MB)">
                     <input type="number" min={256} max={262144} value={draft.cardBudgetMbOverride ?? ''} placeholder="Use global (auto)" onChange={(e) => setDraft({ ...draft, cardBudgetMbOverride: e.target.value === '' ? null : Number(e.target.value) })} className={inputClass} />
                   </Field>
+                  <Field label="Ray-traced shadows">
+                    <select value={draft.rayTracingOverride == null ? '' : draft.rayTracingOverride === 'off' ? 'off' : 'auto'} onChange={(e) => setDraft({ ...draft, rayTracingOverride: (e.target.value || null) as GameEntry['rayTracingOverride'] })} className={selectClass}>
+                      <option value="">Use global</option><option value="auto">On (console default)</option><option value="off">Off</option>
+                    </select>
+                  </Field>
                   <Field label="Motion blur">
                     <select value={draft.motionBlurOverride ?? ''} onChange={(e) => setDraft({ ...draft, motionBlurOverride: (e.target.value || null) as GameEntry['motionBlurOverride'] })} className={selectClass}>
                       <option value="">Use global</option><option value="auto">Auto</option><option value="off">Off</option><option value="on">On</option>
@@ -203,6 +208,11 @@ export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
                   <Field label="SDL3 gamepads">
                     <select value={draft.sdlPadsOverride == null ? '' : draft.sdlPadsOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, sdlPadsOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
                       <option value="">Use global</option><option value="on">On</option><option value="off">Off (XInput only)</option>
+                    </select>
+                  </Field>
+                  <Field label="VIKit in-game menu">
+                    <select value={draft.menuOverride == null ? '' : draft.menuOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, menuOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
+                      <option value="">Use global</option><option value="on">On</option><option value="off">Off</option>
                     </select>
                   </Field>
                   <Field label="Performance overlay (F9)">
@@ -237,7 +247,7 @@ export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
               ) : (
                 <>
                   <Field label="Ray tracing">
-                    <select value={draft.rayTracingOverride ?? ''} onChange={(e) => setDraft({ ...draft, rayTracingOverride: (e.target.value || null) as GameEntry['rayTracingOverride'] })} className={selectClass}>
+                    <select value={draft.rayTracingOverride === 'auto' ? 'off' : (draft.rayTracingOverride ?? '')} onChange={(e) => setDraft({ ...draft, rayTracingOverride: (e.target.value || null) as GameEntry['rayTracingOverride'] })} className={selectClass}>
                       <option value="">Use global</option><option value="off">Off</option><option value="rt-dxr">RT + Native DXR 1.1</option><option value="rt-trace">RT Trace (software)</option><option value="rt-bvh-aperture">RT + BVH Aperture</option>
                     </select>
                   </Field>

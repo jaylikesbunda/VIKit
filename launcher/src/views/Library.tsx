@@ -245,7 +245,7 @@ function GameDetail({ game, jobs, logs, settings, runtimes, actions }: { game: G
                 { label: 'Full pipeline warm', icon: 'layers', onClick: () => actions.prepare(game, true) },
                 { label: 'Identify game…', icon: 'search', onClick: () => setIdentifyOpen(true) },
                 { label: 'Change artwork…', icon: 'image', onClick: () => setArtKind('cover') },
-                ...(meta?.steamAppId ? [{ label: 'Refresh details', icon: 'refresh' as const, onClick: () => actions.fetchMetadata(game, meta.steamAppId, false) }] : []),
+                ...((meta?.steamAppId || meta?.sgdbGameId) ? [{ label: 'Refresh details', icon: 'refresh' as const, onClick: () => actions.fetchMetadata(game, meta.steamAppId ?? meta.sgdbGameId ?? null, false, meta.steamAppId ? 'Steam' : 'SteamGridDB') }] : []),
                 'divider',
                 { label: 'Remove from library', icon: 'trash', danger: true, onClick: () => actions.removeGame(game) },
               ]}
@@ -270,7 +270,7 @@ function GameDetail({ game, jobs, logs, settings, runtimes, actions }: { game: G
             </Panel>
           )}
           {meta ? (
-            <Panel title="About" action={<Button size="sm" variant="ghost" icon="refresh" onClick={() => actions.fetchMetadata(game, meta.steamAppId, false)}>Refresh</Button>}>
+            <Panel title="About" action={<Button size="sm" variant="ghost" icon="refresh" onClick={() => actions.fetchMetadata(game, meta.steamAppId ?? meta.sgdbGameId ?? null, false, meta.steamAppId ? 'Steam' : 'SteamGridDB')}>Refresh</Button>}>
               {meta.description ? <p className="text-[13.5px] leading-6 text-mist-300">{meta.description}</p> : <p className="text-[13px] text-mist-500">No description yet. Edit properties to add one.</p>}
               <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-[13px] xl:grid-cols-4">
                 <Fact label="Developer" value={meta.developers.join(', ')} />
@@ -467,7 +467,7 @@ function resLabel(value: GlobalSettings['resolution']) {
   return { auto: 'Auto', '1080p': '1080p', '1080p-1440p': '1080p → 1440p', '1440p': '1440p', '1664x936': '1664×936', '4k': '4K' }[value];
 }
 function rtLabel(value: GlobalSettings['rayTracing']) {
-  return { off: 'Off', 'rt-trace': 'RT Trace', 'rt-bvh-aperture': 'RT + BVH', 'rt-dxr': 'Native DXR' }[value];
+  return { auto: 'Console default', off: 'Off', 'rt-trace': 'RT Trace', 'rt-bvh-aperture': 'RT + BVH', 'rt-dxr': 'Native DXR' }[value];
 }
 function dlssLabel(value: GlobalSettings['dlssMode']) {
   return { off: 'Off', dlaa: 'DLAA', quality: 'Quality', balanced: 'Balanced', performance: 'Performance', 'ultra-performance': 'Ultra Performance' }[value];

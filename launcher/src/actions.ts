@@ -16,7 +16,7 @@ export interface LauncherActions {
   removeGame: (game: GameEntry) => Promise<void>;
   setArtwork: (game: GameEntry, kind: ArtworkKind) => Promise<void>;
   applyRemoteArtwork: (game: GameEntry, kind: ArtworkKind, url: string) => Promise<void>;
-  fetchMetadata: (game: GameEntry, appId: number | null, replaceArtwork: boolean) => Promise<void>;
+  fetchMetadata: (game: GameEntry, appId: number | null, replaceArtwork: boolean, source?: string | null) => Promise<void>;
   updateSettings: (settings: GlobalSettings) => Promise<boolean>;
   upsertRuntime: (runtime: RuntimeProfile) => Promise<boolean>;
   removeRuntime: (runtimeId: string) => Promise<void>;

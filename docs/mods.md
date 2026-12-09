@@ -451,6 +451,14 @@ Several mods share one menu: pages appear in load order, each item belongs to
 its mod, and disabling a mod hides its items. With the menu switch unset the
 table is absent, no pass is drawn and no input is captured.
 
+The open binding defaults to F7 or RB + D-pad left. `LARP_MENU_KEYS` overrides
+it for one launch (`open=F8`, comma-separated keyboard alternatives, or
+`open=F8;open_pad=RB+Left`); a `menu-keys.txt` in the game's `.vikit-mods`
+folder uses the same syntax when no environment override exists. Choose a key
+outside the runtime overlay's F9/F10 and any Viper `viper.toml` bindings; the
+menu poll consumes only its own rising edge so a customized overlap is not
+also delivered to the runtime overlay or title.
+
 ## Data override content
 
 A data override replaces reads of one loose file inside the target package

@@ -720,6 +720,7 @@ pub struct RuntimeCapabilities {
     pub modified_at: Option<u64>,
     pub runtime_id: Option<String>,
     pub supports_load_dlls: bool,
+    pub supports_viper: bool,
     /// The binary is our bundled `larp` runtime (`LARP_*` switches).
     pub supports_larp: bool,
     pub supports_dlss: bool,
@@ -744,20 +745,38 @@ pub struct RuntimeStatusEntry {
 /// Scans a runtime binary for feature markers (`VICTORY_LOAD_DLLS`, `VICTORY_DLSS`,
 /// `VICTORY_RT_NATIVE`) and checks whether a `dxgi.dll` proxy sits beside it.
 pub fn probe_runtime_capabilities(path: &Path) -> RuntimeCapabilities {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type ProbeKey = (PathBuf, u64, u128);
+    static CACHE: OnceLock<Mutex<HashMap<ProbeKey, RuntimeCapabilities>>> = OnceLock::new();
+
     let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
         _ => return RuntimeCapabilities::default(),
     };
-    let size_bytes = Some(meta.len());
-    let modified_at = meta
+    let size = meta.len();
+    let size_bytes = Some(size);
+    let modified_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let modified_at = Some((modified_nanos / 1_000_000_000) as u64);
     let has_dxgi_proxy = path
         .parent()
         .map(|dir| dir.join("dxgi.dll").is_file())
         .unwrap_or(false);
+
+    let key = (path.to_path_buf(), size, modified_nanos);
+    if let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some(cached) = guard.get(&key) {
+            let mut out = cached.clone();
+            out.has_dxgi_proxy = has_dxgi_proxy;
+            return out;
+        }
+    }
 
     let mut caps = RuntimeCapabilities {
         exists: true,
@@ -765,6 +784,7 @@ pub fn probe_runtime_capabilities(path: &Path) -> RuntimeCapabilities {
         modified_at,
         runtime_id: runtime_id(path),
         supports_load_dlls: false,
+        supports_viper: false,
         supports_larp: false,
         supports_dlss: false,
         supports_fsr: false,
@@ -798,6 +818,12 @@ pub fn probe_runtime_capabilities(path: &Path) -> RuntimeCapabilities {
         {
             caps.supports_load_dlls = true;
         }
+        if !caps.supports_viper
+            && (contains_bytes(slice, b"LARP_TITLE_BASE_BLAKE3")
+                || contains_bytes(slice, b"LARP_TITLE_SOURCE_EXE"))
+        {
+            caps.supports_viper = true;
+        }
         if !caps.supports_larp && contains_bytes(slice, b"LARP_UPSCALER") {
             caps.supports_larp = true;
             // `larp` has DLSS and FSR under one switch.
@@ -827,6 +853,7 @@ pub fn probe_runtime_capabilities(path: &Path) -> RuntimeCapabilities {
             caps.supports_rt = true;
         }
         if caps.supports_load_dlls
+            && caps.supports_viper
             && caps.supports_dlss
             && caps.supports_fsr
             && caps.supports_rt
@@ -838,6 +865,14 @@ pub fn probe_runtime_capabilities(path: &Path) -> RuntimeCapabilities {
         let keep = (carry + n).min(OVERLAP);
         buf.copy_within((carry + n - keep)..(carry + n), 0);
         carry = keep;
+    }
+    // Victory's existing Viper workflow predates explicit canonical-image
+    // markers; keep it enabled. Larp must advertise the new metadata contract.
+    if !caps.supports_larp && caps.supports_load_dlls {
+        caps.supports_viper = true;
+    }
+    if let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        guard.insert(key, caps.clone());
     }
     caps
 }
@@ -1522,7 +1557,7 @@ mod tests {
         let binary = root.join("runtime.bin");
         std::fs::write(
             &binary,
-            b"MZ\x90\x00LARP_UPSCALER LARP_LOAD_DLLS LARP_FSR_PATH",
+            b"MZ\x90\x00LARP_UPSCALER LARP_LOAD_DLLS LARP_FSR_PATH LARP_TITLE_BASE_BLAKE3 LARP_TITLE_SOURCE_EXE",
         )
         .unwrap();
         let caps = probe_runtime_capabilities(&binary);
@@ -1530,6 +1565,7 @@ mod tests {
         assert!(caps.supports_load_dlls);
         assert!(caps.supports_dlss);
         assert!(caps.supports_fsr);
+        assert!(caps.supports_viper);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1546,6 +1582,20 @@ mod tests {
         let found = scan_folder_for_executables(&root).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].exe_path.ends_with("console_title.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn victory_load_dlls_keeps_viper_support() {
+        let root =
+            std::env::temp_dir().join(format!("vikit-victory-viper-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let binary = root.join("victory.exe");
+        std::fs::write(&binary, b"MZ VICTORY_LOAD_DLLS").unwrap();
+        let caps = probe_runtime_capabilities(&binary);
+        assert!(!caps.supports_larp);
+        assert!(caps.supports_load_dlls);
+        assert!(caps.supports_viper);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -124,6 +124,7 @@ struct JobRecord {
     cwd: PathBuf,
     logs: VecDeque<String>,
     needs_fsr_download: bool,
+    needs_dlss_download: bool,
 }
 
 impl JobRecord {
@@ -656,6 +657,9 @@ impl ProcessManager {
                             "LARP_LOAD_DLLS",
                             "VICTORY_MOD_PLAN",
                             "VICTORY_LOAD_DLLS",
+                            "LARP_TITLE_SOURCE_EXE",
+                            "LARP_TITLE_BASE_BLAKE3",
+                            "LARP_TITLE_RUNTIME_PATCHED",
                         ]
                         .iter()
                         .any(|name| key.eq_ignore_ascii_case(name))
@@ -688,6 +692,11 @@ impl ProcessManager {
                         _ => joined.join(";"),
                     };
                     plan.env.insert(key.into(), next);
+                }
+                if is_larp {
+                    for (key, value) in mods::viper_identity_env(&mod_plan) {
+                        plan.env.insert(key, value);
+                    }
                 }
                 for (key, value) in &mod_plan.env {
                     plan.env.insert(key.clone(), value.clone());
@@ -775,6 +784,7 @@ impl ProcessManager {
             cwd: game.game_dir.clone(),
             logs,
             needs_fsr_download: kind == JobKind::Run && plan.needs_fsr_download,
+            needs_dlss_download: kind == JobKind::Run && plan.needs_dlss_download,
         })
     }
 
@@ -826,7 +836,7 @@ impl ProcessManager {
     }
 
     fn start_job(&self, job_id: &str) {
-        let needs_fsr = {
+        let download_step = {
             let mut state = lock(&self.inner.state);
             let Some(record) = state.jobs.get_mut(job_id) else {
                 return;
@@ -834,7 +844,19 @@ impl ProcessManager {
             if record.snapshot.status != JobStatus::Queued {
                 return;
             }
-            if record.needs_fsr_download {
+            if record.needs_dlss_download {
+                record.needs_dlss_download = false;
+                record.snapshot.status = JobStatus::Running;
+                record.snapshot.phase = "Downloading NVIDIA DLSS / Streamline…".into();
+                record.push_log(
+                    "NVIDIA DLSS enabled: downloading and verifying official NVIDIA Streamline v2.14.16 (263 MiB)..."
+                        .into(),
+                );
+                let snap = record.public_snapshot();
+                drop(state);
+                self.emit_job(snap);
+                Some("dlss")
+            } else if record.needs_fsr_download {
                 record.needs_fsr_download = false;
                 record.snapshot.status = JobStatus::Running;
                 record.snapshot.phase = "Downloading AMD FidelityFX SDK 2.3.0…".into();
@@ -845,13 +867,13 @@ impl ProcessManager {
                 let snap = record.public_snapshot();
                 drop(state);
                 self.emit_job(snap);
-                true
+                Some("fsr")
             } else {
-                false
+                None
             }
         };
 
-        if needs_fsr {
+        if let Some(kind) = download_step {
             let manager = self.clone();
             let id = job_id.to_string();
             let config_dir = self
@@ -862,7 +884,11 @@ impl ProcessManager {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_config_dir);
             thread::spawn(move || {
-                let result = crate::ffx_setup::install(&config_dir);
+                let result = if kind == "dlss" {
+                    crate::streamline_setup::install(&config_dir)
+                } else {
+                    crate::ffx_setup::install(&config_dir)
+                };
                 let mut cancelled = false;
                 {
                     let mut state = lock(&manager.inner.state);
@@ -870,6 +896,45 @@ impl ProcessManager {
                     if let Some(record) = state.jobs.get_mut(&id) {
                         if cancel_req || record.snapshot.status == JobStatus::Cancelled {
                             cancelled = true;
+                        } else if kind == "dlss" {
+                            match result {
+                                Ok(dir) => {
+                                    record.env.insert(
+                                        "VICTORY_STREAMLINE_DIR".into(),
+                                        dir.to_string_lossy().to_string(),
+                                    );
+                                    record.env.insert(
+                                        "LARP_DLSS_PATH".into(),
+                                        dir.to_string_lossy().to_string(),
+                                    );
+                                    record.push_log(format!(
+                                        "NVIDIA DLSS / Streamline verified and ready at {}",
+                                        dir.display()
+                                    ));
+                                    let _ = manager.inner.config.mutate(|cfg| {
+                                        cfg.settings.dlss_dir = Some(dir.clone());
+                                    });
+                                }
+                                Err(err) => {
+                                    record.push_log(format!(
+                                        "warning: NVIDIA DLSS download failed ({err}); launching without NVIDIA DLSS"
+                                    ));
+                                    record.env.remove("LARP_DLSS_PATH");
+                                    if record.env.get("LARP_UPSCALER").map(String::as_str)
+                                        == Some("dlss")
+                                    {
+                                        record.env.remove("LARP_UPSCALER");
+                                    }
+                                    if record.env.get("LARP_FRAME_GENERATOR").map(String::as_str)
+                                        == Some("dlss")
+                                    {
+                                        record.env.remove("LARP_FRAME_GENERATION");
+                                        record.env.remove("LARP_FRAME_GENERATOR");
+                                    }
+                                }
+                            }
+                            record.snapshot.status = JobStatus::Queued;
+                            record.snapshot.phase = "Starting".into();
                         } else {
                             match result {
                                 Ok(dir) => {
@@ -909,7 +974,12 @@ impl ProcessManager {
                                     {
                                         record.env.remove("LARP_UPSCALER");
                                     }
-                                    record.env.remove("LARP_FRAME_GENERATION");
+                                    if record.env.get("LARP_FRAME_GENERATOR").map(String::as_str)
+                                        == Some("fsr")
+                                    {
+                                        record.env.remove("LARP_FRAME_GENERATION");
+                                        record.env.remove("LARP_FRAME_GENERATOR");
+                                    }
                                 }
                             }
                             record.snapshot.status = JobStatus::Queued;

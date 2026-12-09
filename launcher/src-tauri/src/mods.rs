@@ -221,10 +221,35 @@ struct ArchiveHunk {
 
 pub struct LaunchModPlan {
     pub exe_path: PathBuf,
+    pub base_exe_path: PathBuf,
+    pub base_image_name: String,
+    pub base_blake3: Option<String>,
+    pub patched_blake3: Option<String>,
+    pub viper_patched: bool,
     pub load_dlls: Vec<PathBuf>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+/// Canonical base-image variables a larp launch needs when executing a
+/// Viper-patched derivative. Kept pure so composition with a v1 plan is
+/// directly testable.
+pub fn viper_identity_env(plan: &LaunchModPlan) -> Vec<(String, String)> {
+    if !plan.viper_patched {
+        return Vec::new();
+    }
+    let mut out = vec![
+        (
+            "LARP_TITLE_SOURCE_EXE".into(),
+            plan.base_exe_path.to_string_lossy().into_owned(),
+        ),
+        ("LARP_TITLE_RUNTIME_PATCHED".into(), "viper".into()),
+    ];
+    if let Some(hash) = &plan.base_blake3 {
+        out.push(("LARP_TITLE_BASE_BLAKE3".into(), hash.clone()));
+    }
+    out
 }
 
 fn proxy_vault_dir(config_dir: &Path) -> PathBuf {
@@ -464,6 +489,127 @@ pub fn resolve_viper_patcher(settings: &GlobalSettings, game_dir: &Path) -> Opti
 
 fn mtime(path: &Path) -> Option<std::time::SystemTime> {
     path.metadata().ok()?.modified().ok()
+}
+
+fn blake3_hex(path: &Path) -> Option<String> {
+    Some(
+        blake3::hash(&std::fs::read(path).ok()?)
+            .to_hex()
+            .to_string(),
+    )
+}
+
+fn viper_command(patcher: &Path, game_exe: &Path, output: &Path) -> Command {
+    let mut cmd = Command::new(patcher);
+    let patch_exe = patcher
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("viper-patch.exe"));
+    if patch_exe {
+        cmd.arg(game_exe).arg("-o").arg(output);
+    } else {
+        cmd.arg("patch").arg(game_exe);
+    }
+    cmd
+}
+
+fn pe_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn pe_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn pe_export_names(bytes: &[u8]) -> Vec<Vec<u8>> {
+    if bytes.len() < 0x40 || bytes.get(..2) != Some(b"MZ") {
+        return Vec::new();
+    }
+    let Some(pe) = pe_u32(bytes, 0x3c).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let coff = pe + 4;
+    let Some(sections) = pe_u16(bytes, coff + 2).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(optional_size) = pe_u16(bytes, coff + 16).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let optional = coff + 20;
+    let Some(magic) = pe_u16(bytes, optional) else {
+        return Vec::new();
+    };
+    let export_dir = match magic {
+        0x20b => optional + 112,
+        0x10b => optional + 96,
+        _ => return Vec::new(),
+    };
+    let Some(export_rva) = pe_u32(bytes, export_dir) else {
+        return Vec::new();
+    };
+    if export_rva == 0 {
+        return Vec::new();
+    }
+    let first_section = optional + optional_size;
+    let rva_to_file = |rva: u32| -> Option<usize> {
+        for index in 0..sections {
+            let at = first_section + index * 40;
+            let virtual_size = pe_u32(bytes, at + 8)?;
+            let virtual_address = pe_u32(bytes, at + 12)?;
+            let raw_size = pe_u32(bytes, at + 16)?;
+            let raw_ptr = pe_u32(bytes, at + 20)?;
+            let span = virtual_size.max(raw_size);
+            if rva >= virtual_address && rva < virtual_address.saturating_add(span) {
+                return Some((rva - virtual_address) as usize + raw_ptr as usize);
+            }
+        }
+        None
+    };
+    let Some(export_at) = rva_to_file(export_rva) else {
+        return Vec::new();
+    };
+    let Some(count) = pe_u32(bytes, export_at + 24).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(names_rva) = pe_u32(bytes, export_at + 32) else {
+        return Vec::new();
+    };
+    let Some(names_at) = rva_to_file(names_rva) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for index in 0..count.min(1_000_000) {
+        let Some(name_rva) = pe_u32(bytes, names_at + index * 4) else {
+            break;
+        };
+        let Some(mut at) = rva_to_file(name_rva) else {
+            continue;
+        };
+        let start = at;
+        while bytes.get(at).is_some_and(|b| *b != 0) {
+            at += 1;
+            if at - start > 4096 {
+                break;
+            }
+        }
+        if at > start && at - start <= 4096 {
+            out.push(bytes[start..at].to_vec());
+        }
+    }
+    out
+}
+
+fn dll_exports_any(path: &Path, names: &[&[u8]]) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let exports = pe_export_names(&bytes);
+    names
+        .iter()
+        .any(|wanted| exports.iter().any(|name| name.as_slice() == *wanted))
 }
 
 pub fn inspect_game_mods(
@@ -2461,10 +2607,9 @@ pub fn run_viper_patch(settings: &GlobalSettings, game: &GameEntry) -> Result<St
                 .into(),
         );
     };
-    let mut cmd = Command::new(&patcher);
-    cmd.arg("patch")
-        .arg(&game.exe_path)
-        .current_dir(&game.game_dir);
+    let patched = viper_patched_exe_path(&game.exe_path);
+    let mut cmd = viper_command(&patcher, &game.exe_path, &patched);
+    cmd.current_dir(&game.game_dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2484,7 +2629,6 @@ pub fn run_viper_patch(settings: &GlobalSettings, game: &GameEntry) -> Result<St
             combined
         });
     }
-    let patched = viper_patched_exe_path(&game.exe_path);
     if !patched.is_file() {
         return Err(format!(
             "patcher exited successfully but did not create {}",
@@ -2670,6 +2814,15 @@ pub fn prepare_launch_mods(
     }
     let mut plan = LaunchModPlan {
         exe_path: game.exe_path.clone(),
+        base_exe_path: game.exe_path.clone(),
+        base_image_name: game
+            .exe_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        base_blake3: None,
+        patched_blake3: None,
+        viper_patched: false,
         load_dlls: Vec::new(),
         notes: Vec::new(),
         warnings: Vec::new(),
@@ -2735,9 +2888,21 @@ pub fn prepare_launch_mods(
         }
         let patched = viper_patched_exe_path(&game.exe_path);
         if patched.is_file() && patch_current {
+            if plan.base_blake3.is_none() {
+                plan.base_blake3 = blake3_hex(&game.exe_path);
+            }
+            if !probe_runtime_capabilities(runtime_path).supports_viper {
+                plan.warnings.push(
+                    "selected runtime does not advertise VIper support; the patched image may be treated as an unknown build"
+                        .into(),
+                );
+            }
+            plan.patched_blake3 = blake3_hex(&patched);
             plan.exe_path = patched;
+            plan.viper_patched = true;
             plan.notes.push(format!(
-                "launching VIper-patched executable ({enabled_viper} mod(s))"
+                "launching VIper-patched executable ({enabled_viper} mod(s)); canonical image {}",
+                plan.base_image_name
             ));
         }
     }
@@ -2762,6 +2927,15 @@ pub fn prepare_launch_mods(
             plan.warnings.push(format!(
                 "selected runtime binary does not appear to support {load_var}; ScriptHook plugins may not load"
             ));
+        }
+        if !dll_exports_any(
+            &snapshot.scripthook.core_path,
+            &[b"larp_on_title_mapped", b"victory_on_title_mapped"],
+        ) {
+            plan.warnings.push(
+                "shvi_core.dll exports neither larp_on_title_mapped nor victory_on_title_mapped; ScriptHook plugins will remain inert"
+                    .into(),
+            );
         }
     }
 
@@ -4279,5 +4453,86 @@ mod tests {
             );
             assert!(!archive::pending(&game_dir));
         }
+    }
+
+    fn synthetic_pe_with_export(name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x600];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&0xf0u16.to_le_bytes());
+        let optional = coff + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[optional + 112..optional + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[optional + 116..optional + 120].copy_from_slice(&0x40u32.to_le_bytes());
+        let section = optional + 0xf0;
+        bytes[section..section + 6].copy_from_slice(b".edata");
+        bytes[section + 8..section + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        bytes[0x418..0x41c].copy_from_slice(&1u32.to_le_bytes());
+        bytes[0x420..0x424].copy_from_slice(&0x1040u32.to_le_bytes());
+        bytes[0x440..0x444].copy_from_slice(&0x1050u32.to_le_bytes());
+        bytes[0x450..0x450 + name.len()].copy_from_slice(name);
+        bytes
+    }
+
+    #[test]
+    fn pe_export_names_reads_export_table() {
+        let bytes = synthetic_pe_with_export(b"larp_on_title_mapped\0");
+        let exports = pe_export_names(&bytes);
+        assert!(exports.iter().any(|n| n == b"larp_on_title_mapped"));
+        assert!(!exports.iter().any(|n| n == b"victory_on_title_mapped"));
+    }
+
+    #[test]
+    fn viper_identity_env_composes_with_v1_plan() {
+        let plan = LaunchModPlan {
+            exe_path: PathBuf::from("title.viper"),
+            base_exe_path: PathBuf::from("title.exe"),
+            base_image_name: "title.exe".into(),
+            base_blake3: Some("a".repeat(64)),
+            patched_blake3: Some("b".repeat(64)),
+            viper_patched: true,
+            load_dlls: Vec::new(),
+            notes: Vec::new(),
+            warnings: Vec::new(),
+            env: vec![("LARP_MOD_PLAN".into(), "plan.txt".into())],
+        };
+        let env = viper_identity_env(&plan);
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "LARP_TITLE_SOURCE_EXE" && v.ends_with("title.exe")));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "LARP_TITLE_BASE_BLAKE3" && v.len() == 64));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "LARP_TITLE_RUNTIME_PATCHED" && v == "viper"));
+        assert!(plan.env.iter().any(|(k, _)| k == "LARP_MOD_PLAN"));
+        assert_eq!(plan.base_image_name, "title.exe");
+        assert_eq!(plan.patched_blake3.as_deref().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn viper_command_uses_binary_specific_argv() {
+        let game = Path::new(r"C:\game	itle.exe");
+        let out = Path::new(r"C:\game	itle.viper");
+        let combined = viper_command(Path::new("viper.exe"), game, out);
+        let args: Vec<_> = combined.get_args().collect();
+        assert_eq!(args, [std::ffi::OsStr::new("patch"), game.as_os_str()]);
+        let standalone = viper_command(Path::new("viper-patch.exe"), game, out);
+        let args: Vec<_> = standalone.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                game.as_os_str(),
+                std::ffi::OsStr::new("-o"),
+                out.as_os_str()
+            ]
+        );
     }
 }

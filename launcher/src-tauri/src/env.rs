@@ -15,6 +15,10 @@ pub struct EnvironmentPlan {
     /// True when AMD FSR 3.1 / FSR FG is requested and the SDK DLLs need to be
     /// downloaded automatically before spawning the runtime.
     pub needs_fsr_download: bool,
+    /// True when NVIDIA DLSS / DLSS FG is requested and the model DLLs
+    /// (`nvngx_dlss.dll` / `nvngx_dlssg.dll`) need to be downloaded
+    /// automatically before spawning the runtime.
+    pub needs_dlss_download: bool,
 }
 
 /// Defaults: the switch set the reference test runs use (RT off). Advanced
@@ -144,7 +148,7 @@ pub fn build_environment_with_runtime(
     }
 
     match game.ray_tracing_override.unwrap_or(settings.ray_tracing) {
-        RayTracingMode::Off => {}
+        RayTracingMode::Auto | RayTracingMode::Off => {}
         RayTracingMode::RtTrace | RayTracingMode::RtBvhAperture => {
             env.insert("VICTORY_RT_NATIVE".into(), "1".into());
             env.insert("VICTORY_RT_TRACE".into(), "1".into());
@@ -336,6 +340,7 @@ pub fn build_environment_with_runtime(
         console,
         warnings,
         needs_fsr_download,
+        needs_dlss_download: false,
     }
 }
 
@@ -365,8 +370,35 @@ pub fn build_environment_for_runtime(
 
 /// The `nvngx_dlss.dll` folder, where DLSS is set up (Streamline's managed
 /// install carries the model beside its interposer).
+pub fn resolve_dlss_model_dir_in(settings: &GlobalSettings, config_dir: &Path) -> Option<PathBuf> {
+    if let Some(dir) = settings
+        .dlss_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if dir.join("nvngx_dlss.dll").is_file() {
+            return Some(dir);
+        }
+    }
+    crate::streamline_setup::managed_dir_if_complete(config_dir)
+}
+
 fn dlss_model_dir(settings: &GlobalSettings) -> Option<PathBuf> {
-    streamline_dir(settings).filter(|dir| dir.join("nvngx_dlss.dll").is_file())
+    resolve_dlss_model_dir_in(settings, &crate::config::default_config_dir())
+}
+
+fn dlssg_model_dir(settings: &GlobalSettings) -> Option<PathBuf> {
+    if let Some(dir) = settings
+        .dlss_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if dir.join("nvngx_dlssg.dll").is_file() {
+            return Some(dir);
+        }
+    }
+    crate::streamline_setup::managed_dir_if_complete(&crate::config::default_config_dir())
+        .filter(|dir| dir.join("nvngx_dlssg.dll").is_file())
 }
 
 /// `larp run`'s environment: the settings mapped onto the runtime's own
@@ -724,14 +756,17 @@ fn build_larp_environment(
         dlss_mode
     };
     let mut needs_fsr_download = false;
+    let mut needs_dlss_download = false;
 
     let chosen = match upscaler {
         UpscalerBackend::Dlss if hardware.is_nvidia() => {
-            // An explicit model folder is optional: `larp` loads the
-            // driver's `_nvngx.dll` itself. A configured folder only
-            // overrides the model.
+            // NGX needs `nvngx_dlss.dll` on the search path (`LARP_DLSS_PATH`).
+            // When absent, download NVIDIA Streamline (which includes both
+            // `nvngx_dlss.dll` and `nvngx_dlssg.dll`) automatically before launch.
             if let Some(dir) = dlss_model_dir(settings) {
                 env.insert("LARP_DLSS_PATH".into(), dir.to_string_lossy().to_string());
+            } else {
+                needs_dlss_download = true;
             }
             "dlss"
         }
@@ -796,35 +831,15 @@ fn build_larp_environment(
     match fg_mode {
         FrameGenMode::Dlss if chosen != "off" => {
             // Either generator works with either upscaler; DLSS FG adds a
-            // requirement of its own (RTX 40-series and the model DLL).
-            let model =
-                streamline_dir(settings).filter(|dir| dir.join("nvngx_dlssg.dll").is_file());
-            if hardware.supports_dlss_frame_generation() && model.is_some() {
-                if let Some(dir) = model {
+            // requirement of its own (RTX 40-series and `nvngx_dlssg.dll`).
+            if hardware.supports_dlss_frame_generation() {
+                if let Some(dir) = dlssg_model_dir(settings) {
                     env.insert("LARP_DLSS_PATH".into(), dir.to_string_lossy().to_string());
+                } else {
+                    needs_dlss_download = true;
                 }
                 env.insert("LARP_FRAME_GENERATION".into(), format!("{multiplier}x"));
                 env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
-            } else if hardware.supports_dlss_frame_generation() {
-                // Upscaling uses the driver's NGX core, but frame generation
-                // also needs NVIDIA's model DLL (nvngx_dlssg.dll). Without it
-                // the honest fallback is AMD's generator, which works with
-                // DLSS upscaling.
-                warnings.push(
-                    "NVIDIA DLSS Frame Generation also needs the model file nvngx_dlssg.dll; \
-                     download the NVIDIA DLSS package under Advanced, or use AMD FSR 3.1 Frame \
-                     Generation (2x), which works with DLSS upscaling"
-                        .into(),
-                );
-                env.insert("LARP_FRAME_GENERATION".into(), "2x".into());
-                env.insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
-                if !env.contains_key("LARP_FSR_PATH") {
-                    if let Some(dir) = resolve_fsr_dir(settings) {
-                        env.insert("LARP_FSR_PATH".into(), dir.to_string_lossy().to_string());
-                    } else {
-                        needs_fsr_download = true;
-                    }
-                }
             } else {
                 // DLSS Frame Generation needs an RTX 40-series card. AMD FSR
                 // frame generation works with either upscaler on every DX12
@@ -851,7 +866,7 @@ fn build_larp_environment(
              Generation off"
                 .into(),
         ),
-        FrameGenMode::Fsr => {
+        FrameGenMode::Fsr if chosen != "off" => {
             if multiplier > 2 {
                 warnings.push(
                     "AMD FSR frame generation inserts one picture (2x); 3x and 4x need NVIDIA DLSS \
@@ -861,7 +876,7 @@ fn build_larp_environment(
             }
             env.insert("LARP_FRAME_GENERATION".into(), "2x".into());
             env.insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
-            // Frame generation alone still needs the FidelityFX runtime.
+            // Frame generation needs the FidelityFX runtime even when DLSS upscales.
             if !env.contains_key("LARP_FSR_PATH") {
                 if let Some(dir) = resolve_fsr_dir(settings) {
                     env.insert("LARP_FSR_PATH".into(), dir.to_string_lossy().to_string());
@@ -870,6 +885,11 @@ fn build_larp_environment(
                 }
             }
         }
+        FrameGenMode::Fsr => warnings.push(
+            "AMD FSR frame generation needs DLSS or FSR upscaling; enable an upscaler or turn \
+             Frame Generation off"
+                .into(),
+        ),
         FrameGenMode::Off => {}
     }
 
@@ -1096,6 +1116,7 @@ fn build_larp_environment(
         console,
         warnings,
         needs_fsr_download,
+        needs_dlss_download,
     }
 }
 
@@ -2041,7 +2062,9 @@ mod tests {
         assert_eq!(plan.env["LARP_RT_LOD_SHADOWS"], "off");
         assert_eq!(plan.env["LARP_RT_DYNAMIC_SHADOWS"], "off");
 
-        // Any of the on modes leaves the console profile's values to stand.
+        // Default (`Auto`) and any on mode leaves the console profile's values to stand.
+        let plan = larp_plan(&GlobalSettings::default(), &game(), &nvidia());
+        assert!(!plan.env.contains_key("LARP_RT_DIRECTIONAL_SHADOWS"));
         let settings = GlobalSettings {
             ray_tracing: crate::config::RayTracingMode::RtTrace,
             ..GlobalSettings::default()
@@ -2112,24 +2135,38 @@ mod tests {
     }
 
     #[test]
-    fn larp_dlss_uses_the_driver_without_streamline() {
+    fn larp_dlss_requests_download_when_model_absent_and_wires_path_when_present() {
+        let dir = std::env::temp_dir().join(format!("vikit-larp-dlss-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nvngx_dlss.dll"), b"model").unwrap();
         let settings = GlobalSettings {
             upscaler: UpscalerBackend::Auto,
+            dlss_dir: Some(dir.clone()),
             ..GlobalSettings::default()
         };
         let plan = larp_plan(&settings, &game(), &nvidia());
         assert_eq!(plan.env["LARP_UPSCALER"], "dlss");
+        assert_eq!(plan.env["LARP_DLSS_PATH"], dir.to_string_lossy());
+        assert!(!plan.needs_dlss_download);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let missing = GlobalSettings {
+            upscaler: UpscalerBackend::Dlss,
+            dlss_dir: Some(PathBuf::from("Z:/no-such-dlss-folder")),
+            ..GlobalSettings::default()
+        };
+        let plan_missing = larp_plan(&missing, &game(), &nvidia());
+        assert_eq!(plan_missing.env["LARP_UPSCALER"], "dlss");
         assert!(
-            !plan
-                .warnings
-                .iter()
-                .any(|w| w.to_ascii_lowercase().contains("streamline")),
-            "{:?}",
-            plan.warnings
+            plan_missing.needs_dlss_download || plan_missing.env.contains_key("LARP_DLSS_PATH")
         );
 
         let auto_amd = larp_plan(
-            &settings,
+            &GlobalSettings {
+                upscaler: UpscalerBackend::Auto,
+                ..GlobalSettings::default()
+            },
             &game(),
             &hardware(ConsoleProfile::SeriesS, "amd"),
         );
@@ -2192,9 +2229,8 @@ mod tests {
             gpu_names: vec!["NVIDIA GeForce RTX 4070".into()],
             ..hardware(ConsoleProfile::SeriesX, "nvidia")
         };
-        // Frame generation also needs the model DLL; without it the honest
-        // fallback is AMD's generator even on an RTX 40 card. Point at an
-        // empty folder so a managed install on this machine cannot mask it.
+        // On RTX 40+, missing nvngx_dlssg.dll triggers an automatic download
+        // of NVIDIA Streamline before launch rather than silently dropping DLSS FG.
         let empty =
             std::env::temp_dir().join(format!("vikit-larp-no-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
@@ -2205,20 +2241,14 @@ mod tests {
         };
         let no_model = larp_plan(&no_model_settings, &game(), &rtx4070);
         let _ = std::fs::remove_dir_all(&empty);
-        assert_eq!(no_model.env["LARP_FRAME_GENERATION"], "2x");
-        assert_eq!(no_model.env["LARP_FRAME_GENERATOR"], "fsr");
-        assert!(
-            no_model
-                .warnings
-                .iter()
-                .any(|w| w.contains("nvngx_dlssg.dll")),
-            "{:?}",
-            no_model.warnings
-        );
+        assert_eq!(no_model.env["LARP_FRAME_GENERATION"], "4x");
+        assert_eq!(no_model.env["LARP_FRAME_GENERATOR"], "dlss");
+        assert!(no_model.needs_dlss_download || no_model.env.contains_key("LARP_DLSS_PATH"));
 
         let dir = std::env::temp_dir().join(format!("vikit-larp-dlssg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nvngx_dlss.dll"), b"model").unwrap();
         std::fs::write(dir.join("nvngx_dlssg.dll"), b"model").unwrap();
         let with_model = GlobalSettings {
             dlss_dir: Some(dir.clone()),
@@ -2228,6 +2258,42 @@ mod tests {
         assert_eq!(plan.env["LARP_FRAME_GENERATION"], "4x");
         assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "dlss");
         assert_eq!(plan.env["LARP_DLSS_PATH"], dir.to_string_lossy());
+        assert!(!plan.needs_dlss_download);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larp_dlss_upscaling_with_fsr_frame_gen_wires_both_paths() {
+        let dir = std::env::temp_dir().join(format!("vikit-larp-combo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dlss = dir.join("dlss");
+        let fsr = dir.join("fsr");
+        std::fs::create_dir_all(&dlss).unwrap();
+        std::fs::create_dir_all(&fsr).unwrap();
+        std::fs::write(dlss.join("nvngx_dlss.dll"), b"dll").unwrap();
+        for name in [
+            "amd_fidelityfx_loader_dx12.dll",
+            "amd_fidelityfx_upscaler_dx12.dll",
+            "amd_fidelityfx_framegeneration_dx12.dll",
+        ] {
+            std::fs::write(fsr.join(name), b"dll").unwrap();
+        }
+        let settings = GlobalSettings {
+            upscaler: UpscalerBackend::Dlss,
+            dlss_mode: DlssMode::Quality,
+            frame_gen_mode: FrameGenMode::Fsr,
+            dlss_dir: Some(dlss.clone()),
+            fsr_dir: Some(fsr.clone()),
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        assert_eq!(plan.env["LARP_UPSCALER"], "dlss");
+        assert_eq!(plan.env["LARP_DLSS_PATH"], dlss.to_string_lossy());
+        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "2x");
+        assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "fsr");
+        assert_eq!(plan.env["LARP_FSR_PATH"], fsr.to_string_lossy());
+        assert!(!plan.needs_dlss_download);
+        assert!(!plan.needs_fsr_download);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

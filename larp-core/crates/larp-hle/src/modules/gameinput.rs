@@ -1351,6 +1351,11 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// Stops controller rumble on all XInput slots when the title exits.
+pub fn stop_rumble() {
+    host::stop_xinput_rumble();
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
     use std::time::{Duration, Instant};
@@ -1492,6 +1497,16 @@ mod host {
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+    }
+
+    /// Zeroes rumble motors on all XInput controller slots at process exit so
+    /// a pad rumbling when the title exits does not stay vibrating.
+    pub(super) fn stop_xinput_rumble() {
+        let off = XINPUT_VIBRATION { wLeftMotorSpeed: 0, wRightMotorSpeed: 0 };
+        for slot in 0..4u32 {
+            // SAFETY: valid zero vibration struct; empty slots return ERROR_DEVICE_NOT_CONNECTED.
+            unsafe { XInputSetState(slot, &off) };
         }
     }
 

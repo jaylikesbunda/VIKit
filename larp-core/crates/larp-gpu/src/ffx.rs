@@ -21,7 +21,9 @@ use windows::core::Interface;
 pub const OK: u32 = 0;
 pub const ERROR: u32 = 1;
 pub const UNKNOWN_DESCTYPE: u32 = 2;
+pub const NO_PROVIDER: u32 = 4;
 pub const PARAMETER: u32 = 6;
+pub const INSUFFICIENT_MEMORY: u32 = 7;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
@@ -76,7 +78,16 @@ impl Resource {
     /// None named.
     pub const NONE: Resource = Resource {
         resource: std::ptr::null_mut(),
-        description: ResourceDescription { kind: 0, format: 0, width: 0, height: 0, depth: 0, mip_count: 0, flags: 0, usage: 0 },
+        description: ResourceDescription {
+            kind: 0,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            mip_count: 0,
+            flags: 0,
+            usage: 0,
+        },
         state: 0,
     };
 }
@@ -91,8 +102,13 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
         DXGI_FORMAT_R32G32B32A32_FLOAT => 3,
         DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
         DXGI_FORMAT_R32G32_FLOAT => 6,
-        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT | DXGI_FORMAT_R8_UINT => 7,
-        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24_UNORM_X8_TYPELESS | DXGI_FORMAT_R32_UINT => 8,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        | DXGI_FORMAT_R8_UINT => 7,
+        DXGI_FORMAT_R24G8_TYPELESS
+        | DXGI_FORMAT_D24_UNORM_S8_UINT
+        | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        | DXGI_FORMAT_R32_UINT => 8,
         DXGI_FORMAT_R8G8B8A8_TYPELESS => 9,
         DXGI_FORMAT_R8G8B8A8_UNORM => 10,
         DXGI_FORMAT_R8G8B8A8_SNORM => 11,
@@ -132,10 +148,13 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
-pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
+pub fn resource(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+) -> Resource {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     use windows::Win32::Graphics::Dxgi::Common::*;
     // SAFETY: a live resource.
@@ -146,10 +165,15 @@ pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, 
     const UAV: u32 = 1 << 1;
     let mut usage = match desc.Format {
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => DEPTH_TARGET,
-        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DEPTH_TARGET | STENCIL_TARGET,
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+            DEPTH_TARGET | STENCIL_TARGET
+        }
         _ => 0,
     };
-    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+    if desc
+        .Flags
+        .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
         usage |= UAV;
     }
     // `FfxApiResourceType` (`ffxApiGetResourceDX12`): buffer 0, 1D 1, 2D 2,
@@ -187,7 +211,10 @@ pub struct Header {
 
 impl Header {
     pub const fn new(kind: u64) -> Self {
-        Self { kind, next: std::ptr::null_mut() }
+        Self {
+            kind,
+            next: std::ptr::null_mut(),
+        }
     }
 }
 
@@ -219,6 +246,15 @@ pub struct ProviderVersion {
     pub name: *const u8,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<Header>() == 16);
+    assert!(std::mem::size_of::<ResourceDescription>() == 32);
+    assert!(std::mem::size_of::<Resource>() == 48);
+    assert!(std::mem::size_of::<BackendDx12>() == 24);
+    assert!(std::mem::size_of::<GetVersions>() == 56);
+    assert!(std::mem::size_of::<ProviderVersion>() == 32);
+};
+
 pub type Context = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
@@ -247,7 +283,10 @@ pub fn api() -> Option<&'static Api> {
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+    Some(BackendDx12 {
+        header: Header::new(CREATE_BACKEND_DX12),
+        device: host.device.as_raw(),
+    })
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -259,14 +298,19 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
         Some(f) => Ok(f as usize),
-        None => Err(format!("the FidelityFX loader has no {}", name.to_string_lossy())),
+        None => Err(format!(
+            "the FidelityFX loader has no {}",
+            name.to_string_lossy()
+        )),
     }
 }
 
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
+    let (Some(api), Some(host)) = (api(), crate::host::host()) else {
+        return Vec::new();
+    };
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -277,26 +321,69 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
-        return Vec::new();
-    }
-    let mut ids = vec![0u64; count as usize];
-    let mut names = vec![std::ptr::null::<u8>(); count as usize];
-    q.ids = ids.as_mut_ptr();
-    q.names = names.as_mut_ptr();
-    // SAFETY: arrays of `count` entries, as the first call said.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK {
-        return Vec::new();
-    }
+    let first = unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) };
+    let (ids, names, count) = if (first == OK || first == INSUFFICIENT_MEMORY) && count > 0 {
+        let cap = (count as usize).min(256);
+        let mut count = cap as u64;
+        let mut ids = vec![0u64; cap];
+        let mut names = vec![std::ptr::null::<u8>(); cap];
+        q.count = &mut count;
+        q.ids = ids.as_mut_ptr();
+        q.names = names.as_mut_ptr();
+        // SAFETY: arrays of `cap` entries, as the first call said.
+        let second = unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) };
+        if second != OK || count == 0 {
+            tracing::warn!(
+                create_desc_type = format_args!("{create_desc_type:#x}"),
+                first,
+                second,
+                count,
+                "FidelityFX: ffxQuery(GET_VERSIONS) data pass failed"
+            );
+            return Vec::new();
+        }
+        (ids, names, (count as usize).min(cap))
+    } else {
+        // Fallback: some loader revisions require non-null output buffers and
+        // an input capacity on the first call rather than a null-buffer sizing pass.
+        let cap = 32usize;
+        let mut fallback_count = cap as u64;
+        let mut ids = vec![0u64; cap];
+        let mut names = vec![std::ptr::null::<u8>(); cap];
+        let mut q2 = GetVersions {
+            header: Header::new(QUERY_GET_VERSIONS),
+            create_desc_type,
+            device: host.device.as_raw(),
+            count: &mut fallback_count,
+            ids: ids.as_mut_ptr(),
+            names: names.as_mut_ptr(),
+        };
+        // SAFETY: fixed-capacity buffers for a single-pass version query.
+        let second = unsafe { (api.query)(std::ptr::null_mut(), &mut q2.header) };
+        if second != OK || fallback_count == 0 {
+            tracing::warn!(
+                create_desc_type = format_args!("{create_desc_type:#x}"),
+                first,
+                first_count = count,
+                second,
+                second_count = fallback_count,
+                "FidelityFX: ffxQuery(GET_VERSIONS) returned no versions"
+            );
+            return Vec::new();
+        }
+        (ids, names, (fallback_count as usize).min(cap))
+    };
     ids.iter()
         .zip(&names)
-        .take(count as usize)
+        .take(count)
         .map(|(&id, &name)| {
             let text = if name.is_null() {
                 String::from("?")
             } else {
                 // SAFETY: a terminated string the runtime keeps.
-                unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned()
+                unsafe { std::ffi::CStr::from_ptr(name.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
             };
             (id, text)
         })
@@ -306,13 +393,21 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
 /// The version a made context runs, as the runtime names it.
 pub fn provider(context: &mut Context) -> Option<String> {
     let api = api()?;
-    let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
+    let mut q = ProviderVersion {
+        header: Header::new(QUERY_GET_PROVIDER_VERSION),
+        id: 0,
+        name: std::ptr::null(),
+    };
     // SAFETY: a context the runtime made; it writes the name's pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
         return None;
     }
     // SAFETY: a terminated string the runtime keeps.
-    Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
@@ -323,20 +418,81 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+/// Sibling effect libraries beside `amd_fidelityfx_loader_dx12.dll` that the
+/// loader resolves dynamically at `ffxQuery` / `ffxCreateContext` time.
+const EFFECT_DLLS: &[&str] = &[
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+];
+
+/// Normalizes `LARP_FSR_PATH` to backslashes with no trailing separator:
+/// Windows `LoadLibraryExW` with `LOAD_WITH_ALTERED_SEARCH_PATH` requires `\`
+/// separators, and forward slashes (`C:/...`) can break sibling resolution.
+fn normalize_folder(folder: &str) -> String {
+    folder
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_owned()
+}
+
+fn load_module(path: &str) -> *mut c_void {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    };
+    let w = wide(path);
+    // SAFETY: a NUL-terminated absolute path with backslash separators.
+    let module = unsafe {
+        LoadLibraryExW(
+            w.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if !module.is_null() {
+        return module;
+    }
+    // Fallback for relative or UNC paths that reject LOAD_LIBRARY_SEARCH_*.
+    // SAFETY: as above.
+    unsafe {
+        LoadLibraryExW(
+            w.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+    }
+}
+
 fn load() -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
+    let raw_folder = std::env::var("LARP_FSR_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())
         .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-    let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
-    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    let folder = normalize_folder(&raw_folder);
+    // Preload the sibling effect DLLs from `LARP_FSR_PATH` before loading the
+    // loader. `LOAD_WITH_ALTERED_SEARCH_PATH` only applies to static PE imports
+    // during that single LoadLibraryExW call — when the loader later calls
+    // `LoadLibraryW("amd_fidelityfx_upscaler_dx12.dll")` inside `ffxQuery`,
+    // Windows searches loaded modules and `larp.exe`'s folder, not
+    // `LARP_FSR_PATH`. Preloading keeps them resident in the process so the
+    // loader's basename lookup finds them immediately.
+    for dll in EFFECT_DLLS {
+        let dll_path = format!(r"{folder}\{dll}");
+        if std::path::Path::new(&dll_path).is_file() {
+            let handle = load_module(&dll_path);
+            if handle.is_null() {
+                let err = std::io::Error::last_os_error();
+                tracing::warn!(path = %dll_path, error = %err, "FidelityFX: could not preload effect DLL");
+            }
+        }
+    }
+    let path = format!(r"{folder}\amd_fidelityfx_loader_dx12.dll");
+    let module = load_module(&path);
     if module.is_null() {
-        return Err(format!("no FidelityFX loader at {path}"));
+        let err = std::io::Error::last_os_error();
+        return Err(format!("no FidelityFX loader at {path} ({err})"));
     }
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (
@@ -359,9 +515,29 @@ fn load() -> Result<String, String> {
     let _ = API.set(api);
     let names = |kind| {
         let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
+        if v.is_empty() {
+            "none".to_owned()
+        } else {
+            v.join(", ")
+        }
     };
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
-    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+    Ok(format!(
+        "FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_folder_converts_forward_slashes_and_trims() {
+        assert_eq!(
+            normalize_folder(" C:/Users/deki/AppData/Local/VIKitLauncher/fidelityfx/v2.3.0/ "),
+            r"C:\Users\deki\AppData\Local\VIKitLauncher\fidelityfx\v2.3.0"
+        );
+        assert_eq!(normalize_folder(r"D:\ffx\\"), r"D:\ffx");
+    }
 }

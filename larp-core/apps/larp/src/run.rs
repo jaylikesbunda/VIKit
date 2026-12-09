@@ -14,14 +14,17 @@ pub fn run(
     console: Console,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
+    title_source: Option<&Path>,
     title_args: &[String],
 ) -> Result<()> {
-    use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    let identity = crate::identity::resolve(exe, title_source)?;
+    crate::identity::publish_base_hash(&identity);
     let cfg = larp_core::Config::load()?;
     // `--warm` (the launcher's pre-launch pass): the host device and every
     // pipeline creation recorded by earlier runs, before the title is
@@ -30,6 +33,7 @@ pub fn run(
         larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
         larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
         if let Ok(digest) = larp_hle::modules::d3d12x::prepare::executable_digest(exe) {
+            let digest = identity.build_digest32(&digest);
             // SAFETY: this is the first thread of the run; no pipeline worker exists yet.
             unsafe { std::env::set_var("LARP_TITLE_EXE_DIGEST", digest) };
         }
@@ -46,7 +50,43 @@ pub fn run(
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
+    let image_hash = prepared.original_hash.to_hex().to_string();
+    let hash = identity.build_hash(&image_hash).to_owned();
+    let build_hash = identity
+        .base_blake3
+        .as_deref()
+        .map(blake3::Hash::from_hex)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("bad canonical title hash: {e}"))?
+        .unwrap_or(prepared.original_hash);
+    if identity.build_hash(&image_hash) != image_hash {
+        println!(
+            "build image    patched ({image_hash}){}",
+            identity
+                .runtime_patched
+                .as_ref()
+                .map(|kind| format!(", {kind}"))
+                .unwrap_or_default()
+        );
+        println!("build base     {hash}");
+        if let Some(section) = prepared.viper_section {
+            println!(
+                "viper section  rva {:#x}, {} bytes, relocations {}, exceptions {}",
+                section.rva,
+                section.virtual_size,
+                if prepared.info.has_relocations {
+                    "present"
+                } else {
+                    "missing"
+                },
+                if prepared.info.has_exception_table {
+                    "present"
+                } else {
+                    "missing"
+                },
+            );
+        }
+    }
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -61,7 +101,7 @@ pub fn run(
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &build_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
         // And from a stall watcher while a wait of ours is open
         // (`LARP_FEED_ON_STALL=report|1`; unset: nothing).
@@ -140,7 +180,7 @@ pub fn run(
     for (name, dll) in &dlls {
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
-    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    let exe_name = std::borrow::Cow::from(identity.image_name.as_str());
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -171,13 +211,33 @@ pub fn run(
     larp_hle::stallstacks::title_image(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // v1 byte patches and detours describe original title bytes, so apply
+    // them before every runtime hook below. Plugin initialisation is deferred
+    // until those hooks exist; plugins are already loaded so detour rows can
+    // resolve their hook exports here.
+    let planned_hook_sites = crate::hook_sites::planned(&hash);
+    tracing::info!(
+        sites = planned_hook_sites.len(),
+        "v1 mod plan: runtime hook preflight"
+    );
+    // SAFETY: the image is resident and no title code has run.
+    let mod_plan = unsafe {
+        larp_loader::mod_plan::start_mod_plan(
+            exe_name.as_ref(),
+            image.base(),
+            image.info().size_of_image as usize,
+            &planned_hook_sites,
+        )
+    };
+
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20))
+        .map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -198,23 +258,54 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    if larp_game::title_pack::profile().and_then(|p| p.hook(&hash)).is_some() {
+    if larp_game::title_pack::profile()
+        .and_then(|p| p.hook(&hash))
+        .is_some()
+    {
         if let Some(hooks) = larp_game::title_pack::dualsense_hooks() {
             let mut fields = Vec::new();
-            if let Some(value) = hooks.pad_vtable_rva { fields.push(format!("pad_vtable_rva=0x{value:x}")); }
-            if let Some(value) = hooks.pad_handler_rva { fields.push(format!("pad_handler_rva=0x{value:x}")); }
-            if let Some(value) = hooks.effect_kind_slot { fields.push(format!("effect_kind_slot=0x{value:x}")); }
-            if let Some(value) = hooks.effect_fields_off { fields.push(format!("effect_fields_off=0x{value:x}")); }
-            if let Some(value) = hooks.mixer_fn_rva { fields.push(format!("mixer_fn_rva=0x{value:x}")); }
-            if let Some(value) = hooks.haptics_group_rva { fields.push(format!("haptics_group_rva=0x{value:x}")); }
-            if let Some(value) = hooks.audio_engine_rva { fields.push(format!("audio_engine_rva=0x{value:x}")); }
-            if let Some(value) = hooks.group_count_off { fields.push(format!("group_count_off=0x{value:x}")); }
-            if let Some(value) = hooks.groups_off { fields.push(format!("groups_off=0x{value:x}")); }
-            if let Some(value) = hooks.group_size { fields.push(format!("group_size=0x{value:x}")); }
-            if let Some(value) = hooks.group_buffers_off { fields.push(format!("group_buffers_off=0x{value:x}")); }
-            if let Some(value) = hooks.group_channels_off { fields.push(format!("group_channels_off=0x{value:x}")); }
-            if let Some(value) = hooks.group_output_off { fields.push(format!("group_output_off=0x{value:x}")); }
-            if let Some(value) = hooks.group_sends_off { fields.push(format!("group_sends_off=0x{value:x}")); }
+            if let Some(value) = hooks.pad_vtable_rva {
+                fields.push(format!("pad_vtable_rva=0x{value:x}"));
+            }
+            if let Some(value) = hooks.pad_handler_rva {
+                fields.push(format!("pad_handler_rva=0x{value:x}"));
+            }
+            if let Some(value) = hooks.effect_kind_slot {
+                fields.push(format!("effect_kind_slot=0x{value:x}"));
+            }
+            if let Some(value) = hooks.effect_fields_off {
+                fields.push(format!("effect_fields_off=0x{value:x}"));
+            }
+            if let Some(value) = hooks.mixer_fn_rva {
+                fields.push(format!("mixer_fn_rva=0x{value:x}"));
+            }
+            if let Some(value) = hooks.haptics_group_rva {
+                fields.push(format!("haptics_group_rva=0x{value:x}"));
+            }
+            if let Some(value) = hooks.audio_engine_rva {
+                fields.push(format!("audio_engine_rva=0x{value:x}"));
+            }
+            if let Some(value) = hooks.group_count_off {
+                fields.push(format!("group_count_off=0x{value:x}"));
+            }
+            if let Some(value) = hooks.groups_off {
+                fields.push(format!("groups_off=0x{value:x}"));
+            }
+            if let Some(value) = hooks.group_size {
+                fields.push(format!("group_size=0x{value:x}"));
+            }
+            if let Some(value) = hooks.group_buffers_off {
+                fields.push(format!("group_buffers_off=0x{value:x}"));
+            }
+            if let Some(value) = hooks.group_channels_off {
+                fields.push(format!("group_channels_off=0x{value:x}"));
+            }
+            if let Some(value) = hooks.group_output_off {
+                fields.push(format!("group_output_off=0x{value:x}"));
+            }
+            if let Some(value) = hooks.group_sends_off {
+                fields.push(format!("group_sends_off=0x{value:x}"));
+            }
             if let Some(bytes) = &hooks.mixer_prologue {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 fields.push(format!("mixer_prologue={hex}"));
@@ -268,6 +359,11 @@ pub fn run(
         // draw-bucket table once a frame; changes nothing.
         larp_hle::titlewatch::canary_install(image.base(), known);
     }
+
+    // v1 plugins now see the runtime hook state their detour trampolines
+    // compose with, while still running before title code starts.
+    let plan = mod_plan.finish_plugins();
+
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -279,18 +375,10 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // Host DLLs (`LARP_LOAD_DLLS`, `VICTORY_LOAD_DLLS` fallback) and the v1
-    // mod plan (`LARP_MOD_PLAN`, `VICTORY_MOD_PLAN` fallback), before any
-    // title code runs.
+    // Host DLLs (`LARP_LOAD_DLLS`, `VICTORY_LOAD_DLLS` fallback) stay late,
+    // after the deterministic runtime/v1 ordering but before title code runs.
     #[cfg(windows)]
     load_host_dlls(image.base(), image.info().size_of_image as u64, exe);
-    let plan = unsafe {
-        larp_loader::mod_plan::apply_mod_plan(
-            exe_name.as_ref(),
-            image.base(),
-            image.info().size_of_image as usize,
-        )
-    };
     if plan.plugins_loaded > 0
         || plan.patches_applied > 0
         || plan.patches_disabled > 0
@@ -307,11 +395,13 @@ pub fn run(
         );
     }
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main =
+        unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    larp_hle::modules::gameinput::stop_rumble();
     larp_hle::hookguard::exit_summary();
     crate::weather::exit_summary();
     Ok(())
@@ -409,19 +499,36 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
     let imports = [
         (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        (
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::build as *const () as usize,
+        ),
+        (
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::rehydrate as *const () as usize,
+        ),
+        (
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@",
+            bvh::copy as *const () as usize,
+        ),
     ];
     // All four first: one missing, or bound to nothing (the prebuild's is called without host
     // ray tracing), leaves every slot as it was.
-    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
+    let bound = |symbol: &str| {
+        image
+            .bound_import(DLL, symbol)
+            .is_some_and(|(_, at)| at != 0)
+    };
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: no bound import {missing}"
+        );
         return Ok(());
     }
     if !crate::hooks::bvh_memory(hash, image.base()) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured"
+        );
         return Ok(());
     }
     let mut console_prebuild = 0;
@@ -457,18 +564,30 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         return Ok(());
     };
     let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
+        (
+            "ffxCreateContext",
+            dlss::create_context as *const () as usize,
+        ),
+        (
+            "ffxDestroyContext",
+            dlss::destroy_context as *const () as usize,
+        ),
         ("ffxDispatch", dlss::dispatch as *const () as usize),
         ("ffxQuery", dlss::query as *const () as usize),
     ];
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
+    if let Some((missing, _)) = imports
+        .iter()
+        .find(|(symbol, _)| image.bound_import(DLL, symbol).is_none())
+    {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
+    ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -547,12 +666,8 @@ impl LateDlls {
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = larp_loader::load_title_dll(
-                    file,
-                    &self.title_dir,
-                    &self.cache_dir,
-                    &wanted,
-                )?;
+                let new =
+                    larp_loader::load_title_dll(file, &self.title_dir, &self.cache_dir, &wanted)?;
                 let hle = larp_hle::HleResolver::new(self.host.clone());
                 let old = larp_loader::WithTitleDlls {
                     inner: &hle,

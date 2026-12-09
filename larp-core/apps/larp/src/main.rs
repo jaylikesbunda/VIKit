@@ -8,7 +8,9 @@ mod census;
 mod copyback;
 mod defaults;
 mod heap_events;
+mod hook_sites;
 mod hooks;
+pub(crate) mod identity;
 mod inspect;
 mod mips;
 mod pieces;
@@ -126,6 +128,10 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
+        /// Original unpatched executable when `exe` is a runtime-patched
+        /// derivative (otherwise the executable's own hash is the build id).
+        #[arg(long, value_name = "EXE")]
+        title_source: Option<PathBuf>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -213,7 +219,10 @@ fn main() -> Result<()> {
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("LARP_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
@@ -227,8 +236,20 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            title_source,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, warm, console, stream_budget, card_budget, &title_args),
+        } => run::run(
+            &exe,
+            unimplemented,
+            strict,
+            execute,
+            warm,
+            console,
+            stream_budget,
+            card_budget,
+            title_source.as_deref(),
+            &title_args,
+        ),
         Command::Warm { jobs, used } => warm::run(jobs, used),
         Command::Prepare {
             game_exe,
@@ -265,6 +286,9 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         return Ok(paths);
     }
     let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
+    anyhow::ensure!(
+        game.is_some(),
+        "no paths given and LARP_GAME_DIR is not set"
+    );
     Ok(game.into_iter().collect())
 }

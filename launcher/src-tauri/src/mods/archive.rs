@@ -974,7 +974,9 @@ fn restore_legacy(
         if has_backup && !recover_stock && !recorded_targets.contains(&index) {
             let live = checked_child(game_dir, &rel)?;
             if !live.is_file() || sha256_file(&live)? != hash {
-                return Err(format!("Unrecorded archive edits for {rel}. Use Verify & Restore Stock Archives first."));
+                return Err(format!(
+                    "Unrecorded archive edits for {rel}. Use Verify & Restore Stock Archives first."
+                ));
             }
         }
         stock.insert(

@@ -102,6 +102,7 @@ impl Resolution {
 #[derive(Default)]
 pub enum RayTracingMode {
     #[default]
+    Auto,
     Off,
     RtTrace,
     RtBvhAperture,
@@ -499,7 +500,7 @@ impl Default for GlobalSettings {
             display_refresh: 0,
             fps_cap: 0,
             render_scale: default_render_scale(),
-            ray_tracing: RayTracingMode::Off,
+            ray_tracing: RayTracingMode::Auto,
             dlss_dir: None,
             dlss_mode: DlssMode::Off,
             frame_gen: false,

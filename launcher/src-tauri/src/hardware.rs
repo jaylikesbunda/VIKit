@@ -55,6 +55,11 @@ impl HardwareInfo {
 }
 
 pub fn detect_hardware() -> HardwareInfo {
+    static CACHED: std::sync::OnceLock<HardwareInfo> = std::sync::OnceLock::new();
+    CACHED.get_or_init(detect_hardware_fresh).clone()
+}
+
+pub fn detect_hardware_fresh() -> HardwareInfo {
     let ram_bytes = physical_memory_bytes();
     let gpus = detect_gpus();
     let vram_bytes = gpus.first().map_or(0, |gpu| gpu.vram_bytes);

@@ -21,6 +21,8 @@ pub struct GameMetadata {
     #[serde(default)]
     pub steam_app_id: Option<u64>,
     #[serde(default)]
+    pub sgdb_game_id: Option<u64>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub developers: Vec<String>,
@@ -42,6 +44,7 @@ pub struct MetadataMatch {
     pub app_id: u64,
     pub name: String,
     pub thumb: Option<String>,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -100,12 +103,84 @@ pub fn search_steam(term: &str) -> Result<Vec<MetadataMatch>, String> {
                         app_id: item["id"].as_u64()?,
                         name: item["name"].as_str()?.to_string(),
                         thumb: item["tiny_image"].as_str().map(str::to_string),
+                        source: "Steam".into(),
                     })
                 })
                 .take(8)
                 .collect()
         })
         .unwrap_or_default())
+}
+
+fn parse_sgdb_id(term: &str) -> Option<u64> {
+    let trimmed = term.trim().trim_end_matches('/');
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return Some(id);
+    }
+    let after = trimmed.split("steamgriddb.com/game/").nth(1)?;
+    after.split(['/', '?', '#']).next()?.parse::<u64>().ok()
+}
+
+pub fn search_sgdb(key: &str, term: &str) -> Result<Vec<MetadataMatch>, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(id) = parse_sgdb_id(term) {
+        let json = get_json(&format!("{SGDB}/games/id/{id}"), Some(key))?;
+        if let Some(name) = json["data"]["name"].as_str() {
+            return Ok(vec![MetadataMatch {
+                app_id: id,
+                name: name.to_string(),
+                thumb: None,
+                source: "SteamGridDB".into(),
+            }]);
+        }
+    }
+    let url = format!(
+        "{SGDB}/search/autocomplete/{}",
+        encode_component(term.trim())
+    );
+    let json = get_json(&url, Some(key))?;
+    Ok(json["data"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(MetadataMatch {
+                        app_id: item["id"].as_u64()?,
+                        name: item["name"].as_str()?.to_string(),
+                        thumb: None,
+                        source: "SteamGridDB".into(),
+                    })
+                })
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Searches SteamGridDB (when an API key is configured) and the Steam storefront,
+/// returning SteamGridDB matches first so console-only / non-Steam titles show up cleanly.
+pub fn search_all(term: &str, sgdb_key: Option<&str>) -> Result<Vec<MetadataMatch>, String> {
+    let mut out = Vec::new();
+    let mut first_err: Option<String> = None;
+    if let Some(key) = sgdb_key.filter(|k| !k.trim().is_empty()) {
+        match search_sgdb(key, term) {
+            Ok(matches) => out.extend(matches),
+            Err(e) => first_err = Some(e),
+        }
+    }
+    match search_steam(term) {
+        Ok(matches) => out.extend(matches),
+        Err(e) => {
+            if out.is_empty() {
+                return Err(first_err.unwrap_or(e));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Picks a Steam match for automatic lookup only when the candidate title
@@ -215,6 +290,7 @@ pub fn fetch_steam_details(app_id: u64, now: u64) -> Result<GameMetadata, String
     let data = &entry["data"];
     Ok(GameMetadata {
         steam_app_id: Some(app_id),
+        sgdb_game_id: None,
         description: data["short_description"]
             .as_str()
             .map(decode_entities)
@@ -239,6 +315,73 @@ pub fn fetch_steam_details(app_id: u64, now: u64) -> Result<GameMetadata, String
             .filter(|s| !s.is_empty()),
         fetched_at: Some(now),
     })
+}
+
+pub fn fetch_sgdb_details(key: &str, sgdb_id: u64, now: u64) -> Result<GameMetadata, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("SteamGridDB API key is required".into());
+    }
+    let json = get_json(&format!("{SGDB}/games/id/{sgdb_id}"), Some(key))?;
+    if !json["success"].as_bool().unwrap_or(false) {
+        return Err("no SteamGridDB entry for that game".into());
+    }
+    let data = &json["data"];
+    let release_date = data["release_date"]
+        .as_i64()
+        .filter(|&ts| ts > 0)
+        .map(format_unix_year);
+    Ok(GameMetadata {
+        steam_app_id: None,
+        sgdb_game_id: Some(sgdb_id),
+        description: None,
+        developers: Vec::new(),
+        publishers: Vec::new(),
+        release_date,
+        genres: Vec::new(),
+        website: Some(format!("https://www.steamgriddb.com/game/{sgdb_id}")),
+        fetched_at: Some(now),
+    })
+}
+
+fn format_unix_year(ts: i64) -> String {
+    // Civil date year from Unix timestamp (Howard Hinnant's algorithm).
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    year.to_string()
+}
+
+pub fn sgdb_art_urls(key: &str, sgdb_id: u64, kind: &str) -> Vec<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let path = match kind {
+        "cover" => format!("grids/game/{sgdb_id}?dimensions=600x900,342x482,660x930"),
+        "hero" => format!("heroes/game/{sgdb_id}"),
+        "logo" => format!("logos/game/{sgdb_id}"),
+        _ => return Vec::new(),
+    };
+    let Ok(json) = get_json(&format!("{SGDB}/{path}"), Some(key)) else {
+        return Vec::new();
+    };
+    json["data"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["url"].as_str().map(str::to_string))
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn steam_art_urls(app_id: u64, kind: &str) -> Vec<String> {
@@ -279,6 +422,7 @@ pub fn artwork_options(
     kind: &str,
     title: &str,
     app_id: Option<u64>,
+    sgdb_id: Option<u64>,
     sgdb_key: Option<&str>,
 ) -> Result<Vec<ArtworkOption>, String> {
     let mut out: Vec<ArtworkOption> = Vec::new();
@@ -292,7 +436,11 @@ pub fn artwork_options(
         }
     }
     if let Some(key) = sgdb_key.filter(|k| !k.trim().is_empty()) {
-        if let Some(game) = sgdb_game_id(key.trim(), title, app_id)? {
+        let resolved = match sgdb_id {
+            Some(id) => Some(id),
+            None => sgdb_game_id(key.trim(), title, app_id)?,
+        };
+        if let Some(game) = resolved {
             let path = match kind {
                 "cover" => format!("grids/game/{game}?dimensions=600x900,342x482,660x930"),
                 "hero" => format!("heroes/game/{game}"),
@@ -403,11 +551,13 @@ mod tests {
                 app_id: 10,
                 name: "Example Auto: Coastal City".into(),
                 thumb: None,
+                source: "Steam".into(),
             },
             MetadataMatch {
                 app_id: 20,
                 name: "Example Auto V".into(),
                 thumb: None,
+                source: "Steam".into(),
             },
         ];
         assert!(best_auto_match("Example Auto VI", &candidates).is_none());
@@ -417,11 +567,26 @@ mod tests {
                 app_id: 30,
                 name: "Example Auto 6".into(),
                 thumb: None,
+                source: "SteamGridDB".into(),
             },
         ];
         assert_eq!(
             best_auto_match("Example Auto VI", &with_match).map(|m| m.app_id),
             Some(30)
         );
+    }
+
+    #[test]
+    fn parses_sgdb_url_and_numeric_id() {
+        assert_eq!(
+            parse_sgdb_id("https://www.steamgriddb.com/game/5309313"),
+            Some(5309313)
+        );
+        assert_eq!(
+            parse_sgdb_id("https://www.steamgriddb.com/game/5309313/grids"),
+            Some(5309313)
+        );
+        assert_eq!(parse_sgdb_id("5309313"), Some(5309313));
+        assert_eq!(parse_sgdb_id("Grand Theft Auto VI"), None);
     }
 }

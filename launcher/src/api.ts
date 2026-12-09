@@ -33,8 +33,8 @@ const realApi = {
   removeGame: (gameId: string) => invoke<LauncherConfig>('remove_game', { gameId }),
   scanFolder: (path: string) => invoke<ScanCandidate[]>('scan_folder', { path }),
   searchMetadata: (query: string) => invoke<MetadataMatch[]>('search_metadata', { query }),
-  applyMetadata: (gameId: string, appId: number | null, withArtwork: boolean, replaceArtwork: boolean) =>
-    invoke<LauncherConfig>('apply_metadata', { gameId, appId, withArtwork, replaceArtwork }),
+  applyMetadata: (gameId: string, appId: number | null, withArtwork: boolean, replaceArtwork: boolean, source?: string | null) =>
+    invoke<LauncherConfig>('apply_metadata', { gameId, appId, withArtwork, replaceArtwork, source: source ?? null }),
   artworkOptions: (gameId: string, kind: ArtworkKind) => invoke<ArtworkOption[]>('artwork_options', { gameId, kind }),
   applyRemoteArtwork: (gameId: string, kind: ArtworkKind, url: string) =>
     invoke<LauncherConfig>('apply_remote_artwork', { gameId, kind, url }),
@@ -156,7 +156,7 @@ const browserConfig: LauncherConfig = {
     displayRefresh: 0,
     fpsCap: 0,
     renderScale: 0,
-    rayTracing: 'off',
+    rayTracing: 'auto',
     dlssDir: null,
     dlssMode: 'off',
     dlssPreset: 'auto',
@@ -256,7 +256,7 @@ const browserApi: typeof realApi = {
     isBuiltin: true,
     isActive: true,
     notes: 'Primary launcher runtime',
-    capabilities: { exists: true, sizeBytes: null, modifiedAt: null, runtimeId: null, supportsLoadDlls: true, supportsLarp: true, supportsDlss: true, supportsFsr: true, supportsRt: false, hasDxgiProxy: false },
+    capabilities: { exists: true, sizeBytes: null, modifiedAt: null, runtimeId: null, supportsLoadDlls: true, supportsViper: true, supportsLarp: true, supportsDlss: true, supportsFsr: true, supportsRt: false, hasDxgiProxy: false },
   }],
   upsertRuntime: async (runtime) => ({ ...browserConfig, settings: { ...browserConfig.settings, runtimes: [...browserConfig.settings.runtimes.filter((r) => r.id !== runtime.id), runtime] } }),
   removeRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, runtimes: browserConfig.settings.runtimes.filter((r) => r.id !== runtimeId) } }),
@@ -294,7 +294,7 @@ const browserApi: typeof realApi = {
   setV1ModSetting: async () => { throw new Error('V1 mod settings require the desktop app window (not the browser preview)'); },
   updateModFeeds: async (feeds) => ({ ...browserConfig, settings: { ...browserConfig.settings, modFeeds: feeds } }),
   scanFolder: async () => [],
-  searchMetadata: async (query) => [1, 2, 3].map((n) => ({ appId: n, name: `${query} ${n > 1 ? n : ''}`.trim(), thumb: null })),
+  searchMetadata: async (query) => [1, 2, 3].map((n) => ({ appId: n, name: `${query} ${n > 1 ? n : ''}`.trim(), thumb: null, source: 'Steam' })),
   applyMetadata: async () => { throw new Error('metadata fetching requires the desktop app'); },
   artworkOptions: async () => [],
   applyRemoteArtwork: async () => { throw new Error('artwork download requires the desktop app'); },

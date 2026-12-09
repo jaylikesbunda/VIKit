@@ -14,12 +14,12 @@ use std::ffi::{CStr, OsStr};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
 };
 
@@ -144,7 +144,8 @@ impl Image {
                 region.Protect & 0xff,
                 PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
             )
-            || at.checked_add(len)? > (region.BaseAddress as usize).checked_add(region.RegionSize)?
+            || at.checked_add(len)?
+                > (region.BaseAddress as usize).checked_add(region.RegionSize)?
         {
             return None;
         }
@@ -206,7 +207,15 @@ fn locator(words: &[&str], scanned: bool) -> Option<(Locator, usize)> {
         if start >= end || end - start > MAX_SCAN_SPAN || alignment == 0 || alignment > 4096 {
             return None;
         }
-        Some((Locator::Scan { start, end, alignment, crc32 }, (length, digest).0))
+        Some((
+            Locator::Scan {
+                start,
+                end,
+                alignment,
+                crc32,
+            },
+            (length, digest).0,
+        ))
     } else {
         let rva = number(*words.first()?)?;
         let length = number(*words.get(1)?)?;
@@ -231,7 +240,15 @@ fn parse_patch(words: &[&str], scanned: bool) -> Option<PatchRow> {
     if replacement.len() != length || length == 0 || length > MAX_PATCH {
         return None;
     }
-    Some(PatchRow { mod_id, patch_id, image, locator, length, original_sha256, replacement })
+    Some(PatchRow {
+        mod_id,
+        patch_id,
+        image,
+        locator,
+        length,
+        original_sha256,
+        replacement,
+    })
 }
 
 fn parse_detour(words: &[&str], scanned: bool) -> Option<DetourRow> {
@@ -299,7 +316,12 @@ fn parse_plan(input: &str) -> Result<Plan, String> {
                 let sha256 = sha(words[2]).ok_or("bad plugin SHA-256")?;
                 let size = number(words[3]).ok_or("bad plugin size")?;
                 let path = text(words[4]).map(PathBuf::from).ok_or("bad plugin path")?;
-                plan.plugins.push(PluginRow { index, sha256, size, path });
+                plan.plugins.push(PluginRow {
+                    index,
+                    sha256,
+                    size,
+                    path,
+                });
             }
             Some("patch") => {
                 let row = parse_patch(&words[1..], false).ok_or("malformed patch row")?;
@@ -335,12 +357,19 @@ fn parse_plan(input: &str) -> Result<Plan, String> {
                     mod_id: text(words[1]).ok_or("bad override mod")?,
                     id: text(words[2]).ok_or("bad override id")?,
                     target: text(words[3]).ok_or("bad override target")?,
-                    replacement: text(words[4]).map(PathBuf::from).ok_or("bad override path")?,
+                    replacement: text(words[4])
+                        .map(PathBuf::from)
+                        .ok_or("bad override path")?,
                     sha256: sha(words[5]).ok_or("bad override SHA-256")?,
                     size: number(words[6]).ok_or("bad override size")?,
                 });
             }
-            _ => return Err(format!("malformed plan row: {}", words.first().unwrap_or(&"<empty>"))),
+            _ => {
+                return Err(format!(
+                    "malformed plan row: {}",
+                    words.first().unwrap_or(&"<empty>")
+                ));
+            }
         }
     }
     if !ended {
@@ -354,16 +383,30 @@ fn crc32(bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
 }
 
-fn resolve(image: &Image, locator: &Locator, length: usize, digest: &str) -> Option<(usize, Vec<u8>)> {
+fn resolve(
+    image: &Image,
+    locator: &Locator,
+    length: usize,
+    digest: &str,
+) -> Option<(usize, Vec<u8>)> {
     let rva = match locator {
         Locator::Rva(rva) => *rva,
-        Locator::Scan { start, end, alignment, crc32: wanted_crc } => {
+        Locator::Scan {
+            start,
+            end,
+            alignment,
+            crc32: wanted_crc,
+        } => {
             let span = end.checked_sub(*start)?;
             if span == 0 || span > MAX_SCAN_SPAN || length == 0 || length > span {
                 return None;
@@ -412,9 +455,13 @@ fn key_range(row: &Row) -> Option<(usize, usize, bool, Option<i32>, usize)> {
 fn conflicting_rows(rows: &[Row]) -> HashSet<usize> {
     let mut out = HashSet::new();
     for i in 0..rows.len() {
-        let Some(a) = key_range(&rows[i]) else { continue };
+        let Some(a) = key_range(&rows[i]) else {
+            continue;
+        };
         for j in i + 1..rows.len() {
-            let Some(b) = key_range(&rows[j]) else { continue };
+            let Some(b) = key_range(&rows[j]) else {
+                continue;
+            };
             if a.0 >= b.1 || b.0 >= a.1 {
                 continue;
             }
@@ -511,11 +558,9 @@ unsafe extern "system" fn menu_add_page(
     page_id: *const i8,
     title: *const i8,
 ) -> i32 {
-    let (Some(mod_id), Some(page_id), Some(title)) = (
-        c_string(mod_id),
-        c_string(page_id),
-        c_string(title),
-    ) else {
+    let (Some(mod_id), Some(page_id), Some(title)) =
+        (c_string(mod_id), c_string(page_id), c_string(title))
+    else {
         return larp_core::menu::INVALID_ARGUMENT;
     };
     larp_core::menu::add_page(&mod_id, &page_id, &title)
@@ -637,37 +682,66 @@ fn c_string(ptr: *const i8) -> Option<String> {
         return None;
     }
     // SAFETY: the plugin ABI requires a NUL-terminated static UTF-8 string.
-    unsafe { CStr::from_ptr(ptr) }.to_str().ok().map(str::to_owned)
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
 }
 
 fn load_plugins(
     rows: &[PluginRow],
-) -> (u32, HashMap<(usize, String), (usize, *mut u64)>, Vec<*mut core::ffi::c_void>) {
+) -> (
+    u32,
+    HashMap<(usize, String), (usize, *mut u64)>,
+    Vec<*mut core::ffi::c_void>,
+) {
     let mut loaded = 0;
     let mut hooks = HashMap::new();
     let mut modules = Vec::new();
     for row in rows {
         tracing::info!(plugin_index = row.index, "v1 mod plan: plugin check");
         let Ok(meta) = std::fs::metadata(&row.path) else {
-            tracing::warn!(plugin_index = row.index, result = "refused", reason = "missing plugin", "v1 mod plugin");
+            tracing::warn!(
+                plugin_index = row.index,
+                result = "refused",
+                reason = "missing plugin",
+                "v1 mod plugin"
+            );
             continue;
         };
-        if meta.len() != row.size as u64 || file_hex(&row.path).ok().as_deref() != Some(row.sha256.as_str()) {
-            tracing::warn!(plugin_index = row.index, result = "refused", reason = "plugin hash or size mismatch", "v1 mod plugin");
+        if meta.len() != row.size as u64
+            || file_hex(&row.path).ok().as_deref() != Some(row.sha256.as_str())
+        {
+            tracing::warn!(
+                plugin_index = row.index,
+                result = "refused",
+                reason = "plugin hash or size mismatch",
+                "v1 mod plugin"
+            );
             continue;
         }
-        tracing::info!(plugin_index = row.index, "v1 mod plan: plugin hash ok, loading");
+        tracing::info!(
+            plugin_index = row.index,
+            "v1 mod plan: plugin hash ok, loading"
+        );
         // SAFETY: the package has been size/hash checked. The module is never unloaded.
         let module = unsafe { LoadLibraryW(wide(row.path.as_os_str()).as_ptr()) };
         if module.is_null() {
-            tracing::warn!(plugin_index = row.index, result = "refused", reason = "plugin load failed", "v1 mod plugin");
+            tracing::warn!(
+                plugin_index = row.index,
+                result = "refused",
+                reason = "plugin load failed",
+                "v1 mod plugin"
+            );
             continue;
         }
         tracing::info!(plugin_index = row.index, "v1 mod plan: plugin loaded");
         modules.push(module);
         loaded += 1;
         // SAFETY: export name is static and NUL-terminated.
-        let Some(export) = (unsafe { GetProcAddress(module, c"vikit_mod_hooks_v1".as_ptr().cast()) }) else {
+        let Some(export) =
+            (unsafe { GetProcAddress(module, c"vikit_mod_hooks_v1".as_ptr().cast()) })
+        else {
             continue;
         };
         let export: HooksExport = unsafe { std::mem::transmute(export) };
@@ -678,13 +752,18 @@ fn load_plugins(
         }
         // SAFETY: the ABI requires the table and entries to remain valid.
         let table = unsafe { &*table };
-        if table.abi_version != 1 || table.struct_size < size_of::<HookTable>() as u32 || table.hooks.is_null() {
+        if table.abi_version != 1
+            || table.struct_size < size_of::<HookTable>() as u32
+            || table.hooks.is_null()
+        {
             continue;
         }
         let entries = unsafe { std::slice::from_raw_parts(table.hooks, table.count as usize) };
         let mut names = HashSet::new();
         for entry in entries {
-            let Some(name) = c_string(entry.name) else { continue };
+            let Some(name) = c_string(entry.name) else {
+                continue;
+            };
             if entry.hook == 0 || entry.original.is_null() || !names.insert(name.clone()) {
                 continue;
             }
@@ -740,7 +819,11 @@ unsafe extern "system" fn service_setting(
         // SAFETY: caller guarantees capacity writable bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), bytes.len()) };
     }
-    if (capacity as usize) < bytes.len() { 16 } else { 0 }
+    if (capacity as usize) < bytes.len() {
+        16
+    } else {
+        0
+    }
 }
 
 fn log_row(mod_id: &str, patch_id: &str, result: &'static str, reason: &str) {
@@ -750,17 +833,48 @@ fn log_row(mod_id: &str, patch_id: &str, result: &'static str, reason: &str) {
 fn verify_overrides(rows: &[OverrideRow], report: &mut ModPlanReport) {
     let mut targets = BTreeSet::new();
     for row in rows {
-        let normalized = row.target.replace('\\', "/").to_ascii_lowercase();
-        if !targets.insert(normalized) {
-            report.conflicts += 1;
-            tracing::warn!(mod_id = row.mod_id, patch_id = row.id, result = "conflict", reason = "duplicate data override target", "v1 mod patch");
+        let normalized = normalize_override_target(&row.target);
+        let valid = !normalized.is_empty()
+            && !normalized.starts_with('/')
+            && !normalized.contains(':')
+            && normalized
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..");
+        if !valid {
+            report.patches_refused += 1;
+            tracing::warn!(
+                mod_id = row.mod_id,
+                patch_id = row.id,
+                result = "refused",
+                reason = "invalid data override target",
+                "v1 mod patch"
+            );
             continue;
         }
-        let ok = std::fs::metadata(&row.replacement).map(|m| m.len() == row.size as u64).unwrap_or(false)
+        if !targets.insert(normalized) {
+            report.conflicts += 1;
+            tracing::warn!(
+                mod_id = row.mod_id,
+                patch_id = row.id,
+                result = "conflict",
+                reason = "duplicate data override target",
+                "v1 mod patch"
+            );
+            continue;
+        }
+        let ok = std::fs::metadata(&row.replacement)
+            .map(|m| m.len() == row.size as u64)
+            .unwrap_or(false)
             && file_hex(&row.replacement).ok().as_deref() == Some(row.sha256.as_str());
         if !ok {
             report.patches_refused += 1;
-            tracing::warn!(mod_id = row.mod_id, patch_id = row.id, result = "refused", reason = "data override hash or size mismatch", "v1 mod patch");
+            tracing::warn!(
+                mod_id = row.mod_id,
+                patch_id = row.id,
+                result = "refused",
+                reason = "data override hash or size mismatch",
+                "v1 mod patch"
+            );
             continue;
         }
         report.overrides.push(DataOverride {
@@ -770,6 +884,225 @@ fn verify_overrides(rows: &[OverrideRow], report: &mut ModPlanReport) {
             replacement: row.replacement.clone(),
         });
     }
+}
+
+fn normalize_override_target(target: &str) -> String {
+    let mut text = target.replace('\\', "/").to_ascii_lowercase();
+    while let Some(rest) = text.strip_prefix("./") {
+        text = rest.to_owned();
+    }
+    text.trim_start_matches('/').to_owned()
+}
+
+fn override_registry() -> &'static Mutex<BTreeMap<String, DataOverride>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, DataOverride>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Publishes validated v1 data overrides for the filesystem redirection layer.
+pub fn publish_data_overrides(overrides: &[DataOverride]) {
+    let mut registry = override_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    registry.clear();
+    for one in overrides {
+        registry.insert(normalize_override_target(&one.target), one.clone());
+    }
+}
+
+/// The override for a normalized package-relative target, if one was published.
+pub fn data_override(target: &str) -> Option<DataOverride> {
+    override_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&normalize_override_target(target))
+        .cloned()
+}
+
+/// Clears every published override (tests and process teardown only).
+pub fn clear_data_overrides() {
+    override_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// One byte range in the title that the runtime itself intends to patch or
+/// detour. `rva` and `len` are image-relative.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookSite {
+    pub name: String,
+    pub rva: usize,
+    pub len: usize,
+}
+
+static INTERNAL_HOOK_SITES: Mutex<Vec<HookSite>> = Mutex::new(Vec::new());
+static DEFER_PLUGIN_INIT: AtomicBool = AtomicBool::new(false);
+static PENDING_PLUGIN_INIT: Mutex<Option<(usize, usize, Vec<usize>)>> = Mutex::new(None);
+
+fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn internal_conflict(rva: usize, len: usize) -> Option<HookSite> {
+    let sites = INTERNAL_HOOK_SITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut found: Vec<&HookSite> = sites
+        .iter()
+        .filter(|site| {
+            site.len != 0
+                && overlaps(
+                    (rva, rva.saturating_add(len)),
+                    (site.rva, site.rva.saturating_add(site.len)),
+                )
+        })
+        .collect();
+    found.sort_by_key(|site| (site.rva, site.name.clone()));
+    found.first().map(|site| (*site).clone())
+}
+
+static APPLIED_WRITE_RANGES: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
+
+fn note_applied_write(target: usize, len: usize, label: String) {
+    APPLIED_WRITE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((target, target.saturating_add(len), label));
+}
+
+/// The v1 row whose already-written bytes overlap `[target, target+len)`.
+/// Runtime write primitives use this as a last line of defence for hook sites
+/// that are not representable in the data-driven preflight tables.
+pub(crate) fn applied_write_conflict(target: usize, len: usize) -> Option<String> {
+    let end = target.saturating_add(len);
+    APPLIED_WRITE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(start, stop, _)| target < *stop && *start < end)
+        .map(|(_, _, label)| label.clone())
+}
+
+#[cfg(test)]
+fn clear_applied_write_ranges() {
+    APPLIED_WRITE_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn initialise_modules(base: usize, size: usize, modules: &[usize], report: &mut ModPlanReport) {
+    let services = HostServices {
+        struct_size: size_of::<HostServices>() as u32,
+        abi_version: 1,
+        image_base: base,
+        image_size: size as u64,
+        log: service_log,
+        setting: service_setting,
+        menu: &MENU_V1,
+    };
+    for (index, module) in modules.iter().copied().enumerate() {
+        let module = module as *mut core::ffi::c_void;
+        // SAFETY: export lookup on a module kept loaded for the process.
+        let Some(export) =
+            (unsafe { GetProcAddress(module, c"vikit_mod_init_v1".as_ptr().cast()) })
+        else {
+            continue;
+        };
+        tracing::info!(index, "v1 mod plan: plugin init");
+        let init: InitExport = unsafe { std::mem::transmute(export) };
+        let mut info = PluginInfo {
+            struct_size: size_of::<PluginInfo>() as u32,
+            abi_version: 1,
+            plugin_version: 0,
+            flags: 0,
+        };
+        // SAFETY: ABI-shaped pointers; the plugin owns its behaviour.
+        let rc = unsafe { init(&services, &mut info) };
+        tracing::info!(index, rc, "v1 mod plan: plugin init returned");
+        if rc != 0 || info.abi_version != 1 {
+            report.patches_refused += 1;
+            tracing::warn!(
+                result = "refused",
+                reason = "plugin initialisation failed",
+                rc,
+                "v1 mod plugin"
+            );
+        }
+    }
+}
+
+/// A v1 plan whose byte patches and detours have been applied, with plugin
+/// initialisation deferred until after the runtime's internal hooks.
+pub struct ModPlanApplication {
+    report: ModPlanReport,
+}
+
+impl ModPlanApplication {
+    pub fn report(&self) -> &ModPlanReport {
+        &self.report
+    }
+
+    /// Runs deferred `vikit_mod_init_v1` exports on a generously sized worker.
+    pub fn finish_plugins(mut self) -> ModPlanReport {
+        let pending = PENDING_PLUGIN_INIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((base, size, modules)) = pending {
+            let fallback = self.report.clone();
+            let mut report = self.report;
+            report = match std::thread::Builder::new()
+                .name("larp-mod-init".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    let mut report = report;
+                    initialise_modules(base, size, &modules, &mut report);
+                    report
+                }) {
+                Ok(handle) => handle.join().unwrap_or_else(|_| {
+                    tracing::warn!("v1 mod plan: plugin-init worker panicked");
+                    ModPlanReport {
+                        patches_refused: 1,
+                        ..fallback
+                    }
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "v1 mod plan: no plugin-init worker");
+                    fallback.clone()
+                }
+            };
+            self.report = report;
+        }
+        self.report
+    }
+}
+
+/// Applies v1 byte patches and detours now, deferring plugin initialisation.
+/// `internal_sites` are the runtime's planned writes; overlapping rows become
+/// deterministic named conflicts. Call [`ModPlanApplication::finish_plugins`]
+/// after installing those runtime hooks.
+///
+/// # Safety
+/// Same image residency/lifetime contract as [`apply_mod_plan`].
+pub unsafe fn start_mod_plan(
+    name: &str,
+    base: usize,
+    size: usize,
+    internal_sites: &[HookSite],
+) -> ModPlanApplication {
+    *INTERNAL_HOOK_SITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = internal_sites.to_vec();
+    *PENDING_PLUGIN_INIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    DEFER_PLUGIN_INIT.store(true, Ordering::SeqCst);
+    // SAFETY: forwarded contract.
+    let report = unsafe { apply_mod_plan(name, base, size) };
+    DEFER_PLUGIN_INIT.store(false, Ordering::SeqCst);
+    ModPlanApplication { report }
 }
 
 /// Applies the v1 mod plan named by `LARP_MOD_PLAN` (or `VICTORY_MOD_PLAN`)
@@ -797,19 +1130,27 @@ pub unsafe fn apply_mod_plan(name: &str, base: usize, size: usize) -> ModPlanRep
             Ok(report) => report,
             Err(_) => {
                 tracing::warn!("v1 mod plan: worker panicked");
-                ModPlanReport { patches_refused: 1, ..ModPlanReport::default() }
+                ModPlanReport {
+                    patches_refused: 1,
+                    ..ModPlanReport::default()
+                }
             }
         },
         Err(error) => {
             tracing::warn!(%error, "v1 mod plan: no worker thread");
-            ModPlanReport { patches_refused: 1, ..ModPlanReport::default() }
+            ModPlanReport {
+                patches_refused: 1,
+                ..ModPlanReport::default()
+            }
         }
     }
 }
 
 unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanReport {
     let mut report = ModPlanReport::default();
-    let Some(path) = std::env::var_os("LARP_MOD_PLAN").or_else(|| std::env::var_os("VICTORY_MOD_PLAN")) else {
+    let Some(path) =
+        std::env::var_os("LARP_MOD_PLAN").or_else(|| std::env::var_os("VICTORY_MOD_PLAN"))
+    else {
         return report;
     };
     tracing::info!("v1 mod plan: reading");
@@ -829,16 +1170,37 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
             return report;
         }
     };
-    tracing::info!(plugins = plan.plugins.len(), rows = plan.rows.len(), "v1 mod plan: parsed");
+    tracing::info!(
+        plugins = plan.plugins.len(),
+        rows = plan.rows.len(),
+        "v1 mod plan: parsed"
+    );
     *settings().lock().unwrap_or_else(|e| e.into_inner()) = plan.settings.clone();
     verify_overrides(&plan.overrides, &mut report);
+    publish_data_overrides(&report.overrides);
+    for one in &report.overrides {
+        tracing::info!(
+            mod_id = one.mod_id,
+            patch_id = one.id,
+            result = "applied",
+            "v1 data override"
+        );
+    }
     let image = Image { base, size };
     let conflicts = conflicting_rows(&plan.rows);
     for (index, row) in plan.rows.iter().enumerate() {
         match row {
-            Row::Disabled { mod_id, patch_id, reason } => {
+            Row::Disabled {
+                mod_id,
+                patch_id,
+                reason,
+            } => {
                 report.patches_disabled += 1;
-                let reason = if reason.is_empty() { "user setting" } else { reason.as_str() };
+                let reason = if reason.is_empty() {
+                    "user setting"
+                } else {
+                    reason.as_str()
+                };
                 log_row(mod_id, patch_id, "disabled", reason);
             }
             Row::Patch(row) if conflicts.contains(&index) => {
@@ -864,29 +1226,65 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
         }
         if row.replacement.len() != row.length || row.length == 0 || row.length > MAX_PATCH {
             report.patches_refused += 1;
-            log_row(&row.mod_id, &row.patch_id, "refused", "bad replacement length");
+            log_row(
+                &row.mod_id,
+                &row.patch_id,
+                "refused",
+                "bad replacement length",
+            );
             continue;
         }
-        let Some((target, bytes)) = resolve(&image, &row.locator, row.length, &row.original_sha256) else {
+        let Some((target, bytes)) = resolve(&image, &row.locator, row.length, &row.original_sha256)
+        else {
             report.patches_refused += 1;
-            log_row(&row.mod_id, &row.patch_id, "refused", "original hash or locator mismatch");
+            log_row(
+                &row.mod_id,
+                &row.patch_id,
+                "refused",
+                "original hash or locator mismatch",
+            );
             continue;
         };
         let rva = target - base;
+        if let Some(site) = internal_conflict(rva, row.length) {
+            report.conflicts += 1;
+            log_row(
+                &row.mod_id,
+                &row.patch_id,
+                "conflict",
+                &format!("overlaps runtime hook {} at {:#x}", site.name, site.rva),
+            );
+            continue;
+        }
         if rva / 4096 != (rva + row.length - 1) / 4096 {
             report.patches_refused += 1;
-            log_row(&row.mod_id, &row.patch_id, "refused", "range crosses a page");
+            log_row(
+                &row.mod_id,
+                &row.patch_id,
+                "refused",
+                "range crosses a page",
+            );
             continue;
         }
         // SAFETY: exact span hash was checked above; startup is before target code.
         match unsafe { detour::patch(target, &bytes, &row.replacement) } {
             Ok(()) => {
+                note_applied_write(
+                    target,
+                    row.length,
+                    format!("{}:{}", row.mod_id, row.patch_id),
+                );
                 report.patches_applied += 1;
                 log_row(&row.mod_id, &row.patch_id, "applied", "hash checked");
             }
             Err(_) => {
                 report.patches_refused += 1;
-                log_row(&row.mod_id, &row.patch_id, "refused", "memory protection or write failed");
+                log_row(
+                    &row.mod_id,
+                    &row.patch_id,
+                    "refused",
+                    "memory protection or write failed",
+                );
             }
         }
     }
@@ -906,9 +1304,15 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
         if conflicts.contains(&index) || !row.image.eq_ignore_ascii_case(name) {
             continue;
         }
-        let Some((target, bytes)) = resolve(&image, &row.locator, row.length, &row.original_sha256) else {
+        let Some((target, bytes)) = resolve(&image, &row.locator, row.length, &row.original_sha256)
+        else {
             report.patches_refused += 1;
-            log_row(&row.mod_id, &row.patch_id, "refused", "original hash or locator mismatch");
+            log_row(
+                &row.mod_id,
+                &row.patch_id,
+                "refused",
+                "original hash or locator mismatch",
+            );
             continue;
         };
         let Some(&(hook, original)) = hooks.get(&(row.plugin_index, row.hook_name.clone())) else {
@@ -916,25 +1320,61 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
             log_row(&row.mod_id, &row.patch_id, "refused", "plugin hook missing");
             continue;
         };
-        pending.push(PendingDetour { index, row: row.clone(), target_rva: target - base, bytes, hook, original });
+        let target_rva = target - base;
+        if let Some(site) = internal_conflict(target_rva, row.length) {
+            report.conflicts += 1;
+            log_row(
+                &row.mod_id,
+                &row.patch_id,
+                "conflict",
+                &format!("overlaps runtime hook {} at {:#x}", site.name, site.rva),
+            );
+            continue;
+        }
+        pending.push(PendingDetour {
+            index,
+            row: row.clone(),
+            target_rva,
+            bytes,
+            hook,
+            original,
+        });
     }
 
     let mut groups: BTreeMap<(usize, usize), Vec<PendingDetour>> = BTreeMap::new();
     for one in pending {
-        groups.entry((one.target_rva, one.row.length)).or_default().push(one);
+        groups
+            .entry((one.target_rva, one.row.length))
+            .or_default()
+            .push(one);
     }
     for ((target_rva, _), mut group) in groups {
-        group.sort_by_key(|one| (one.row.chain_order.unwrap_or(i32::MAX), one.row.mod_id.clone(), one.index));
+        group.sort_by_key(|one| {
+            (
+                one.row.chain_order.unwrap_or(i32::MAX),
+                one.row.mod_id.clone(),
+                one.index,
+            )
+        });
         let coherent = if group.len() == 1 {
             group[0].row.chain_order.is_none()
         } else {
             let mut orders = BTreeSet::new();
-            group.iter().all(|one| one.row.chain_order.is_some_and(|order| orders.insert(order)))
+            group.iter().all(|one| {
+                one.row
+                    .chain_order
+                    .is_some_and(|order| orders.insert(order))
+            })
         };
         if !coherent {
             for one in &group {
                 report.patches_refused += 1;
-                log_row(&one.row.mod_id, &one.row.patch_id, "conflict", "incompatible detour chain");
+                log_row(
+                    &one.row.mod_id,
+                    &one.row.patch_id,
+                    "conflict",
+                    "incompatible detour chain",
+                );
             }
             report.conflicts += group.len() as u32;
             continue;
@@ -945,10 +1385,21 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
         let slot: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
         // SAFETY: hash and shape were checked; plugin registration carries the hook ABI.
         let installed = unsafe {
-            detour::detour(base + target_rva, &first.bytes, &first.row.rip_relative, first.hook, slot)
+            detour::detour(
+                base + target_rva,
+                &first.bytes,
+                &first.row.rip_relative,
+                first.hook,
+                slot,
+            )
         };
         match installed {
             Ok(()) => {
+                note_applied_write(
+                    base + target_rva,
+                    first.row.length,
+                    format!("{}:{}", first.row.mod_id, first.row.patch_id),
+                );
                 let trampoline = slot.load(Ordering::Acquire);
                 for (i, one) in group.iter().enumerate() {
                     let next = if i + 1 == group.len() {
@@ -959,42 +1410,38 @@ unsafe fn apply_mod_plan_inner(name: &str, base: usize, size: usize) -> ModPlanR
                     // SAFETY: the ABI entry owns this storage for the process lifetime.
                     unsafe { *one.original = next };
                     report.patches_applied += 1;
-                    log_row(&one.row.mod_id, &one.row.patch_id, "applied", "hash checked");
+                    log_row(
+                        &one.row.mod_id,
+                        &one.row.patch_id,
+                        "applied",
+                        "hash checked",
+                    );
                 }
             }
             Err(_) => {
                 for one in &group {
                     report.patches_refused += 1;
-                    log_row(&one.row.mod_id, &one.row.patch_id, "refused", "trampoline or write failed");
+                    log_row(
+                        &one.row.mod_id,
+                        &one.row.patch_id,
+                        "refused",
+                        "trampoline or write failed",
+                    );
                 }
             }
         }
     }
 
-    let services = HostServices {
-        struct_size: size_of::<HostServices>() as u32,
-        abi_version: 1,
-        image_base: base,
-        image_size: size as u64,
-        log: service_log,
-        setting: service_setting,
-        menu: &MENU_V1,
-    };
-    for (index, module) in modules.into_iter().enumerate() {
-        // SAFETY: export lookup on a module kept loaded for the process.
-        let Some(export) = (unsafe { GetProcAddress(module, c"vikit_mod_init_v1".as_ptr().cast()) }) else {
-            continue;
-        };
-        tracing::info!(index, "v1 mod plan: plugin init");
-        let init: InitExport = unsafe { std::mem::transmute(export) };
-        let mut info = PluginInfo { struct_size: size_of::<PluginInfo>() as u32, abi_version: 1, plugin_version: 0, flags: 0 };
-        // SAFETY: ABI-shaped pointers; the plugin owns its behaviour.
-        let rc = unsafe { init(&services, &mut info) };
-        tracing::info!(index, rc, "v1 mod plan: plugin init returned");
-        if rc != 0 || info.abi_version != 1 {
-            report.patches_refused += 1;
-            tracing::warn!(result = "refused", reason = "plugin initialisation failed", rc, "v1 mod plugin");
-        }
+    let module_handles: Vec<usize> = modules.into_iter().map(|module| module as usize).collect();
+    if DEFER_PLUGIN_INIT.load(Ordering::SeqCst) {
+        *PENDING_PLUGIN_INIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((base, size, module_handles));
+        tracing::info!(
+            "v1 mod plan: plugin initialisation deferred until runtime hooks are installed"
+        );
+    } else {
+        initialise_modules(base, size, &module_handles, &mut report);
     }
     tracing::info!(
         plugins = report.plugins_loaded,
@@ -1035,15 +1482,25 @@ mod tests {
         );
         let plan = parse_plan(&row).unwrap();
         assert_eq!(plan.rows.len(), 1);
-        assert_eq!(plan.settings[&("dev.test".into(), "enabled".into())], "true");
+        assert_eq!(
+            plan.settings[&("dev.test".into(), "enabled".into())],
+            "true"
+        );
     }
 
     #[test]
     fn overlapping_rows_conflict() {
-        let patch = |rva| Row::Patch(PatchRow {
-            mod_id: "m".into(), patch_id: "p".into(), image: "x".into(), locator: Locator::Rva(rva),
-            length: 2, original_sha256: "0".repeat(64), replacement: vec![0; 2],
-        });
+        let patch = |rva| {
+            Row::Patch(PatchRow {
+                mod_id: "m".into(),
+                patch_id: "p".into(),
+                image: "x".into(),
+                locator: Locator::Rva(rva),
+                length: 2,
+                original_sha256: "0".repeat(64),
+                replacement: vec![0; 2],
+            })
+        };
         let rows = vec![patch(0x10), patch(0x11)];
         assert_eq!(conflicting_rows(&rows).len(), 2);
     }
@@ -1088,5 +1545,77 @@ mod tests {
                 larp_core::menu::INVALID_ARGUMENT
             );
         }
+    }
+
+    #[test]
+    fn internal_conflict_is_deterministic_and_range_based() {
+        *INTERNAL_HOOK_SITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = vec![
+            HookSite {
+                name: "z".into(),
+                rva: 0x110,
+                len: 4,
+            },
+            HookSite {
+                name: "a".into(),
+                rva: 0x100,
+                len: 8,
+            },
+        ];
+        assert_eq!(internal_conflict(0x107, 1).unwrap().name, "a");
+        assert_eq!(internal_conflict(0x113, 1).unwrap().name, "z");
+        assert!(internal_conflict(0x118, 1).is_none());
+        INTERNAL_HOOK_SITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    #[test]
+    fn override_registry_normalizes_targets() {
+        clear_data_overrides();
+        publish_data_overrides(&[DataOverride {
+            mod_id: "m".into(),
+            id: "d".into(),
+            target: r"Media\Example.DAT".into(),
+            replacement: PathBuf::from("replacement.dat"),
+        }]);
+        let one = data_override("media/example.dat").unwrap();
+        assert_eq!(one.mod_id, "m");
+        assert!(data_override("./media/example.dat").is_some());
+        clear_data_overrides();
+    }
+
+    #[test]
+    fn invalid_override_targets_are_refused_before_use() {
+        let root = std::env::temp_dir().join(format!("larp-override-row-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let replacement = root.join("replacement.dat");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        let sha = file_hex(&replacement).unwrap();
+        let row = |target: &str| OverrideRow {
+            mod_id: "m".into(),
+            id: "d".into(),
+            target: target.into(),
+            replacement: replacement.clone(),
+            sha256: sha.clone(),
+            size: 11,
+        };
+        let mut report = ModPlanReport::default();
+        verify_overrides(&[row("../escape.dat"), row("media/ok.dat")], &mut report);
+        assert_eq!(report.overrides.len(), 1);
+        assert_eq!(report.overrides[0].target, "media/ok.dat");
+        assert_eq!(report.patches_refused, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn applied_write_conflict_reports_overlap() {
+        clear_applied_write_ranges();
+        note_applied_write(0x1000, 8, "m:p".into());
+        assert_eq!(applied_write_conflict(0x1007, 1).as_deref(), Some("m:p"));
+        assert!(applied_write_conflict(0x1008, 1).is_none());
+        clear_applied_write_ranges();
     }
 }

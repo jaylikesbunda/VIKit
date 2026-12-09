@@ -68,7 +68,11 @@ const SITES: [Site; 6] = [
         new: "448b47046bc0430fb70d02525c0981f9b50000007605b9b50000006690",
     },
     // In the blend (+0x15813A0): mov rax,[rax+rdx*8+8] ; mov eax,[rax+r8*4] -> mov eax,r8d ; nop
-    Site { at: 0x158_13DD, old: "488b44d008428b0480", new: "4489c0660f1f440000" },
+    Site {
+        at: 0x158_13DD,
+        old: "488b44d008428b0480",
+        new: "4489c0660f1f440000",
+    },
     // The previous entry's type (+0x2370F00, whole function): was `entries[(entry - 1) % count]`;
     // now mov eax,[rcx+8] ; movzx ecx,word [type count] ; cmp ecx,181 ; jbe +5 ; mov ecx,181 ;
     // imul edx,ecx,67 ; add eax,edx ; sub eax,67 ; xor edx,edx ; div ecx ; mov eax,edx ;
@@ -79,11 +83,23 @@ const SITES: [Site; 6] = [
         new: "8b41080fb70d26567d0881f9b50000007605b9b50000006bd14301d083e84331d2f7f189d0488d048048c1e004480305f4557d08c3cccccccccccccccccccccccccc",
     },
     // +0x5EAB520: mov r8d,[entry] ; mov rax,[rax+rdx*8+8] ; mov eax,[rax+r8*4] -> mov eax,[entry] ; nop
-    Site { at: 0x5EA_B53A, old: "448b050fb0c904488b44d008428b0480", new: "8b0510b0c904662e0f1f840000000000" },
+    Site {
+        at: 0x5EA_B53A,
+        old: "448b050fb0c904488b44d008428b0480",
+        new: "8b0510b0c904662e0f1f840000000000",
+    },
     // +0x2371ED0: mov rax,[rax+rdx*8+8] ; mov eax,[rax+rcx*4] -> mov eax,ecx ; nop
-    Site { at: 0x237_1EEC, old: "488b44d0088b0488", new: "89c8660f1f440000" },
+    Site {
+        at: 0x237_1EEC,
+        old: "488b44d0088b0488",
+        new: "89c8660f1f440000",
+    },
     // +0x2371F30: mov rax,[rax+rdx*8+8] ; mov ecx,[rax+rcx*4] -> mov ecx,ecx ; nop
-    Site { at: 0x237_1F50, old: "488b44d0088b0c88", new: "89c9660f1f440000" },
+    Site {
+        at: 0x237_1F50,
+        old: "488b44d0088b0c88",
+        new: "89c9660f1f440000",
+    },
 ];
 
 const OFF: usize = 0;
@@ -103,7 +119,9 @@ static LAST_CYCLE: AtomicU64 = AtomicU64::new(u64::MAX);
 static SITES_PLACED: AtomicU64 = AtomicU64::new(0);
 
 fn bytes(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex")).collect()
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect()
 }
 
 /// Whether the image's bytes at `at` are `want` (inside the image's `size`).
@@ -122,18 +140,38 @@ fn global<T: Copy>(at: usize) -> T {
     unsafe { ((BASE.load(Ordering::Relaxed) + at) as *const T).read_volatile() }
 }
 
+/// The byte ranges the classic weather rewrite may touch. They are reported
+/// even when the switch is unset so v1 rows never overlap a site that a user
+/// can enable in the same launch environment.
+pub fn planned_sites() -> Vec<larp_loader::mod_plan::HookSite> {
+    SITES
+        .iter()
+        .map(|site| larp_loader::mod_plan::HookSite {
+            name: format!("weather_fix.{:#x}", site.at),
+            rva: site.at,
+            len: site.old.len() / 2,
+        })
+        .collect()
+}
+
 /// Places `LARP_WEATHER_FIX` (unset, empty, `0` or `off`: nothing at all).
 ///
 /// # Safety
 /// `base` is the mapped title image of `size` bytes and no title code runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
-    let mode = match std::env::var("LARP_WEATHER_FIX").ok().as_deref().map(str::trim) {
+    let mode = match std::env::var("LARP_WEATHER_FIX")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
         None | Some("") | Some("0") => return,
         Some(m) if m.eq_ignore_ascii_case("off") => return,
         Some(m) if m.eq_ignore_ascii_case("report") => REPORT,
         Some(m) if m.eq_ignore_ascii_case("classic") => CLASSIC,
         Some(other) => {
-            tracing::warn!("weather fix (LARP_WEATHER_FIX={other}): not off, report or classic; nothing placed");
+            tracing::warn!(
+                "weather fix (LARP_WEATHER_FIX={other}): not off, report or classic; nothing placed"
+            );
             return;
         }
     };
@@ -149,7 +187,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     }
     if mode == CLASSIC {
         // All or nothing: the sites only work together.
-        if let Some(site) = SITES.iter().find(|s| !matches(base, size, s.at, &bytes(s.old))) {
+        if let Some(site) = SITES
+            .iter()
+            .find(|s| !matches(base, size, s.at, &bytes(s.old)))
+        {
             let text = format!(
                 "weather fix (LARP_WEATHER_FIX=classic): refused: the bytes at title+{:#x} are not the expected ones; \
                  nothing placed",
@@ -162,12 +203,16 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         for site in &SITES {
             // SAFETY: whole instructions of the known image, all compared above, replaced by code
             // of the same length (see the module's notes); no title code runs yet.
-            if let Err(e) = unsafe { larp_loader::patch(base + site.at, &bytes(site.old), &bytes(site.new)) } {
+            if let Err(e) =
+                unsafe { larp_loader::patch(base + site.at, &bytes(site.old), &bytes(site.new)) }
+            {
                 // Cannot happen after the compare above but for a protection failure; the sites
                 // placed so far are put back so that none stands alone.
                 for done in SITES.iter().take_while(|s| s.at != site.at) {
                     // SAFETY: as above, our own bytes put back.
-                    let _ = unsafe { larp_loader::patch(base + done.at, &bytes(done.new), &bytes(done.old)) };
+                    let _ = unsafe {
+                        larp_loader::patch(base + done.at, &bytes(done.new), &bytes(done.old))
+                    };
                 }
                 tracing::error!(
                     "weather fix (LARP_WEATHER_FIX=classic): title+{:#x} not patched: {e}; every site put back, \
@@ -181,7 +226,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     }
     BASE.store(base, Ordering::Relaxed);
     MODE.store(mode, Ordering::Relaxed);
-    let started = std::thread::Builder::new().name("larp-weather".into()).spawn(sample).is_ok();
+    let started = std::thread::Builder::new()
+        .name("larp-weather".into())
+        .spawn(sample)
+        .is_ok();
     let text = format!(
         "weather fix (LARP_WEATHER_FIX={name}): {}; sampler {} (one look a second at the weather state; a `weather \
          fix` line at each change, a summary at exit)",
@@ -219,7 +267,9 @@ fn sample() {
         let before = LAST_CYCLE.swap(pair, Ordering::Relaxed);
         if before != u64::MAX && before != pair {
             CYCLE_CHANGES.fetch_add(1, Ordering::Relaxed);
-            tracing::info!("weather fix: the title chose another weather cycle: set {set}, cycle {cycle}");
+            tracing::info!(
+                "weather fix: the title chose another weather cycle: set {set}, cycle {cycle}"
+            );
         }
         let last = LAST_ENTRY.swap(entry, Ordering::Relaxed);
         if last == u32::MAX || last == entry {
@@ -241,7 +291,10 @@ pub fn exit_summary() {
     if mode == OFF {
         return;
     }
-    let distinct: u32 = SEEN.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
+    let distinct: u32 = SEEN
+        .iter()
+        .map(|w| w.load(Ordering::Relaxed).count_ones())
+        .sum();
     let text = format!(
         "weather fix (LARP_WEATHER_FIX={}): at exit: {} looks; weather entry changes seen {}; distinct entries seen \
          {distinct}; set/cycle changes seen with them {}; sites placed {}; last entry {}",
@@ -298,7 +351,11 @@ mod tests {
     fn other_bytes_are_left_alone() {
         let image = vec![0xccu8; 0x600_0000];
         let base = image.as_ptr() as usize;
-        assert!(SITES.iter().all(|s| !matches(base, image.len(), s.at, &bytes(s.old))));
+        assert!(
+            SITES
+                .iter()
+                .all(|s| !matches(base, image.len(), s.at, &bytes(s.old)))
+        );
         assert!(!matches(base, 16, SITES[0].at, &bytes(SITES[0].old)));
     }
 }
