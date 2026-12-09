@@ -587,6 +587,6 @@ mod tests {
             Some(5309313)
         );
         assert_eq!(parse_sgdb_id("5309313"), Some(5309313));
-        assert_eq!(parse_sgdb_id("Grand Theft Auto VI"), None);
+        assert_eq!(parse_sgdb_id("Example Auto VI"), None);
     }
 }

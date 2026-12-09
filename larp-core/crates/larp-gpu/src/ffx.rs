@@ -535,8 +535,8 @@ mod tests {
     #[test]
     fn normalize_folder_converts_forward_slashes_and_trims() {
         assert_eq!(
-            normalize_folder(" C:/Users/deki/AppData/Local/VIKitLauncher/fidelityfx/v2.3.0/ "),
-            r"C:\Users\deki\AppData\Local\VIKitLauncher\fidelityfx\v2.3.0"
+            normalize_folder(" X:/Apps/VIKitLauncher/fidelityfx/v2.3.0/ "),
+            r"X:\Apps\VIKitLauncher\fidelityfx\v2.3.0"
         );
         assert_eq!(normalize_folder(r"D:\ffx\\"), r"D:\ffx");
     }
