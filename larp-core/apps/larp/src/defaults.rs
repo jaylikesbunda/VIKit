@@ -27,9 +27,6 @@
 /// (`BORDERLESS`, `NO_VIGNETTE`), tooling (`DRIVE_*`, `MOUSE_CAPTURE`) and
 /// report-only switches. Names without the `LARP_` prefix.
 const DEFAULTS: &[(&str, &str)] = &[
-    // `F16_SM62` is intentionally opt-in (not defaulted): native SM6.2 half
-    // ALU uses non-bit-exact rounding/denormals/NaNs that temporal denoisers
-    // are sensitive to, while bit-exact `F16_NATIVE=1` stays on below.
     ("COPY_SLABS", "1"),
     ("HEAP_AHEAD", "1"),
     ("BUFFER_AHEAD", "1"),
@@ -43,6 +40,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("RT_BUILD_QUEUE", "compute"),
     ("RT_STRUCT_CACHE", "1"),
     ("F16_NATIVE", "1"),
+    ("F16_SM62", "1"),
+    ("AUTO_ALIKE", "1"),
+    ("FAST_LEGACY_MUL", "1"),
     ("SWEEP", "1"),
     ("TEX_SPARES", "1"),
     ("TEX_MAKE", "ahead"),

@@ -14,7 +14,15 @@
 use anyhow::Result;
 
 pub fn run(jobs: Option<usize>, used: bool) -> Result<()> {
-    for name in ["LARP_INTERP_HIGH_HALF", "LARP_MESH_EXACT", "LARP_F16_NATIVE", "LARP_F16_SM62", "LARP_MESH_EDGE_FLAGS"] {
+    for name in [
+        "LARP_INTERP_HIGH_HALF",
+        "LARP_MESH_EXACT",
+        "LARP_F16_NATIVE",
+        "LARP_F16_SM62",
+        "LARP_AUTO_ALIKE",
+        "LARP_FAST_LEGACY_MUL",
+        "LARP_MESH_EDGE_FLAGS",
+    ] {
         if std::env::var_os(name).is_none() {
             // SAFETY: this command has not started pipeline workers.
             unsafe { std::env::set_var(name, "1") };
