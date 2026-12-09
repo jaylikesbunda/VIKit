@@ -1032,6 +1032,19 @@ fn build_larp_environment(
     if settings.debug_layer {
         env.insert("LARP_D3D12_DEBUG".into(), "1".into());
     }
+    // Ray tracing on the larp runtime is the title's own ray-traced effects:
+    // there is no alternate tracer to choose, so the modes collapse to a
+    // switch. Off forces every ray-traced shadow field down (quality 0, the
+    // booleans off); any of the on modes leaves the console profile's
+    // values to stand. The fields are the runtime's untested page: the
+    // values reach the title's settings either way, but whether a quality
+    // of 0 fully disables an effect is for the user to confirm in game.
+    if game.ray_tracing_override.unwrap_or(settings.ray_tracing) == RayTracingMode::Off {
+        env.insert("LARP_RT_DIRECTIONAL_SHADOWS".into(), "0".into());
+        env.insert("LARP_RT_LOCAL_SHADOWS".into(), "0".into());
+        env.insert("LARP_RT_LOD_SHADOWS".into(), "off".into());
+        env.insert("LARP_RT_DYNAMIC_SHADOWS".into(), "off".into());
+    }
     if settings.perf_capture {
         let dir = crate::config::diagnostics_dir();
         match std::fs::create_dir_all(&dir) {
@@ -2014,6 +2027,40 @@ mod tests {
         // exist yet).
         let again = larp_plan(&settings, &game(), &nvidia());
         assert_eq!(plan.env["LARP_BENCH_CSV"], again.env["LARP_BENCH_CSV"]);
+    }
+
+    #[test]
+    fn larp_ray_tracing_off_forces_the_shadow_fields_down() {
+        let settings = GlobalSettings {
+            ray_tracing: crate::config::RayTracingMode::Off,
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        assert_eq!(plan.env["LARP_RT_DIRECTIONAL_SHADOWS"], "0");
+        assert_eq!(plan.env["LARP_RT_LOCAL_SHADOWS"], "0");
+        assert_eq!(plan.env["LARP_RT_LOD_SHADOWS"], "off");
+        assert_eq!(plan.env["LARP_RT_DYNAMIC_SHADOWS"], "off");
+
+        // Any of the on modes leaves the console profile's values to stand.
+        let settings = GlobalSettings {
+            ray_tracing: crate::config::RayTracingMode::RtTrace,
+            ..GlobalSettings::default()
+        };
+        let plan = larp_plan(&settings, &game(), &nvidia());
+        assert!(!plan.env.contains_key("LARP_RT_DIRECTIONAL_SHADOWS"));
+
+        // A game override wins over the global setting.
+        let mut on = game();
+        on.ray_tracing_override = Some(crate::config::RayTracingMode::RtTrace);
+        let plan = larp_plan(
+            &GlobalSettings {
+                ray_tracing: crate::config::RayTracingMode::Off,
+                ..GlobalSettings::default()
+            },
+            &on,
+            &nvidia(),
+        );
+        assert!(!plan.env.contains_key("LARP_RT_DIRECTIONAL_SHADOWS"));
     }
 
     #[test]
