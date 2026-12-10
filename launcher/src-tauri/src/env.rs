@@ -1014,7 +1014,7 @@ fn build_larp_environment(
     if !d3d12_ok {
         warnings.push(
             "D3D12\\D3D12Core.dll is not beside the runtime; larp's host device needs the Agility \
-             SDK 1.620 runtime there"
+             SDK 1.621 runtime there"
                 .into(),
         );
     }

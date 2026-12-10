@@ -24,7 +24,7 @@ const EMBEDDED_LARP: &[u8] = include_bytes!(env!("VIKIT_EMBED_LARP_PATH"));
 #[cfg(vikit_embedded_larp)]
 const EMBEDDED_LARP_HASH: &str = env!("VIKIT_EMBED_LARP_HASH");
 
-/// The Agility SDK 620 runtime (`D3D12Core.dll`) `larp` loads from
+/// The Agility SDK 621 runtime (`D3D12Core.dll`) `larp` loads from
 /// `D3D12\` beside its executable.
 #[cfg(vikit_embedded_d3d12_core)]
 const EMBEDDED_D3D12_CORE: &[u8] = include_bytes!(env!("VIKIT_EMBED_D3D12_CORE_PATH"));

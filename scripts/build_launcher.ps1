@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $Larp) { $Larp = Join-Path $root "larp-core\target\release\larp.exe" }
 if (-not $Dxc) { throw "set VIKIT_DXC or pass -Dxc (pinned dxc.exe)" }
-if (-not $D3d12Core) { throw "set VIKIT_D3D12_CORE or pass -D3d12Core (Agility 1.620.2 x64 D3D12Core.dll)" }
+if (-not $D3d12Core) { throw "set VIKIT_D3D12_CORE or pass -D3d12Core (Agility 1.621.0 x64 D3D12Core.dll)" }
 if (-not $Sdl3) { throw "set VIKIT_SDL3 or pass -Sdl3 (SDL 3.4.22 x64 SDL3.dll)" }
 if (-not (Test-Path $Larp)) { throw "larp.exe not found: $Larp (cargo build -p larp --release --locked)" }
 
