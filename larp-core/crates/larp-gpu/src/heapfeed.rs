@@ -305,6 +305,8 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The card GPU virtual address of the fed heap buffer once made (0 before).
+static FED_GPU: AtomicU64 = AtomicU64::new(0);
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -597,6 +599,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         let _ = FED.set(shadow.clone());
+        FED_GPU.store(shadow.gpu(start as u64), Ordering::Release);
         MAPPED.store(data as usize, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
@@ -647,6 +650,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        FED_GPU.store(shadow.gpu(start as u64), Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
@@ -669,6 +673,19 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// `(start, len, gpu_va)` of the fed heap once its card buffer is made.
+/// Enables lock-free GPU VA arithmetic for 256-byte-aligned table CBVs.
+#[inline]
+pub(crate) fn range_and_gpu() -> Option<(u64, u64, u64)> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Relaxed);
+    let gpu = FED_GPU.load(Ordering::Relaxed);
+    (gpu != 0 && end > start).then_some((start, end - start, gpu))
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is

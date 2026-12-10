@@ -13537,6 +13537,7 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
+        crate::draw::table_cbvs_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::lane::line(frames);

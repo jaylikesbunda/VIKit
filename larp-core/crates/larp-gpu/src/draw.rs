@@ -438,6 +438,12 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Host list ID on which the fed heap copy is already held by `bind`.
+    fed_held_list: u64,
+    /// Per-list cache of scratch fills for unaligned root/table CBVs.
+    root_fills: RootFillCache,
+    /// Per-list cache of aligned root/table CBV GPU addresses.
+    root_view_cache: RootViewCache,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -542,6 +548,105 @@ struct Memo {
     /// The count of changes and the frame the answers were given at.
     seq: u64,
     frame: u64,
+}
+
+/// Small per-list cache of scratch fills for unaligned root/table CBVs
+/// (`root_view`): avoids copying the same unaligned CBV into list scratch on
+/// every dispatch within the same recording.
+#[derive(Default)]
+struct RootFillCache {
+    key: (u64, u64),
+    entries: Vec<(u64, u64, u64)>,
+}
+
+impl RootFillCache {
+    fn clear(&mut self) {
+        self.key = (0, 0);
+        self.entries.clear();
+    }
+
+    fn get(&mut self, key: (u64, u64), address: u64, len: u64) -> Option<u64> {
+        if self.key != key {
+            self.key = key;
+            self.entries.clear();
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|&&(a, l, _)| a == address && l == len)
+            .map(|&(_, _, gpu)| gpu)
+    }
+
+    fn insert(&mut self, key: (u64, u64), address: u64, len: u64, gpu: u64) {
+        if self.key != key {
+            self.key = key;
+            self.entries.clear();
+        }
+        if self.entries.len() >= 64 {
+            self.entries.remove(0);
+        }
+        self.entries.push((address, len, gpu));
+    }
+}
+
+/// Small per-list cache of aligned root/table CBV resolutions in `root_view`:
+/// avoids repeating `memo.find` + `shadow.refresh` for the same CBV within a
+/// command list when neither the shadow map nor list refresh epoch changed.
+#[derive(Default)]
+struct RootViewCache {
+    epoch: ((u64, u64), u64, u64, u64),
+    entries: Vec<(u64, u64, u64)>,
+}
+
+impl RootViewCache {
+    fn clear(&mut self) {
+        self.epoch = ((0, 0), 0, 0, 0);
+        self.entries.clear();
+    }
+
+    fn get(&mut self, epoch: ((u64, u64), u64, u64, u64), address: u64, size: u64) -> Option<u64> {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.entries.clear();
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|&&(a, s, _)| a == address && s == size)
+            .map(|&(_, _, gpu)| gpu)
+    }
+
+    fn insert(&mut self, epoch: ((u64, u64), u64, u64, u64), address: u64, size: u64, gpu: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.entries.clear();
+        }
+        if self.entries.len() >= 64 {
+            self.entries.remove(0);
+        }
+        self.entries.push((address, size, gpu));
+    }
+}
+
+/// Per-frame telemetry for promoted compute table CBVs (`TABLE_CBVS`/`VIEW_CBVS`):
+/// `[bound, fed_fast, cache_hit, card_copied, scratch_fills, scratch_bytes, missing]`.
+static TABLE_CBV_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+pub(crate) fn table_cbvs_line(frames: f64) {
+    let s = TABLE_CBV_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if s[0] == 0 && s[6] == 0 {
+        return;
+    }
+    tracing::info!(
+        "table CBVs per frame: bound {:.0} (fed_fast {:.0}, cache_hit {:.0}, card_copied {:.1}, scratch_fills {:.1} {:.2} MB, missing {:.1})",
+        s[0] as f64 / frames,
+        s[1] as f64 / frames,
+        s[2] as f64 / frames,
+        s[3] as f64 / frames,
+        s[4] as f64 / frames,
+        s[5] as f64 / 1e6 / frames,
+        s[6] as f64 / frames,
+    );
 }
 
 impl Memo {
@@ -1755,19 +1860,41 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(
+    list: &HostList,
+    memo: &mut Memo,
+    root_fills: &mut RootFillCache,
+    root_view_cache: &mut RootViewCache,
+    address: u64,
+    size: u64,
+    promoted: bool,
+) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
+    let rv_epoch = (
+        list.refresh_key(),
+        crate::descriptor::stage::seq(),
+        crate::frame::current(),
+        crate::bufobj::opened(),
+    );
+    if let Some(gpu) = root_view_cache.get(rv_epoch, address, size) {
+        if promoted {
+            TABLE_CBV_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        return Some(gpu);
+    }
     let shadow = memo.find(address, 1, Asker::RootCbv)?;
-    let len = shadow.left(address).min(1 << 16);
+    let left = shadow.left(address).min(1 << 16);
+    let len = if size != 0 { size.min(left) } else { left };
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len, ask);
+        root_view_cache.insert(rv_epoch, address, size, gpu);
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
@@ -1776,12 +1903,32 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            if promoted {
+                TABLE_CBV_STATS[3].fetch_add(1, Ordering::Relaxed);
+            }
             return Some(gpu);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
+    let cacheable = !crate::pieces::holds(address, 1);
+    let fill_key = list.refresh_key();
+    if cacheable
+        && let Some(gpu) = root_fills.get(fill_key, address, len)
+    {
+        if promoted {
+            TABLE_CBV_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        return Some(gpu);
+    }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    if promoted {
+        TABLE_CBV_STATS[4].fetch_add(1, Ordering::Relaxed);
+        TABLE_CBV_STATS[5].fetch_add(len, Ordering::Relaxed);
+    }
+    if cacheable {
+        root_fills.insert(fill_key, address, len, gpu);
+    }
     Some(gpu)
 }
 
@@ -2123,6 +2270,9 @@ impl State {
             part,
             scratch,
             memo,
+            fed_held_list,
+            root_fills,
+            root_view_cache,
             input_vertex,
             input_index,
             host_ia_list,
@@ -2191,6 +2341,9 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        *fed_held_list = 0;
+        root_fills.clear();
+        root_view_cache.clear();
         *input_vertex = None;
         *input_index = None;
         *host_ia_list = 0;
@@ -3370,7 +3523,8 @@ impl State {
                         }
                         continue;
                     }
-                    let (address, size) = if !srv && slot >= 0x80 {
+                    let promoted = !srv && slot >= 0x80;
+                    let (address, size) = if promoted {
                         // A compute table's constant/buffer view promoted to a
                         // root CBV (`LARP_SHADER_TABLE_CBVS` / `LARP_SHADER_VIEW_CBVS`).
                         let found = stage.table_cbvs.iter().find(|t| t.0 == slot).and_then(|&(_, table_slot, entry)| {
@@ -3389,6 +3543,7 @@ impl State {
                             }
                         });
                         let Some(found) = found else {
+                            TABLE_CBV_STATS[6].fetch_add(1, Ordering::Relaxed);
                             once!(slot, "table constants: a program reads a view as a root constant buffer where its table has none");
                             if let Some(zeros) = crate::shadow::zeros() {
                                 // SAFETY: open list; zeros buffer lives for the run.
@@ -3396,6 +3551,7 @@ impl State {
                             }
                             continue;
                         };
+                        TABLE_CBV_STATS[0].fetch_add(1, Ordering::Relaxed);
                         found
                     } else {
                         let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -3420,13 +3576,45 @@ impl State {
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                         continue;
                     }
+                    // Fast lock-free path for promoted table CBVs in the fed heap
+                    // (Velox `430ecc1`): resolves aligned GPU VA directly without
+                    // `memo.find` or `shadow.refresh`.
+                    if promoted
+                        && self.upload_blocks.is_empty()
+                        && !crate::shadow::in_null_page(address)
+                        && let Some((fed_start, fed_len, fed_gpu)) = crate::heapfeed::range_and_gpu()
+                    {
+                        let off = address.wrapping_sub(fed_start);
+                        if off < fed_len && ((fed_gpu + off) & 255) == 0 {
+                            if self.fed_held_list != list.id() {
+                                if let Some(fed) = crate::heapfeed::copy_holding(address, 1) {
+                                    list.hold_copy(fed);
+                                    self.fed_held_list = list.id();
+                                }
+                            }
+                            TABLE_CBV_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            // SAFETY: open list; fed heap buffer is held on `list`.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, fed_gpu + off) };
+                            continue;
+                        }
+                    }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let Some(gpu) = block.or_else(|| {
+                        root_view(
+                            list,
+                            &mut self.memo,
+                            &mut self.root_fills,
+                            &mut self.root_view_cache,
+                            address,
+                            size,
+                            promoted,
+                        )
+                    }) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
