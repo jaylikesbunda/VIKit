@@ -237,6 +237,10 @@ struct Queue {
     fence: ID3D12Fence,
     /// The newest value signalled (under the lock: launches are made one at a time).
     value: Mutex<u64>,
+    /// Highest build fence value each consuming queue (by raw COM pointer) has already
+    /// queued a `Wait` for (or observed completed), so repeated trace boundaries with no
+    /// intervening build launch skip redundant `ID3D12CommandQueue::Wait` calls.
+    waited: Mutex<std::collections::HashMap<usize, u64>>,
     stamps: Option<Stamps>,
 }
 
@@ -289,7 +293,13 @@ fn queue() -> Option<&'static Queue> {
                         stamps = stamps.is_some(),
                         "LARP_RT_BUILD_QUEUE=compute: the layer's compute queue for structure builds is made"
                     );
-                    Some(Queue { queue, fence, value: Mutex::new(0), stamps })
+                    Some(Queue {
+                        queue,
+                        fence,
+                        value: Mutex::new(0),
+                        waited: Mutex::new(std::collections::HashMap::new()),
+                        stamps,
+                    })
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: no compute queue; the builds stay");
@@ -466,13 +476,23 @@ pub(crate) fn boundary(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, mark: Op
         }
         let value = *q.value.lock().unwrap_or_else(|e| e.into_inner());
         if value > 0 {
-            // SAFETY: our queue and fence; the value is signalled on the compute queue by a
-            // launch already sent.
-            match unsafe { queue.Wait(&q.fence, value) } {
-                Ok(()) => add(N_WAITS, 1),
-                Err(e) => {
-                    guard(TRACE_EARLY);
-                    tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE: a wait for the structure builds was not placed");
+            let queue_key = queue.as_raw() as usize;
+            let mut waited = q.waited.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = waited.entry(queue_key).or_insert(0);
+            if value > *prev {
+                *prev = value;
+                // SAFETY: plain fence query; if the build queue already finished `value`,
+                // no cross-queue GPU wait is needed.
+                if unsafe { q.fence.GetCompletedValue() } < value {
+                    // SAFETY: our queue and fence; the value is signalled on the compute queue by a
+                    // launch already sent.
+                    match unsafe { queue.Wait(&q.fence, value) } {
+                        Ok(()) => add(N_WAITS, 1),
+                        Err(e) => {
+                            guard(TRACE_EARLY);
+                            tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE: a wait for the structure builds was not placed");
+                        }
+                    }
                 }
             }
         }

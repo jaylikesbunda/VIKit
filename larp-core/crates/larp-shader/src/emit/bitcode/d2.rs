@@ -781,20 +781,66 @@ impl Module {
         let mut removed = vec![false; self.insts.len()];
         let mut changed = false;
 
+        // Forward-union reachability over the CFG: whether any UAV write (or
+        // atomic/ROV) or LDS write can execute on ANY path from entry before
+        // reaching each block/instruction. Loop back-edges propagate writes
+        // back into loop headers, so any barrier inside a loop that writes
+        // UAVs keeps its UAV fence, while barriers in pure-LDS loops before
+        // exit-only UAV stores safely drop `BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP`.
+        let n_blocks = self.blocks.len();
+        let mut uav_in = vec![false; n_blocks];
+        let mut uav_out = vec![false; n_blocks];
+        let mut lds_in = vec![false; n_blocks];
+        let mut lds_out = vec![false; n_blocks];
+        for _ in 0..32 {
+            let mut df_changed = false;
+            for &b in &tree.order {
+                let new_uav_in = tree.preds[b].iter().any(|&p| uav_out[p]);
+                let new_lds_in = tree.preds[b].iter().any(|&p| lds_out[p]);
+                let mut cur_uav = new_uav_in;
+                let mut cur_lds = new_lds_in;
+                for &i in &self.blocks[b].body {
+                    let eff = self.inst_mem_effect(i, &effects);
+                    cur_uav |= eff.uav_write || eff.atomic || eff.rov;
+                    cur_lds |= eff.lds_write;
+                }
+                if new_uav_in != uav_in[b]
+                    || cur_uav != uav_out[b]
+                    || new_lds_in != lds_in[b]
+                    || cur_lds != lds_out[b]
+                {
+                    uav_in[b] = new_uav_in;
+                    uav_out[b] = cur_uav;
+                    lds_in[b] = new_lds_in;
+                    lds_out[b] = cur_lds;
+                    df_changed = true;
+                }
+            }
+            if !df_changed {
+                break;
+            }
+        }
+
         // Step 1: Classify individual barriers by resource-class necessity and
         // single-wave lockstep guarantee.
         for &b in &tree.order {
             let body = self.blocks[b].body.clone();
+            let mut cur_uav = uav_in[b];
+            let mut cur_lds = lds_in[b];
             for i in body {
                 let Some(mut mode) = self.barrier_mode(i) else {
+                    let eff = self.inst_mem_effect(i, &effects);
+                    cur_uav |= eff.uav_write || eff.atomic || eff.rov;
+                    cur_lds |= eff.lds_write;
                     continue;
                 };
                 let orig = mode;
-                // Strip fence bits for resource classes proven never written in this shader.
-                if !summary.has_lds_write {
+                // Strip fence bits for resource classes proven never written
+                // on any path reaching this barrier.
+                if !summary.has_lds_write || !cur_lds {
                     mode &= !BARRIER_TGSM;
                 }
-                if !summary.has_uav_write && !summary.has_rovs {
+                if (!summary.has_uav_write || !cur_uav) && !summary.has_rovs {
                     mode &= !(BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP);
                 }
                 // A pure compute shader with zero LDS writes, zero UAV writes, zero
@@ -2207,7 +2253,9 @@ impl Module {
             func: u32,
             handle: V,
             base: Option<V>,
+            shift: Option<V>,
             offset: u32,
+            clamped: bool,
             pos: usize,
         }
 
@@ -2220,25 +2268,34 @@ impl Module {
                          repl_extract: &mut HashMap<u32, (V, u32)>,
                          removed_loads: &mut HashSet<u32>,
                          changed: &mut bool| {
-                // Group by (func, handle, base).
+                // Group by (func, handle, base, shift, clamped).
                 let mut used = vec![false; seg.len()];
                 for idx in 0..seg.len() {
                     if used[idx] {
                         continue;
                     }
                     let first = seg[idx].clone();
-                    // Check alignment and 16-byte window non-wrapping guarantee:
-                    // - Constant offset (`base == None`): non-wrapping if `off + 12 <= u32::MAX`
-                    // - Dynamic base (`base == Some(bv)`): only merge within the same 16-byte
-                    //   aligned window when `bv` is proven 16-byte aligned (e.g. `shl(_, >= 4)`
-                    //   or `and(_, !15)`), ensuring zero wraparound across 16-byte boundaries.
-                    let max_n: usize = match first.base {
-                        None if first.offset <= 0x7fff_ffb0 => 4,
-                        Some(bv) if m.is_16byte_aligned(bv, 0) && first.offset.is_multiple_of(4) => {
-                            let rem = 16 - (first.offset % 16);
-                            (rem / 4) as usize
+                    // Check alignment and non-wrapping guarantee:
+                    // - Clamped (`UMin(..., 0x7fff_ffc0)`): `off_0 <= 0x7fff_ffc0`, so
+                    //   `off_0 + 12 <= 0x7fff_ffcc < 0x8000_0000` (cannot wrap u32) and
+                    //   `rawBufferLoad(..., align=4)` accepts any 4-byte-aligned offset.
+                    // - Unclamped constant offset (`base == None, shift == None`):
+                    //   non-wrapping if `off + 12 <= 0x7fff_ffbc`.
+                    // - Unclamped dynamic base (`shift == None`): only merge within the
+                    //   same 16-byte aligned window when `bv` is proven 16-byte aligned.
+                    let max_n: usize = if first.clamped && first.offset.is_multiple_of(4) {
+                        4
+                    } else if first.shift.is_none() {
+                        match first.base {
+                            None if first.offset <= 0x7fff_ffb0 => 4,
+                            Some(bv) if m.is_16byte_aligned(bv, 0) && first.offset.is_multiple_of(4) => {
+                                let rem = 16 - (first.offset % 16);
+                                (rem / 4) as usize
+                            }
+                            _ => 1,
                         }
-                        _ => 1,
+                    } else {
+                        1
                     };
                     if max_n < 2 {
                         continue;
@@ -2253,6 +2310,8 @@ impl Module {
                                 && seg[j].func == first.func
                                 && seg[j].handle == first.handle
                                 && seg[j].base == first.base
+                                && seg[j].shift == first.shift
+                                && seg[j].clamped == first.clamped
                                 && seg[j].offset == want_off
                                 && seg[j].pos > seg[idx].pos
                         });
@@ -2304,13 +2363,15 @@ impl Module {
                         && self.int_k(args[5]).is_some_and(|(_, k)| k == 4)
                     {
                         let off_v = args[2];
-                        let (base, offset) = self.decompose_byte_offset(off_v);
+                        let (base, shift, offset, clamped) = self.decompose_byte_offset(off_v);
                         segment.push(ScalarLoad {
                             inst: i,
                             func: *f,
                             handle: args[1],
                             base,
+                            shift,
                             offset,
+                            clamped,
                             pos,
                         });
                     }
@@ -2367,8 +2428,10 @@ impl Module {
         changed
     }
 
-    fn decompose_byte_offset(&self, mut v: V) -> (Option<V>, u32) {
-        // Peel `UMin(off, 0x7fff_ffc0)` clamp that `Shader::op` adds to every raw buffer offset.
+    fn decompose_byte_offset(&self, mut v: V) -> (Option<V>, Option<V>, u32, bool) {
+        let mut clamped = false;
+        let mut shift = None;
+        // 1. Peel `UMin(off, 0x7fff_ffc0)` clamp that `Shader::op` adds to every raw buffer offset.
         if let V::Inst(i) = v
             && let Op::Call(f, args) = &self.insts[i as usize].op
             && self.dx_name(*f) == "binary.i32"
@@ -2376,22 +2439,86 @@ impl Module {
             && args.len() == 3
             && self.int_k(args[2]).is_some_and(|(_, k)| k == 0x7fff_ffc0)
         {
+            clamped = true;
             v = args[1];
         }
-        if let Some((_, k)) = self.int_k(v) {
-            return (None, k as u32);
-        }
+        // 2. Peel overflow-guarded view-shift add:
+        //    `sum = add(addr, s); ovf = icmp ult(sum, s); select(ovf, addr, sum)`
         if let V::Inst(i) = v
-            && let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+            && let Op::Select(V::Inst(ci), a_orig, V::Inst(sum_i)) = self.insts[i as usize].op
+            && let Op::Bin(Bin::Add, x, y) = self.insts[sum_i as usize].op
+            && let Op::Cmp(pred::IULT, V::Inst(sum_c), rhs) = self.insts[ci as usize].op
+            && sum_c == sum_i
         {
-            if let Some((_, k)) = self.int_k(b) {
-                return (Some(a), k as u32);
-            }
-            if let Some((_, k)) = self.int_k(a) {
-                return (Some(b), k as u32);
+            let matched_shift = if x == a_orig && (rhs == y || rhs == a_orig) {
+                Some(y)
+            } else if y == a_orig && (rhs == x || rhs == a_orig) {
+                Some(x)
+            } else {
+                None
+            };
+            if let Some(s) = matched_shift {
+                shift = Some(s);
+                v = a_orig;
             }
         }
-        (Some(v), 0)
+        // 3. Peel small positive constant offsets (`add(base, k)` or `or(aligned_base, k)`).
+        let mut offset = 0u32;
+        for _ in 0..4 {
+            if let Some((_, k)) = self.int_k(v) {
+                if k <= 0x1000_0000
+                    && let Some(total) = offset.checked_add(k as u32)
+                {
+                    return (None, shift, total, clamped);
+                }
+                break;
+            }
+            let V::Inst(i) = v else { break };
+            match self.insts[i as usize].op {
+                Op::Bin(Bin::Add, a, b) => {
+                    if let Some((_, k)) = self.int_k(b)
+                        && k <= 0x1000_0000
+                        && let Some(total) = offset.checked_add(k as u32)
+                    {
+                        offset = total;
+                        v = a;
+                        continue;
+                    }
+                    if let Some((_, k)) = self.int_k(a)
+                        && k <= 0x1000_0000
+                        && let Some(total) = offset.checked_add(k as u32)
+                    {
+                        offset = total;
+                        v = b;
+                        continue;
+                    }
+                    break;
+                }
+                Op::Bin(Bin::Or, a, b) => {
+                    if let Some((_, k)) = self.int_k(b)
+                        && k < 16
+                        && self.is_16byte_aligned(a, 0)
+                        && let Some(total) = offset.checked_add(k as u32)
+                    {
+                        offset = total;
+                        v = a;
+                        continue;
+                    }
+                    if let Some((_, k)) = self.int_k(a)
+                        && k < 16
+                        && self.is_16byte_aligned(b, 0)
+                        && let Some(total) = offset.checked_add(k as u32)
+                    {
+                        offset = total;
+                        v = b;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        (Some(v), shift, offset, clamped)
     }
 
     fn is_16byte_aligned(&self, v: V, depth: u8) -> bool {
@@ -3230,6 +3357,128 @@ mod tests {
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if m.dx_name(f) == "rawBufferLoad.f32"))
             .count();
         assert_eq!(entry_loads, 0, "t253 load sunk out of the fast path");
+        m.write();
+    }
+
+    #[test]
+    fn d2_1_strips_uav_fence_on_barrier_before_exit_only_uav_store() {
+        let (mut m, entry) = base_module();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i8p = m.ptr(i8t);
+        let voidt = m.void();
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bar_ty = m.func_ty(voidt, vec![i32t, i32t]);
+        m.ptr(bar_ty);
+        let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(ann_ty);
+        let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let st_ty = m.func_ty(voidt, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(st_ty);
+        let st_fn = m.function("dx.op.rawBufferStore.i32", st_ty, None, false);
+
+        let arr = m.array(4, i32t);
+        let lds = m.global("lds", arr, 3);
+        let (zero, four, k11, k80, k140, k216) = (
+            m.i32(0),
+            m.i32(4),
+            m.i32(11),
+            m.i32(80),
+            m.i32(140),
+            m.i32(216),
+        );
+        let (k_uav_kind, mask1, undef_h, undef_i) = (
+            m.i32(0x100b),
+            m.i8(1),
+            m.undef(handle_ty),
+            m.undef(i32t),
+        );
+        let p0 = m.element(entry, lds, zero);
+        m.store(entry, p0, zero);
+        let bar = m.call(entry, bar_fn, vec![k80, k11]);
+        let _ld = m.load(entry, p0);
+        // Exit-only UAV store AFTER the barrier.
+        let props = m.aggregate(props_ty, &[k_uav_kind, zero]);
+        let h = m.call(entry, ann_fn, vec![k216, undef_h, props]);
+        m.call(entry, st_fn, vec![k140, h, zero, undef_i, zero, undef_i, undef_i, undef_i, mask1, four]);
+        m.terminate(entry, Term::Ret);
+
+        let ctx = compute_ctx([256, 1, 1], Some(32), 32);
+        assert!(m.pass_barrier(&ctx));
+        let V::Inst(bi) = bar else { unreachable!() };
+        assert_eq!(m.barrier_mode(bi), Some(BARRIER_SYNC | BARRIER_TGSM));
+        m.write();
+    }
+
+    #[test]
+    fn d2_4_merges_shifted_clamped_scalar_srv_loads() {
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let i8p = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(ann_ty);
+        let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(load_ty);
+        let load_fn = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+        let umin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(umin_ty);
+        let umin_fn = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(gid_ty);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+
+        let (zero, one, four, eight, k11, k40, k94, k139, k216, clamp) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(4),
+            m.i32(8),
+            m.i32(11),
+            m.i32(40),
+            m.i32(94),
+            m.i32(139),
+            m.i32(216),
+            m.i32(0x7fff_ffc0),
+        );
+        let (mask1, undef_i, undef_h) = (m.i8(1), m.undef(i32t), m.undef(handle_ty));
+        let props = m.aggregate(props_ty, &[k11, zero]);
+        let h = m.call(b, ann_fn, vec![k216, undef_h, props]);
+        let base = m.call(b, gid_fn, vec![k94, zero]);
+        let shift = m.call(b, gid_fn, vec![k94, one]);
+        let emit_shifted = |m: &mut Module, addr: V| {
+            let sum = m.bin(b, Bin::Add, addr, shift);
+            let ovf = m.cmp(b, pred::IULT, sum, shift);
+            let grd = m.select(b, ovf, addr, sum);
+            let clm = m.call(b, umin_fn, vec![k40, grd, clamp]);
+            let r = m.call(b, load_fn, vec![k139, h, clm, undef_i, mask1, four]);
+            m.extract(b, r, 0)
+        };
+        let a4 = m.bin(b, Bin::Add, base, four);
+        let a8 = m.bin(b, Bin::Add, base, eight);
+        let _x0 = emit_shifted(&mut m, base);
+        let _x1 = emit_shifted(&mut m, a4);
+        let _x2 = emit_shifted(&mut m, a8);
+        m.terminate(b, Term::Ret);
+
+        let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+        assert!(m.deschoist_merge_srv_loads(&ctx));
+        let loads: Vec<u32> = m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .filter(|&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if m.dx_name(f) == "rawBufferLoad.f32"))
+            .collect();
+        assert_eq!(loads.len(), 1, "three shifted scalar loads merged into one 3-wide load");
+        if let Op::Call(_, args) = &m.insts[loads[0] as usize].op {
+            assert_eq!(m.int_k(args[4]), Some((8, 7)));
+        }
         m.write();
     }
 }
