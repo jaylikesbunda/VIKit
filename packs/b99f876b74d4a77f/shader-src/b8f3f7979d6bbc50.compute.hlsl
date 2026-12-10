@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -24,7 +38,7 @@ void divide(uint n, uint d, out uint q, out uint r)
     precise float rd = 1.0f / float(d);
     precise float rds = 4294966784.0f * rd;
     uint e = uint(rds);
-    q = uint((uint64_t(n) * uint64_t(e + uint((uint64_t(e) * uint64_t((0u - d) * e)) >> 32ull))) >> 32ull);
+    q = umul_hi32(n, e + umul_hi32(e, (0u - d) * e));
     r = n - q * d;
     if (d <= r) { r -= d; q += 1u; }
     if (d <= r) { r -= d; q += 1u; }

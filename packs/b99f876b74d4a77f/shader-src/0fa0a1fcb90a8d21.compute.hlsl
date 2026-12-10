@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _766;
 static bool _20098;
 
@@ -204,7 +218,7 @@ void comp_main()
     precise float _367 = 1.0f / float(_364);
     precise float _369 = 4294966784.0f * _367;
     uint _375 = WaveReadLaneFirst(uint((_367 == 0.0f) ? 0.0f : _369));
-    uint _389 = uint((uint64_t(_154) * uint64_t(_375 + uint((uint64_t(_375) * uint64_t((-_364) * _375)) >> 32ull))) >> 32ull);
+    uint _389 = umul_hi32(_154, _375 + umul_hi32(_375, (-_364) * _375));
     uint _392 = _154 - (_389 * _364);
     bool _393 = _364 <= _392;
     uint _394 = _393 ? (_389 + 1u) : _389;

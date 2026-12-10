@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _349;
 static bool _85620;
 
@@ -1872,7 +1886,7 @@ void comp_main()
                         precise float _1259 = asfloat(heap_ByteAddressBuffer(_1110).Load<uint>((min(((_1143 < _1119) ? 20u : _1143), 2147483584u) >> 2u) * 4 + 0)) * _1121;
                         precise float _1260 = asfloat(heap_ByteAddressBuffer(_1110).Load<uint>((min(((_1167 < _1119) ? 32u : _1167), 2147483584u) >> 2u) * 4 + 0)) * _1121;
                         precise float _1261 = _1198 * _1121;
-                        uint _1266 = uint((uint64_t(_365) * uint64_t(_1134 + uint((uint64_t(_1134) * uint64_t((-_1089) * _1134)) >> 32ull))) >> 32ull);
+                        uint _1266 = umul_hi32(_365, _1134 + umul_hi32(_1134, (-_1089) * _1134));
                         precise float _1267 = asfloat(heap_ByteAddressBuffer(_1110).Load<uint>((min(((_1135 < _1119) ? 16u : _1135), 2147483584u) >> 2u) * 4 + 0)) * _1124;
                         precise float _1268 = _1267 + _1259;
                         precise float _1269 = asfloat(heap_ByteAddressBuffer(_1110).Load<uint>((min(((_1159 < _1119) ? 28u : _1159), 2147483584u) >> 2u) * 4 + 0)) * _1124;
@@ -10231,7 +10245,7 @@ void comp_main()
                         precise float _28401 = asfloat(heap_ByteAddressBuffer(_28256).Load<uint>((min(((_28288 < _28265) ? 20u : _28288), 2147483584u) >> 2u) * 4 + 0)) * _28267;
                         precise float _28402 = asfloat(heap_ByteAddressBuffer(_28256).Load<uint>((min(((_28312 < _28265) ? 32u : _28312), 2147483584u) >> 2u) * 4 + 0)) * _28267;
                         precise float _28403 = _28343 * _28267;
-                        uint _28408 = uint((uint64_t(_365) * uint64_t(_28279 + uint((uint64_t(_28279) * uint64_t((-_28236) * _28279)) >> 32ull))) >> 32ull);
+                        uint _28408 = umul_hi32(_365, _28279 + umul_hi32(_28279, (-_28236) * _28279));
                         precise float _28409 = asfloat(heap_ByteAddressBuffer(_28256).Load<uint>((min(((_28280 < _28265) ? 16u : _28280), 2147483584u) >> 2u) * 4 + 0)) * _28270;
                         precise float _28410 = _28409 + _28401;
                         precise float _28411 = asfloat(heap_ByteAddressBuffer(_28256).Load<uint>((min(((_28304 < _28265) ? 28u : _28304), 2147483584u) >> 2u) * 4 + 0)) * _28270;
@@ -18585,7 +18599,7 @@ void comp_main()
                     uint _55261 = _55258 ? (_55256 << 4u) : 0u;
                     uint _55262 = min((_55258 ? 606783u : _55256), 999999u);
                     precise float _55297 = asfloat(heap_ByteAddressBuffer(_55152).Load<uint>((min(((_55208 < _55161) ? 32u : _55208), 2147483584u) >> 2u) * 4 + 0)) * _55163;
-                    uint _55302 = uint((uint64_t(_365) * uint64_t(_55175 + uint((uint64_t(_55175) * uint64_t((-_55132) * _55175)) >> 32ull))) >> 32ull);
+                    uint _55302 = umul_hi32(_365, _55175 + umul_hi32(_55175, (-_55132) * _55175));
                     precise float _55303 = asfloat(heap_ByteAddressBuffer(_55152).Load<uint>((min(((_55200 < _55161) ? 28u : _55200), 2147483584u) >> 2u) * 4 + 0)) * _55166;
                     precise float _55304 = _55303 + _55297;
                     precise float _55306 = 255.0f * _55170.y;

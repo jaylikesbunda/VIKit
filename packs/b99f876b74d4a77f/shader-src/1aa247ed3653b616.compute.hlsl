@@ -72,7 +72,19 @@ float med3(float a, float b, float c)
     return r;
 }
 
-uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
+uint mulhi_u32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
 
 uint udiv_c(uint n, uint d)
 {

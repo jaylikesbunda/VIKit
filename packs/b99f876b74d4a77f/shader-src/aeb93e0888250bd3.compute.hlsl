@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _564;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -100,7 +114,7 @@ void comp_main()
     uint _256 = WaveReadLaneFirst(uint((_235 == 0.0f) ? 0.0f : _245));
     uint _257 = WaveReadLaneFirst(uint(_243 ? 0.0f : _242));
     uint _258 = WaveReadLaneFirst(uint(_250 ? 0.0f : _249));
-    uint _272 = uint((uint64_t(_81) * uint64_t(_256 + uint((uint64_t(_256) * uint64_t((-_227) * _256)) >> 32ull))) >> 32ull);
+    uint _272 = umul_hi32(_81, _256 + umul_hi32(_256, (-_227) * _256));
     uint _274 = _81 - (_272 * _227);
     bool _276 = _227 <= _274;
     uint _277 = _276 ? (_272 + 1u) : _272;
@@ -112,7 +126,7 @@ void comp_main()
     precise float _295 = 1.0f / float(_292);
     precise float _296 = 4294966784.0f * _295;
     uint _300 = WaveReadLaneFirst(uint((_295 == 0.0f) ? 0.0f : _296));
-    uint _312 = uint((uint64_t(_291) * uint64_t(_300 + uint((uint64_t(_300) * uint64_t((-_292) * _300)) >> 32ull))) >> 32ull);
+    uint _312 = umul_hi32(_291, _300 + umul_hi32(_300, (-_292) * _300));
     uint _314 = _291 - (_312 * _292);
     bool _316 = _292 <= _314;
     uint _317 = _316 ? (_314 - _292) : _314;
@@ -125,13 +139,13 @@ void comp_main()
     uint _339 = _337 & 268435455u;
     uint _341 = _337 >> 29u;
     uint64_t _343 = uint64_t(_339);
-    uint _347 = uint((_343 * uint64_t(_253 + uint((uint64_t(_253) * uint64_t((-_224) * _253)) >> 32ull))) >> 32ull);
+    uint _347 = umul_hi32(uint(_343), _253 + umul_hi32(_253, (-_224) * _253));
     uint _350 = _339 - (_347 * _224);
     bool _351 = _224 <= _350;
     uint _352 = _351 ? (_347 + 1u) : _347;
     uint _357 = (_224 <= (_351 ? (_350 - _224) : _350)) ? (_352 + 1u) : _352;
     precise float _367 = 0.5f + float(_357);
-    uint _372 = uint((_343 * uint64_t(_258 + uint((uint64_t(_258) * uint64_t((-_177) * _258)) >> 32ull))) >> 32ull);
+    uint _372 = umul_hi32(uint(_343), _258 + umul_hi32(_258, (-_177) * _258));
     uint _374 = _339 - (_372 * _177);
     bool _376 = _177 <= _374;
     precise float _377 = _367 * _234;
@@ -139,7 +153,7 @@ void comp_main()
     uint _383 = _376 ? (_374 - _177) : _374;
     bool _385 = _177 <= _383;
     uint _389 = _385 ? (_381 + 1u) : _381;
-    uint _404 = _389 - (uint((uint64_t(_389) * uint64_t(_257 + uint((uint64_t(_257) * uint64_t((-_167) * _257)) >> 32ull))) >> 32ull) * _167);
+    uint _404 = _389 - (umul_hi32(_389, _257 + umul_hi32(_257, (-_167) * _257)) * _167);
     uint _407 = (_167 <= _404) ? (_404 - _167) : _404;
     uint _410 = (_167 <= _407) ? (_407 - _167) : _407;
     uint _413 = _385 ? (_383 - _177) : _383;

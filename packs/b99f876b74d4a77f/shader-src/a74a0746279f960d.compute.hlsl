@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _491;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -95,7 +109,7 @@ void comp_main()
     uint _259 = _257 & 268435455u;
     uint _261 = _257 >> 29u;
     uint64_t _263 = uint64_t(_259);
-    uint _267 = uint((_263 * uint64_t(_246 + uint((uint64_t(_246) * uint64_t((-_230) * _246)) >> 32ull))) >> 32ull);
+    uint _267 = umul_hi32(uint(_263), _246 + umul_hi32(_246, (-_230) * _246));
     precise float _268 = 1.0f / float(_182);
     uint _270 = _259 - (_267 * _230);
     bool _272 = _230 <= _270;
@@ -104,7 +118,7 @@ void comp_main()
     precise float _279 = 4294966784.0f * _268;
     bool _280 = _268 == 0.0f;
     uint _282 = (_230 <= (_272 ? (_270 - _230) : _270)) ? (_273 + 1u) : _273;
-    uint _295 = uint((_263 * uint64_t(_275 + uint((uint64_t(_275) * uint64_t((-_192) * _275)) >> 32ull))) >> 32ull);
+    uint _295 = umul_hi32(uint(_263), _275 + umul_hi32(_275, (-_192) * _275));
     uint _297 = _259 - (_295 * _192);
     bool _299 = _192 <= _297;
     uint _300 = _299 ? (_295 + 1u) : _295;
@@ -114,7 +128,7 @@ void comp_main()
     uint _307 = _305 ? (_300 + 1u) : _300;
     precise float _310 = 0.5f + float(_282);
     precise float _323 = _310 * _268;
-    uint _328 = _307 - (uint((uint64_t(_307) * uint64_t(_302 + uint((uint64_t(_302) * uint64_t((-_182) * _302)) >> 32ull))) >> 32ull) * _182);
+    uint _328 = _307 - (umul_hi32(_307, _302 + umul_hi32(_302, (-_182) * _302)) * _182);
     uint _334 = (_182 <= _328) ? (_328 - _182) : _328;
     uint _337 = (_182 <= _334) ? (_334 - _182) : _334;
     uint _340 = _305 ? (_303 - _192) : _303;

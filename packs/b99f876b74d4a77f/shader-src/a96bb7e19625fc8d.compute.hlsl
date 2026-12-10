@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _186;
 static bool _35509;
 
@@ -880,7 +894,7 @@ void comp_main()
                 precise float _1145 = _1144 + (-1.0f);
                 precise float _1147 = 1.0f - abs(_1136);
                 precise float _1150 = _1147 - abs(_1145);
-                uint _1156 = uint((uint64_t(_224) * uint64_t(_1122 + uint((uint64_t(_1122) * uint64_t((-_891) * _1122)) >> 32ull))) >> 32ull);
+                uint _1156 = umul_hi32(_224, _1122 + umul_hi32(_1122, (-_891) * _1122));
                 precise float _1157 = (-0.0f) - _1150;
                 float _1163 = clamp(((asuint(_1157) & 2147483647u) == 0u) ? _1157 : max(_1157, _1157), 0.0f, 1.0f);
                 precise float _1164 = (-0.0f) - _1163;
@@ -6869,7 +6883,7 @@ void comp_main()
                 precise float _18053 = _18052 + (-1.0f);
                 precise float _18055 = 1.0f - abs(_18046);
                 precise float _18058 = _18055 - abs(_18053);
-                uint _18065 = uint((uint64_t(_224) * uint64_t(_18033 + uint((uint64_t(_18033) * uint64_t((-_17820) * _18033)) >> 32ull))) >> 32ull);
+                uint _18065 = umul_hi32(_224, _18033 + umul_hi32(_18033, (-_17820) * _18033));
                 precise float _18066 = (-0.0f) - _18058;
                 float _18072 = clamp(((asuint(_18066) & 2147483647u) == 0u) ? _18066 : max(_18066, _18066), 0.0f, 1.0f);
                 precise float _18073 = (-0.0f) - _18072;

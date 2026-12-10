@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _4179;
 static bool _18858;
 
@@ -3696,7 +3710,7 @@ void comp_main()
                 precise float _15729 = 4294966784.0f * _15723;
                 float _15733 = mad(_15722, _15718, _15728);
                 uint _15736 = WaveReadLaneFirst(uint((_15723 == 0.0f) ? 0.0f : _15729));
-                uint _15748 = uint((uint64_t(_15697) * uint64_t(_15736 + uint((uint64_t(_15736) * uint64_t((~_135) * _15736)) >> 32ull))) >> 32ull);
+                uint _15748 = umul_hi32(_15697, _15736 + umul_hi32(_15736, (~_135) * _15736));
                 uint _15750 = _15697 - (_15748 * _15711);
                 bool _15752 = _15711 <= _15750;
                 uint _15755 = _15752 ? (1u + _15748) : _15748;
@@ -3755,7 +3769,7 @@ void comp_main()
                         precise float _15912 = 1.0f / float(_15906);
                         precise float _15913 = 4294966784.0f * _15912;
                         uint _15917 = WaveReadLaneFirst(uint((_15912 == 0.0f) ? 0.0f : _15913));
-                        uint _15929 = uint((uint64_t(_15907) * uint64_t(_15917 + uint((uint64_t(_15917) * uint64_t((-_15906) * _15917)) >> 32ull))) >> 32ull);
+                        uint _15929 = umul_hi32(_15907, _15917 + umul_hi32(_15917, (-_15906) * _15917));
                         uint _15944 = _15907 - (_15929 * _15906);
                         bool _15945 = _15906 <= _15944;
                         uint _15947 = _15945 ? (1u + _15929) : _15929;
@@ -3984,7 +3998,7 @@ void comp_main()
                 precise float _16483 = 4294966784.0f * _16478;
                 float _16486 = mad(_16477, _16473, _16482);
                 uint _16489 = WaveReadLaneFirst(uint((_16478 == 0.0f) ? 0.0f : _16483));
-                uint _16501 = uint((uint64_t(_16440) * uint64_t(_16489 + uint((uint64_t(_16489) * uint64_t((~_135) * _16489)) >> 32ull))) >> 32ull);
+                uint _16501 = umul_hi32(_16440, _16489 + umul_hi32(_16489, (~_135) * _16489));
                 uint _16503 = _16440 - (_16501 * _16466);
                 bool _16505 = _16466 <= _16503;
                 uint _16508 = _16505 ? (1u + _16501) : _16501;
@@ -4042,7 +4056,7 @@ void comp_main()
                         precise float _16660 = 1.0f / float(_16654);
                         precise float _16661 = 4294966784.0f * _16660;
                         uint _16665 = WaveReadLaneFirst(uint((_16660 == 0.0f) ? 0.0f : _16661));
-                        uint _16677 = uint((uint64_t(_16655) * uint64_t(_16665 + uint((uint64_t(_16665) * uint64_t((-_16654) * _16665)) >> 32ull))) >> 32ull);
+                        uint _16677 = umul_hi32(_16655, _16665 + umul_hi32(_16665, (-_16654) * _16665));
                         uint _16692 = _16655 - (_16677 * _16654);
                         bool _16693 = _16654 <= _16692;
                         uint _16695 = _16693 ? (1u + _16677) : _16677;
@@ -4425,7 +4439,7 @@ void comp_main()
             precise float _17919 = 1.0f / float(_17912);
             precise float _17920 = 4294966784.0f * _17919;
             uint _17924 = WaveReadLaneFirst(uint((_17919 == 0.0f) ? 0.0f : _17920));
-            uint _17936 = uint((uint64_t(_17895) * uint64_t(_17924 + uint((uint64_t(_17924) * uint64_t((-_17912) * _17924)) >> 32ull))) >> 32ull);
+            uint _17936 = umul_hi32(_17895, _17924 + umul_hi32(_17924, (-_17912) * _17924));
             uint _17939 = _17895 - (_17936 * _17912);
             bool _17940 = _17912 <= _17939;
             uint _17942 = WaveReadLaneFirst(_17940 ? (1u + _17936) : _17936);
@@ -4447,7 +4461,7 @@ void comp_main()
             precise float _18008 = 1.0f / float(_18000);
             precise float _18009 = 4294966784.0f * _18008;
             uint _18013 = WaveReadLaneFirst(uint((_18008 == 0.0f) ? 0.0f : _18009));
-            uint _18025 = uint((uint64_t(_17895) * uint64_t(_18013 + uint((uint64_t(_18013) * uint64_t((-_18000) * _18013)) >> 32ull))) >> 32ull);
+            uint _18025 = umul_hi32(_17895, _18013 + umul_hi32(_18013, (-_18000) * _18013));
             uint _18028 = _17895 - (_18025 * _18000);
             bool _18029 = _18000 <= _18028;
             uint _18031 = WaveReadLaneFirst(_18029 ? (1u + _18025) : _18025);

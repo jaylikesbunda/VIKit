@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _151;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -5226,9 +5240,9 @@ void comp_main()
                             precise float _10693 = 1.0f / float(_10639);
                             precise float _10694 = 4294966784.0f * _10693;
                             uint _10698 = uint((_10693 == 0.0f) ? 0.0f : _10694);
-                            uint64_t _10707 = uint64_t(_10698 + uint((uint64_t(_10698) * uint64_t((-_10639) * _10698)) >> 32ull));
-                            uint _10711 = _10584 ? uint((uint64_t(_10590) * _10707) >> 32ull) : _10524;
-                            uint _10716 = _10584 ? uint((uint64_t(_10593) * _10707) >> 32ull) : _10526;
+                            uint64_t _10707 = uint64_t(_10698 + umul_hi32(_10698, (-_10639) * _10698));
+                            uint _10711 = _10584 ? umul_hi32(_10590, uint(_10707)) : _10524;
+                            uint _10716 = _10584 ? umul_hi32(_10593, uint(_10707)) : _10526;
                             uint _10722 = _10584 ? (_10590 - (_10584 ? (_10711 * _10639) : _10527)) : _10520;
                             uint _10724 = _10584 ? (_10593 - (_10584 ? (_10716 * _10639) : _10528)) : _10523;
                             uint _10728 = _10584 ? (1u + _10716) : _10528;

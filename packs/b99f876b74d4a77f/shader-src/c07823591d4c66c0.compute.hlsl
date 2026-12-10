@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reconstructed interoperability shader source. Contains no game bytecode.
 
+static uint umul_hi32(uint a, uint b)
+{
+    uint a0 = a & 0xffffu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xffffu;
+    uint b1 = b >> 16u;
+    uint lo = a0 * b0;
+    uint m1 = a0 * b1;
+    uint m2 = a1 * b0;
+    uint hi = a1 * b1;
+    uint mid_lo = (lo >> 16u) + (m1 & 0xffffu) + (m2 & 0xffffu);
+    return hi + (m1 >> 16u) + (m2 >> 16u) + (mid_lo >> 16u);
+}
+
 static uint _170;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -79,8 +93,8 @@ void comp_main()
     bool _294 = 1u == (1u & (asuint(heap_Texture2D_float4(min(tl_1_64, 999999u)).Load(int3(uint2(_179, _183), 0u)).x) >> 2u));
     uint _295 = 4294967040u + _246;
     uint _301 = (4u & (~(_178 << 2u))) + 4u;
-    uint64_t _312 = uint64_t(_290 + uint((uint64_t(_290) * uint64_t((-_165) * _290)) >> 32ull));
-    uint _315 = uint((uint64_t(_295) * _312) >> 32ull);
+    uint64_t _312 = uint64_t(_290 + umul_hi32(_290, (-_165) * _290));
+    uint _315 = umul_hi32(_295, uint(_312));
     uint _316 = _315 * _165;
     uint _318 = _295 - _316;
     bool _319 = _165 <= _318;
@@ -414,7 +428,7 @@ void comp_main()
     else
     {
         uint _1399 = 4294967040u + _1333;
-        uint _1403 = uint((uint64_t(_1399) * _312) >> 32ull);
+        uint _1403 = umul_hi32(_1399, uint(_312));
         uint _1406 = _1399 - (_1403 * _165);
         bool _1409 = _1334 && (_1395 && (_165 <= _1406));
         uint _1410 = _1409 ? (1u + _1403) : _1403;
@@ -545,7 +559,7 @@ void comp_main()
     else
     {
         uint _1865 = 4294967040u + _1805;
-        uint _1869 = uint((uint64_t(_1865) * _312) >> 32ull);
+        uint _1869 = umul_hi32(_1865, uint(_312));
         uint _1872 = _1865 - (_1869 * _165);
         bool _1875 = _1806 && (_1861 && (_165 <= _1872));
         uint _1876 = _1875 ? (1u + _1869) : _1869;
@@ -671,7 +685,7 @@ void comp_main()
     else
     {
         uint _2327 = 4294967040u + _2267;
-        uint _2331 = uint((uint64_t(_2327) * _312) >> 32ull);
+        uint _2331 = umul_hi32(_2327, uint(_312));
         uint _2334 = _2327 - (_2331 * _165);
         bool _2337 = _2268 && (_2323 && (_165 <= _2334));
         uint _2338 = _2337 ? (1u + _2331) : _2331;
@@ -797,7 +811,7 @@ void comp_main()
     else
     {
         uint _2789 = 4294967040u + _2729;
-        uint _2793 = uint((uint64_t(_2789) * _312) >> 32ull);
+        uint _2793 = umul_hi32(_2789, uint(_312));
         uint _2796 = _2789 - (_2793 * _165);
         bool _2799 = _2730 && (_2785 && (_165 <= _2796));
         uint _2800 = _2799 ? (1u + _2793) : _2793;
@@ -923,7 +937,7 @@ void comp_main()
     else
     {
         uint _3252 = 4294967040u + _3192;
-        uint _3256 = uint((uint64_t(_3252) * _312) >> 32ull);
+        uint _3256 = umul_hi32(_3252, uint(_312));
         uint _3259 = _3252 - (_3256 * _165);
         bool _3262 = _3193 && (_3248 && (_165 <= _3259));
         uint _3263 = _3262 ? (1u + _3256) : _3256;
@@ -1051,7 +1065,7 @@ void comp_main()
     else
     {
         uint _3716 = 4294967040u + _3656;
-        uint _3720 = uint((uint64_t(_3716) * _312) >> 32ull);
+        uint _3720 = umul_hi32(_3716, uint(_312));
         uint _3723 = _3716 - (_3720 * _165);
         bool _3726 = _3657 && (_3712 && (_165 <= _3723));
         uint _3727 = _3726 ? (1u + _3720) : _3720;
@@ -1176,7 +1190,7 @@ void comp_main()
     else
     {
         uint _4178 = 4294967040u + _4118;
-        uint _4182 = uint((uint64_t(_4178) * _312) >> 32ull);
+        uint _4182 = umul_hi32(_4178, uint(_312));
         uint _4185 = _4178 - (_4182 * _165);
         bool _4188 = _4119 && (_4174 && (_165 <= _4185));
         uint _4189 = _4188 ? (1u + _4182) : _4182;
@@ -1298,7 +1312,7 @@ void comp_main()
     else
     {
         uint _4625 = 4294967040u + _4589;
-        uint _4629 = uint((uint64_t(_4625) * _312) >> 32ull);
+        uint _4629 = umul_hi32(_4625, uint(_312));
         uint _4632 = _4625 - (_4629 * _165);
         bool _4636 = _4590 && (_4621 && (_165 <= _4632));
         uint _4637 = _4636 ? (1u + _4629) : _4629;
