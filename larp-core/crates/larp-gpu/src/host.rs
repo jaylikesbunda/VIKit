@@ -1940,7 +1940,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<std::collections::BTreeSet<&'static str>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3562,6 +3562,33 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
+/// Interns a pipeline name once for process lifetime so `HostList::keep_pipeline`
+/// never allocates `String` copies on pipeline switches.
+pub(crate) fn intern_pipeline_name(name: &str) -> &'static str {
+    static INTERNED: OnceLock<Mutex<FastSet<&'static str>>> = OnceLock::new();
+    thread_local! {
+        static TLS_NAMES: std::cell::RefCell<FastSet<&'static str>> =
+            std::cell::RefCell::new(FastSet::default());
+    }
+    if let Ok(Some(s)) = TLS_NAMES.try_with(|c| c.borrow().get(name).copied()) {
+        return s;
+    }
+    let set = INTERNED.get_or_init(|| Mutex::new(FastSet::default()));
+    let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+    let interned = if let Some(&s) = g.get(name) {
+        s
+    } else {
+        let s: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        g.insert(s);
+        s
+    };
+    drop(g);
+    let _ = TLS_NAMES.try_with(|c| {
+        c.borrow_mut().insert(interned);
+    });
+    interned
+}
+
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
@@ -5130,7 +5157,14 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list
+        .pipelines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .take(4)
+        .map(|s| (*s).to_owned())
+        .collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -6756,6 +6790,7 @@ impl Host {
                         list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
                     }
                     list.Close()?;
+                    crate::heapfeed::flush_rebar_for_submit();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -6806,6 +6841,7 @@ impl Host {
                         list.CopyBufferRegion(to, copy.at, copy.from, copy.offset, copy.len);
                     }
                     list.Close()?;
+                    crate::heapfeed::flush_rebar_for_submit();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -6853,6 +6889,7 @@ impl Host {
                     list.CopyBufferRegion(to, p.at, p.from, p.offset, p.len);
                 }
                 list.Close()?;
+                crate::heapfeed::flush_rebar_for_submit();
                 self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 Ok(())
             })
@@ -10161,7 +10198,7 @@ impl Host {
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<&'static str> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -11258,12 +11295,29 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
+    /// Notes a pipeline the list binds (interned once per pipeline).
+    pub(crate) fn used_pipeline(&self, name: &'static str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        pipelines.insert(name);
+    }
+
+    /// Keeps `pso` and `root` alive on the list under one `deferred` lock
+    /// and notes `name` without heap allocation.
+    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface, name: &'static str) {
+        {
+            let mut deferred = self.deferred();
+            if deferred.kept_ids.insert(pso.as_raw() as usize)
+                && let Ok(obj) = pso.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(obj);
+            }
+            if deferred.kept_ids.insert(root.as_raw() as usize)
+                && let Ok(obj) = root.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(obj);
+            }
         }
+        self.used_pipeline(name);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -13538,6 +13592,7 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         crate::draw::table_cbvs_line(frames);
+        crate::draw::bind_cache_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::lane::line(frames);

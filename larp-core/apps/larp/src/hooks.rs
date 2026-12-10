@@ -748,6 +748,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     });
     let recorded = larp_hle::lane::records_phase(true);
     let result = original(phase);
+    larp_hle::heapfeed::fence_rebar_local();
     larp_hle::lane::records_phase(recorded);
     if let Some((_zone, before)) = named {
         guard("frame_render_phase_invoke", || {

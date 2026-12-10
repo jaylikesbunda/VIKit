@@ -329,6 +329,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
     heapfeed::transient_pool((pool, pool + bytes));
     heapfeed::flipped();
+    heapfeed::fence_rebar_local();
 }
 
 /// The line of what the detours saw ([`SEEN`]).
@@ -673,6 +674,7 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { enqueue_pages(t, *image, batch, held) };
     }
+    heapfeed::fence_rebar_local();
     original(batch, b, c)
 }
 
@@ -688,6 +690,7 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { release_freed(t, *image, batch) };
     }
+    heapfeed::fence_rebar_local();
     original(queue, batch, c)
 }
 
@@ -726,6 +729,7 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
     // SAFETY: the context's page state the title passed, alive for this
     // call.
     let _note = TABLE.get().map(|(t, _)| unsafe { keep_note(t, cmdbuf, KICK_BELOW_TRIM) });
+    heapfeed::fence_rebar_local();
     original(cmdbuf, token, ctx)
 }
 
@@ -746,6 +750,7 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
                 .then(|| keep_note(t, ctx + tp.context_cmdbuf_at, END_PHASE_BELOW_TRIM))
         }
     });
+    heapfeed::fence_rebar_local();
     original(ctx)
 }
 
@@ -779,6 +784,7 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
             seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }
     }
+    heapfeed::fence_rebar_local();
     result
 }
 
@@ -1347,6 +1353,7 @@ extern "system" fn view_finished(vis: usize) -> u64 {
             seen(WALK_STOPPED, 1);
         }
     }
+    heapfeed::fence_rebar_local();
     result
 }
 

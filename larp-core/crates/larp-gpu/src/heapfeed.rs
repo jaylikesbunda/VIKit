@@ -334,6 +334,7 @@ static REBAR_DIRTY_ANY: AlignedAtomicBool = AlignedAtomicBool(AtomicBool::new(fa
 static REBAR_FLUSH_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
+    static REBAR_LOCAL_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REBAR_SEEN_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -350,13 +351,22 @@ pub(crate) fn direct_enabled() -> bool {
     enabled
 }
 
-/// `LARP_HEAPFEED_FENCE_EACH=0`: defer write-combining drains to
-/// `FlushProcessWriteBuffers()` before `ExecuteCommandLists` instead of
-/// issuing a local fence per direct ReBAR announcement. Default is per-write
-/// fencing (`true`), which avoids kernel cross-core IPIs on 6C/12T hosts.
+/// `LARP_HEAPFEED_FENCE_EACH=1`: execute a local fence after every direct
+/// ReBAR announcement. Default is deferred (`false`, ported from Velox
+/// commit `430ecc1`, GPL-3.0-or-later): [`fence_rebar_local`] drains the
+/// calling core's WC buffers at coarse publish points, and
+/// [`flush_rebar_for_submit`] calls `FlushProcessWriteBuffers()` before
+/// `ExecuteCommandLists` whenever any thread wrote to ReBAR since the last
+/// submit.
 fn fence_each() -> bool {
     static EACH: OnceLock<bool> = OnceLock::new();
-    *EACH.get_or_init(|| !std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "0"))
+    *EACH.get_or_init(|| {
+        let each = std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "1");
+        if each {
+            tracing::warn!("LARP_HEAPFEED_FENCE_EACH=1: local WC fence after every ReBAR write range");
+        }
+        each
+    })
 }
 
 #[cfg(windows)]
@@ -368,14 +378,37 @@ unsafe extern "system" {
 #[inline]
 fn mark_rebar_written() {
     if fence_each() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SFENCE flushes this core's WC fill buffers to PCIe/VRAM.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         std::sync::atomic::fence(Ordering::SeqCst);
         return;
     }
+    REBAR_LOCAL_DIRTY.set(true);
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
     let g = REBAR_SUBMIT_GEN.0.load(Ordering::Relaxed);
     if REBAR_SEEN_GEN.get() != g {
         REBAR_SEEN_GEN.set(g);
         REBAR_DIRTY_ANY.0.store(true, Ordering::Release);
+    }
+}
+
+/// Drains the calling core's write-combining buffers if this thread wrote to
+/// the mapped ReBAR fed heap since its last local fence (coarse publish
+/// boundary).
+#[inline]
+pub fn fence_rebar_local() {
+    if !fence_each() && REBAR_LOCAL_DIRTY.replace(false) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SFENCE drains this core's WC buffers.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 

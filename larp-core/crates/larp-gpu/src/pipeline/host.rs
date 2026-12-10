@@ -602,6 +602,9 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// Interned `&'static str` form of `name` cached once per pipeline for
+    /// `HostList::keep_pipeline`.
+    pub(crate) list_name: std::sync::OnceLock<&'static str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1063,6 +1066,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                list_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1137,6 +1141,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                list_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1271,6 +1276,7 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
+            list_name: std::sync::OnceLock::new(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
