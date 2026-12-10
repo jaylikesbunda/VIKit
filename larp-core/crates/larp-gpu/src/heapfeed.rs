@@ -50,10 +50,10 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, ID3D12Resource};
 
 use crate::host::CopyRef;
 use crate::shadow::Shadow;
@@ -309,6 +309,146 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// Where the CPU writes the fed heap's card buffer directly when it lives in a
+/// `GPU_UPLOAD` (ReBAR) heap, or 0 when using the staged copy-queue fallback.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// Mirror of `Feed::cards_own` for lock-free direct announcements.
+static OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// 64 KiB block stripe locks serialize concurrent announcements to the same
+/// direct-mapped bytes without taking the global feed mutex.
+const BLOCK: usize = 1 << 16;
+static STRIPES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+#[repr(align(64))]
+struct AlignedAtomicBool(AtomicBool);
+
+static REBAR_SUBMIT_GEN: AlignedAtomicU64 = AlignedAtomicU64(AtomicU64::new(1));
+static REBAR_DIRTY_ANY: AlignedAtomicBool = AlignedAtomicBool(AtomicBool::new(false));
+static REBAR_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static REBAR_SEEN_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether direct ReBAR fed-heap writes are enabled (on by default when the
+/// host supports `GPU_UPLOAD` heaps; set `LARP_HEAPFEED_DIRECT=0` to force the
+/// copy-queue staging path).
+pub(crate) fn direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| !std::env::var_os("LARP_HEAPFEED_DIRECT").is_some_and(|v| v == "0"));
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    enabled
+}
+
+/// `LARP_HEAPFEED_FENCE_EACH=1`: issue a full fence after every direct ReBAR
+/// announcement instead of batching WC buffer drains with
+/// `FlushProcessWriteBuffers()` before `ExecuteCommandLists`.
+fn fence_each() -> bool {
+    static EACH: OnceLock<bool> = OnceLock::new();
+    *EACH.get_or_init(|| std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FlushProcessWriteBuffers();
+}
+
+#[inline]
+fn mark_rebar_written() {
+    if fence_each() {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        return;
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    let g = REBAR_SUBMIT_GEN.0.load(Ordering::Relaxed);
+    if REBAR_SEEN_GEN.get() != g {
+        REBAR_SEEN_GEN.set(g);
+        REBAR_DIRTY_ANY.0.store(true, Ordering::Release);
+    }
+}
+
+/// Ensures every core's write-combining buffers written to the mapped fed heap
+/// are drained before `ExecuteCommandLists` rings the GPU doorbell.
+#[inline]
+pub(crate) fn flush_rebar_for_submit() {
+    if MAPPED.load(Ordering::Acquire) == 0 || fence_each() {
+        return;
+    }
+    if !REBAR_DIRTY_ANY.0.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = REBAR_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !REBAR_DIRTY_ANY.0.load(Ordering::Acquire) {
+        return;
+    }
+    REBAR_DIRTY_ANY.0.store(false, Ordering::SeqCst);
+    REBAR_SUBMIT_GEN.0.fetch_add(1, Ordering::SeqCst);
+    #[cfg(windows)]
+    // SAFETY: Win32 kernel32 call with no pointer args; drains store and WC
+    // buffers on every processor running a thread of this process.
+    unsafe {
+        FlushProcessWriteBuffers();
+    }
+    #[cfg(not(windows))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+fn card_mapped(shadow: &Shadow) -> Option<*mut u8> {
+    if !direct_enabled() {
+        return None;
+    }
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: plain query on a live buffer.
+    let asked = unsafe { shadow.buffer.GetHeapProperties(Some(&mut heap), None) };
+    if asked.is_err() || heap.Type != D3D12_HEAP_TYPE_GPU_UPLOAD {
+        return None;
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: buffer in a CPU-mappable GPU_UPLOAD heap; stays mapped for run.
+    unsafe { shadow.buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    (!data.is_null()).then_some(data.cast())
+}
+
+fn place(mapped: usize, start: usize, mut a: usize, b: usize) {
+    while a < b {
+        let block = (a - start) / BLOCK;
+        let end = b.min(start + (block + 1) * BLOCK);
+        let _held = STRIPES[block % STRIPES.len()].lock().unwrap_or_else(|e| e.into_inner());
+        take(a, (mapped + (a - start)) as *mut u8, end - a);
+        a = end;
+    }
+    mark_rebar_written();
+}
+
+fn direct(mapped: usize, start: usize, from: usize, to: usize, event: Event) {
+    if from >= to {
+        return;
+    }
+    let mut kept = 0;
+    {
+        let own = OWN.read().unwrap_or_else(|e| e.into_inner());
+        for (a, b) in outside(from, to, &own) {
+            place(mapped, start, a, b);
+            kept += b - a;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+        }
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -321,7 +461,25 @@ const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    thread_local! {
+        static MINE: ([std::cell::Cell<u64>; 2 * EVENTS + 6], std::cell::Cell<u32>) =
+            const { ([const { std::cell::Cell::new(0) }; 2 * EVENTS + 6], std::cell::Cell::new(0)) };
+    }
+    MINE.with(|(counts, adds)| {
+        counts[at].set(counts[at].get() + n);
+        let next = adds.get() + 1;
+        if next < 1024 {
+            adds.set(next);
+            return;
+        }
+        adds.set(0);
+        for (total, mine) in COUNTS.iter().zip(counts) {
+            let v = mine.replace(0);
+            if v != 0 {
+                total.fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    });
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -427,6 +585,28 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    // Where the CPU maps the card buffer directly (`GPU_UPLOAD` ReBAR heap),
+    // write the initial fill in place and serve announcements directly with no
+    // staging arenas, no copy queue, and no global feed lock.
+    if let Some(data) = card_mapped(shadow) {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        take(start, data, end - start);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        MAPPED.store(data as usize, Ordering::Release);
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory that the CPU maps \
+             (ReBAR GPU_UPLOAD), written in place at announcements; no copy queue"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -635,6 +815,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Direct ReBAR path: write straight into mapped VRAM with no feed lock.
+    let mapped = MAPPED.load(Ordering::Acquire);
+    if mapped != 0 && stop != 0 {
+        direct(mapped, start, address.max(start), end.min(stop), event);
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -651,6 +837,14 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
+        let mapped = MAPPED.load(Ordering::Acquire);
+        if mapped != 0 {
+            let (start, stop) = (heap.start, heap.end);
+            drop(feed);
+            drop(made);
+            direct(mapped, start, at.max(start), end.min(stop), event);
+            return;
+        }
         let (from, to) = (at.max(heap.start), end.min(heap.end));
         // Serialize only if an active unlocked copy overlaps `[from, to)`.
         while from < to && feed.in_flight.iter().any(|&(a, b)| a < to && from < b) {
@@ -779,6 +973,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    if *OWN.read().unwrap_or_else(|e| e.into_inner()) != joined {
+        *OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     }
     let mut f = feed();
     while !f.in_flight.is_empty() {

@@ -1255,6 +1255,104 @@ impl Creation {
     }
 }
 
+/// Host copies of title textures at an address that the title let go, kept for
+/// the texture the title makes next at that address with the same description
+/// ([`spare_copy`]). Avoids repeated committed kernel creations on HUD/video
+/// planes recreated at the same memory address.
+struct Spare {
+    at: usize,
+    key: SpareKey,
+    host: std::sync::Arc<HostTexture>,
+    started: u64,
+    frame: u64,
+}
+
+type SpareKey = ([u64; 8], u32, Option<[u32; 5]>, Box<[u32]>);
+
+fn spare_key(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    layout: u32,
+    clear: Option<[u32; 5]>,
+    casts: &[u32],
+) -> SpareKey {
+    (
+        [
+            desc.Dimension.0 as u64,
+            desc.Width,
+            u64::from(desc.Height) | (u64::from(desc.DepthOrArraySize) << 32),
+            u64::from(desc.MipLevels),
+            desc.Format.0 as u64,
+            u64::from(desc.SampleDesc.Count) | (u64::from(desc.SampleDesc.Quality) << 32),
+            desc.Layout.0 as u64,
+            desc.Flags.0 as u64,
+        ],
+        layout,
+        clear,
+        casts.into(),
+    )
+}
+
+static SPARES: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
+const SPARE_FRAMES: u64 = 120;
+const SPARES_MOST: usize = 64;
+static SPARE_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn spares_aged(spares: &mut Vec<Spare>, frame: u64) -> Vec<std::sync::Arc<HostTexture>> {
+    let mut gone = Vec::new();
+    spares.retain_mut(|s| {
+        if s.frame + SPARE_FRAMES < frame {
+            gone.push(s.host.clone());
+            false
+        } else {
+            true
+        }
+    });
+    while spares.len() > SPARES_MOST {
+        gone.push(spares.remove(0).host);
+    }
+    gone
+}
+
+fn keep_spare(at: usize, key: SpareKey, host: std::sync::Arc<HostTexture>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let gone = {
+        let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        spares.push(Spare { at, key, host, started: crate::host::started(), frame });
+        spares_aged(&mut spares, frame)
+    };
+    SPARE_COUNTS[0].fetch_add(1, Relaxed);
+    SPARE_COUNTS[2].fetch_add(gone.len() as u64, Relaxed);
+    for host in gone {
+        crate::host::retire(host);
+    }
+}
+
+fn spare_copy(at: usize, key: &SpareKey) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let finished = crate::host::finished();
+    let (taken, gone) = {
+        let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = spares_aged(&mut spares, frame);
+        let found = spares.iter().position(|s| {
+            s.at == at
+                && s.key == *key
+                && s.started <= finished
+                && std::sync::Arc::strong_count(&s.host) == 1
+                && s.host.layouts().iter().all(|&(_, layout)| layout == key.1)
+        });
+        (found.map(|i| spares.swap_remove(i)), gone)
+    };
+    SPARE_COUNTS[2].fetch_add(gone.len() as u64, Relaxed);
+    for host in gone {
+        crate::host::retire(host);
+    }
+    let taken = taken?;
+    SPARE_COUNTS[1].fetch_add(1, Relaxed);
+    Some(taken.host.texture.clone())
+}
+
 /// How `this` (a texture) came to be.
 pub(crate) fn creation(this: This) -> Creation {
     let r = resource(this);
@@ -2327,6 +2425,15 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    if in_pool.is_none() && at != 0 {
+        // SAFETY: the title passes a whole clear value when non-null.
+        let raw = (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() });
+        if let Some(t) = spare_copy(at, &spare_key(&plain, state, raw, &casts)) {
+            name(&t, !casts.is_empty());
+            crate::host::note_texture(what, &t);
+            return Some((t, casts.into_boxed_slice()));
+        }
+    }
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2589,9 +2696,31 @@ impl Drop for Resource {
             }
         }
         // A running submission may still read the host copy (and a depth
-        // texture's colour twin).
+        // texture's colour twin). A committed copy of a texture at an address
+        // is kept for the next texture made there alike ([`Spare`]).
         if let Some((host, twin)) = made {
-            crate::host::retire(host);
+            let at = match self.backing {
+                Backing::Address(at)
+                    if !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+                        && crate::regions::pool_range_of(at as usize).is_none() =>
+                {
+                    at as usize
+                }
+                _ => 0,
+            };
+            if at != 0 && twin.is_none() && host.rest().is_none() {
+                // SAFETY: a plain query on a live resource.
+                let desc = unsafe { host.texture.GetDesc() };
+                let layout = crate::barriers::made_in(
+                    self.host.layout,
+                    self.desc.flags & 6 == 6,
+                    crate::barriers::fg_widened() || desc_may_alias_copy(&self.desc),
+                );
+                let key = spare_key(&desc, layout, self.host.clear, &host.casts);
+                keep_spare(at, key, host);
+            } else {
+                crate::host::retire(host);
+            }
             if let Some(twin) = twin {
                 crate::host::retire(twin);
             }

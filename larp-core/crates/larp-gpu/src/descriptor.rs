@@ -545,7 +545,9 @@ struct Views {
     pinned: Option<std::collections::HashMap<u64, View>>,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+/// Read under a shared lock (`view_at`, asked by every recording thread at its
+/// binds), written under the exclusive one.
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -615,15 +617,39 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
+/// Every number given (below `SHAPES - 1`, [`Views::shape`]) plus one fits.
+const INDEX_NUMBER_BITS: u32 = 62 - PLACED_ADDRESS_BITS;
+const _: () = assert!(SHAPES - 1 <= 1 << INDEX_NUMBER_BITS);
+
+/// The mark of a shape whose hash is `h`: bits of the hash the place in
+/// [`SHAPE_INDEX`] is not taken from (those are its high bits), as many as a
+/// place has beside the number.
+fn shape_mark(h: u64) -> u32 {
+    (h as u32) & ((1 << (32 - INDEX_NUMBER_BITS)) - 1)
+}
+
+/// A place of [`SHAPE_INDEX`] for shape number `n` with mark `mark`.
+fn index_word(mark: u32, n: u32) -> u32 {
+    (mark << INDEX_NUMBER_BITS) | (n + 1)
+}
+
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. The 28 words go into four independent
+/// multiply lanes so ILP hides multiply latency, then mix together at the end.
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
+    let start = 0x243F_6A88_85A3_08D3 ^ u64::from(shape.0).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let mut lanes = [start, 0x6A09_E667_F3BC_C908, 0xBB67_AE85_84CA_A73B, 0x3C6E_F372_FE94_F82B];
+    for (j, &word) in shape.1.iter().chain(&shape.2).enumerate() {
+        let lane = &mut lanes[j % 4];
+        *lane = (*lane ^ u64::from(word)).wrapping_mul(K[j % 4]);
     }
-    h
+    let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -631,10 +657,17 @@ fn shape_hash(shape: &Shape) -> u64 {
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let mark = shape_mark(h);
     loop {
         match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
             0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
+            word if word >> INDEX_NUMBER_BITS == mark => {
+                let n = (word & ((1 << INDEX_NUMBER_BITS) - 1)) - 1;
+                if shape_at(n as usize) == Some(shape) {
+                    return Ok(n);
+                }
+                at = (at + 1) % (SHAPES * 2);
+            }
             _ => at = (at + 1) % (SHAPES * 2),
         }
     }
@@ -763,7 +796,7 @@ fn shape_number(shape: Shape, address: u64) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            let numbered = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h);
+            let numbered = VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h);
             let Some((n, new)) = numbered else {
                 // (Full: counted as the shape it would have been.)
                 bound::would_shape(&shape, h, address);
@@ -912,7 +945,7 @@ impl Views {
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        SHAPE_INDEX[place].store(index_word(shape_mark(h), at as u32), std::sync::atomic::Ordering::Release);
         bound::shapes_reached(self.shapes);
         Some((at as u32, true))
     }
@@ -1125,7 +1158,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1139,7 +1172,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1567,7 +1600,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1603,12 +1636,26 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = bound::guard();
+            // Fast path: shared read lock so recording threads never serialize
+            // on `VIEWS` when the entry is live and needs no guard mutation.
+            {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                let (view, current) = views.list.get(i as usize)?;
+                if *current == generation {
+                    if guard == bound::Guard::Off || !matches!(view, View::Placed(..)) {
+                        return Some(view.clone());
+                    }
+                } else if guard != bound::Guard::On || bound::marked(i).0 == 0 {
+                    return None;
+                }
+            }
+            let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             if *current != generation {
                 // A record of an entry of a placed view the bound ended: its
                 // view from the grave while it has it (`bound`).
-                if bound::guard() == bound::Guard::On && bound::marked(i).0 != 0 {
+                if guard == bound::Guard::On && bound::marked(i).0 != 0 {
                     if let Some((view, age)) = views.grave_view(i, generation) {
                         bound::add_now(bound::C::BoundRecovered);
                         if age != 0 {
@@ -1620,7 +1667,6 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
                 }
                 return None;
             }
-            let guard = bound::guard();
             if guard != bound::Guard::Off && matches!(view, View::Placed(..)) {
                 let view = view.clone();
                 views.placed_used(i, guard);

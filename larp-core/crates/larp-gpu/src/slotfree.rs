@@ -75,7 +75,41 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// The waiting slots, oldest first, and how many of them from the front
+/// carry their stamp. Stamps are only ever taken in queue order, up to the
+/// first entry whose frames are not yet over, so the stamped ones are always
+/// a prefix: [`Queue::stamp`] resumes at `self.stamped` instead of walking
+/// the whole queue from the front at every free (O(1) amortized vs O(n^2)).
+struct Queue {
+    entries: VecDeque<Waiting>,
+    stamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self { entries: VecDeque::new(), stamped: 0 }
+    }
+
+    fn stamp(&mut self, frame: u64, started: u64) {
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+            self.stamped += 1;
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Waiting> {
+        let w = self.entries.pop_front()?;
+        if w.stamp != 0 {
+            self.stamped -= 1;
+        }
+        Some(w)
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -132,8 +166,8 @@ pub fn defer(slot: u64) {
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        q.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
     }
     send();
 }
@@ -153,21 +187,13 @@ pub(crate) fn send() {
     let mut early = 0u64;
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.entries.is_empty() {
             return;
         }
         // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
+        q.stamp(frame, started);
+        while let Some(w) = q.entries.front() {
+            let over = q.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
@@ -267,7 +293,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \

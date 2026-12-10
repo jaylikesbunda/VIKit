@@ -177,10 +177,32 @@ impl Marks {
     }
 }
 
+/// Whether the title's own console cache write-back runs after the feed has
+/// heard the range. On x86, cache coherence already covers the bytes that the
+/// feed copies; skipping the title's write-back avoids pointless cache flushes
+/// and returns the expected end-of-range value (`address + len - 1`). Set
+/// `LARP_HEAP_WRITEBACK_TITLE=1` to run the original body.
+fn writeback_runs_title() -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    *RUNS.get_or_init(|| {
+        let runs = std::env::var_os("LARP_HEAP_WRITEBACK_TITLE").is_some_and(|v| v == "1");
+        if runs {
+            tracing::warn!("LARP_HEAP_WRITEBACK_TITLE=1: the title's own cache write-back runs after each range is heard");
+        }
+        runs
+    })
+}
+
+/// What the title's cache write-back returns for a range: the address of its
+/// last byte.
+fn writeback_result(address: usize, len: usize) -> u64 {
+    (address as u64).wrapping_add(len as u64).wrapping_sub(1)
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -200,7 +222,10 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    if writeback_runs_title() {
+        return original(address, len);
+    }
+    writeback_result(address, len)
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up

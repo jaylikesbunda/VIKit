@@ -608,11 +608,11 @@ fn line(exit: bool) {
     // The view table (lengths only).
     // (At exit a thread ended in it may hold the lock: then no line.)
     let (shapes, list, index, free, placed, queued, list_bytes, placed_all, grave, (kept_good, pinned, placed_free)) = {
-        let v = match super::VIEWS.try_lock() {
+        let v = match super::VIEWS.try_read() {
             Ok(v) => v,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) if exit => return,
-            Err(std::sync::TryLockError::WouldBlock) => super::VIEWS.lock().unwrap_or_else(|e| e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => super::VIEWS.read().unwrap_or_else(|e| e.into_inner()),
         };
         (
             v.shapes as u64,

@@ -598,6 +598,11 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // SAFETY: `entry` is the function table entry of `image` the
+            // lookup just gave.
+            if !unsafe { frame_register_in_stack(image, entry.cast(), context, low, high) } {
+                break;
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
@@ -618,6 +623,31 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// Whether the function of `entry` (three dwords: begin, end, unwind data,
+/// relative to `image`) can be unwound from `context` without reading
+/// outside the stack `low..high` through its frame register.
+///
+/// # Safety
+/// `entry` is a function table entry of the image mapped at `image`.
+unsafe fn frame_register_in_stack(image: u64, entry: *const u32, context: &CONTEXT, low: usize, high: usize) -> bool {
+    // SAFETY: by contract, the entry's third dword and the image's unwind
+    // data header it names (four bytes).
+    let frame_register = unsafe {
+        let unwind_data = entry.add(2).read_unaligned();
+        if unwind_data & 1 != 0 {
+            return false;
+        }
+        ((image as usize + unwind_data as usize) as *const u8).add(3).read() & 0xF
+    };
+    if frame_register == 0 {
+        return true;
+    }
+    // SAFETY: `Rax`..`R15` are sixteen consecutive quadwords of `CONTEXT`
+    // in register-number order.
+    let value = unsafe { (&raw const context.Rax).add(usize::from(frame_register)).read_unaligned() } as usize;
+    value >= low && value.saturating_add(8) <= high
 }
 
 /// `module+rva`, or the bare address.

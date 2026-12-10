@@ -150,7 +150,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -920,12 +920,12 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push_back((started, Retired(Box::new(object))));
 }
 
 /// `LARP_OPT_RELEASE_HELD`: host resources [`retire`]d while a submission
 /// ran, by the submission count they wait for (as [`RETIRED`]).
-static RETIRED_REAPED: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+static RETIRED_REAPED: Mutex<std::collections::VecDeque<(u64, ID3D12Resource)>> = Mutex::new(std::collections::VecDeque::new());
 
 /// [`retire`] of a host resource with `LARP_OPT_RELEASE_HELD`: to the
 /// reaper at once if no submission runs, else when [`bury`] finds its
@@ -944,7 +944,7 @@ fn retire_reaped(resource: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_REAPED.lock().unwrap_or_else(|e| e.into_inner()).push((started, resource));
+    RETIRED_REAPED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, resource));
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -957,31 +957,35 @@ fn bury(finished: u64) {
     if crate::renderopt::release_held() != 0 {
         let done: Vec<(u64, ID3D12Resource)> = {
             let mut retired = RETIRED_REAPED.lock().unwrap_or_else(|e| e.into_inner());
-            if retired.is_empty() {
-                Vec::new()
-            } else {
-                let (done, keep) = std::mem::take(&mut *retired).into_iter().partition(|(at, _)| *at <= finished);
-                *retired = keep;
-                done
+            let mut done = Vec::new();
+            while retired.front().is_some_and(|(at, _)| *at <= finished) {
+                if let Some(item) = retired.pop_front() {
+                    done.push(item);
+                }
             }
+            done
         };
-        let waited = done.iter().map(|(at, _)| *at).max().unwrap_or(0);
-        let back = crate::renderopt::reap(done.into_iter().map(|(_, r)| r).collect(), waited, false);
-        let _counted = crate::renderlocks::dropping(back.len()); // `LARP_RENDER_LOCKS=report`
-        let _t = (!back.is_empty()).then(|| crate::hoststall::begin(crate::hoststall::Kind::InlineDrop, 0)).flatten();
-        drop(back);
+        if !done.is_empty() {
+            let waited = done.iter().map(|(at, _)| *at).max().unwrap_or(0);
+            let back = crate::renderopt::reap(done.into_iter().map(|(_, r)| r).collect(), waited, false);
+            let _counted = crate::renderlocks::dropping(back.len()); // `LARP_RENDER_LOCKS=report`
+            let _t = (!back.is_empty()).then(|| crate::hoststall::begin(crate::hoststall::Kind::InlineDrop, 0)).flatten();
+            drop(back);
+        }
     }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
+        let mut done = Vec::new();
+        while retired.front().is_some_and(|(at, _)| *at <= finished) {
+            if let Some(item) = retired.pop_front() {
+                done.push(item);
+            }
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
         done
     };
+    if done.is_empty() {
+        return;
+    }
     let _counted = crate::renderlocks::dropping(done.len()); // `LARP_RENDER_LOCKS=report`
     let _t = crate::hoststall::begin(crate::hoststall::Kind::InlineDrop, 0); // `LARP_HOST_STALL`
     drop(done);
@@ -6688,14 +6692,17 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
-        let finished = FINISHED.load(Ordering::Acquire);
+        // Retire copy-queue lists on `copy_fence` rather than graphics
+        // `FINISHED` so a copy allocator can never be reset while still active
+        // on `copy_queue`.
+        // SAFETY: `copy_fence` lives for the process lifetime inside `Host`.
+        let copy_done = unsafe { self.copy_fence.GetCompletedValue() };
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= copy_done) {
                 *lease = None;
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| *n <= copy_done).map(|i| pool.swap_remove(i).2)
         };
         let list = match kept {
             Some(list) => list,
@@ -6756,7 +6763,8 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list));
+            let copy_mark = self.copy_sent.load(Ordering::Acquire) + 1;
+            keep_copy(copy_mark, (lease, list));
             for copy in run.iter().map(|&i| &copies[i]) {
                 COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
                 COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
@@ -6805,7 +6813,8 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list));
+            let copy_mark = self.copy_sent.load(Ordering::Acquire) + 1;
+            keep_copy(copy_mark, (lease, list));
             for copy in run.iter().map(|&i| &copies[i]) {
                 COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(1, Ordering::Relaxed);
                 COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
@@ -6826,7 +6835,7 @@ impl Host {
     /// wait in front, the counts, the fence left for
     /// [`Host::behind_copies`]); `LARP_RENDER_LOCKS`'s copy report is not fed
     /// from here.
-    pub(crate) fn copy_send_disjoint(&self, number: u64, to: &ID3D12Resource, pieces: &[CopyRef<'_>]) {
+    pub(crate) fn copy_send_disjoint(&self, _number: u64, to: &ID3D12Resource, pieces: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send_disjoint");
         if pieces.is_empty() {
             return;
@@ -6851,7 +6860,8 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("copies could not be sent on the copy queue ({e})"));
         }
-        keep_copy(number, (lease, list));
+        let copy_mark = self.copy_sent.load(Ordering::Acquire) + 1;
+        keep_copy(copy_mark, (lease, list));
         let bytes: u64 = pieces.iter().map(|p| p.len).sum();
         let class = CopyClass::Heap as usize;
         COPY_COUNTS[2 * class].fetch_add(pieces.len() as u64, Ordering::Relaxed);
@@ -8865,6 +8875,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            crate::heapfeed::flush_rebar_for_submit();
             presentq::title_send(self, queue);
             crate::cardzones::sending(self, queue);
             self.execute_split(submitted, queue, lists)?;
@@ -14653,30 +14664,38 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        let make_heap = |kind: D3D12_HEAP_TYPE| {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: size.max(1),
+                Properties: D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            let timed = crate::hoststall::begin(crate::hoststall::Kind::CardHeap, size); // `LARP_HOST_STALL`
+            // SAFETY: plain creation.
+            let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+            drop(timed);
+            made.ok().and(heap)
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        let timed = crate::hoststall::begin(crate::hoststall::Kind::CardHeap, size); // `LARP_HOST_STALL`
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-        drop(timed);
-        let heap = match made.ok().and(heap) {
-            Some(heap) => heap,
+        let mapped = if self.gpu_upload_supported && crate::heapfeed::direct_enabled() {
+            make_heap(D3D12_HEAP_TYPE_GPU_UPLOAD)
+                .and_then(|heap| self.uav_buffer_from(&heap, 0, size).map(|buffer| (buffer, heap)))
+        } else {
+            None
+        };
+        let (buffer, heap) = match mapped {
+            Some(made) => made,
             None => {
-                tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
-                return None;
+                let Some(heap) = make_heap(D3D12_HEAP_TYPE_DEFAULT) else {
+                    tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
+                    return None;
+                };
+                (self.uav_buffer_from(&heap, 0, size)?, heap)
             }
         };
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
