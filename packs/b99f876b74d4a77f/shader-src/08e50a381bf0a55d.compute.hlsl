@@ -13,6 +13,35 @@ RaytracingAccelerationStructure scene0 : register(t248, space1);
 
 RaytracingAccelerationStructure scene1 : register(t249, space1);
 
+#define RT_FETCH (__SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 10))
+#if RT_FETCH
+
+struct RtTriangle { bool has; float3 p0; float3 p1; float3 p2; };
+RtTriangle rt_none() { RtTriangle t = (RtTriangle)0; return t; }
+RtTriangle rt_corners(BuiltInTrianglePositions p)
+{
+    RtTriangle t;
+    t.has = true;
+    t.p0 = p.p0;
+    t.p1 = p.p1;
+    t.p2 = p.p2;
+    return t;
+}
+
+#define RT_COMMITTED(instances, q) rt_corners(q.CommittedTriangleObjectPositions())
+bool rt_has(RtTriangle t) { return t.has; }
+
+uint rt_word(RtTriangle t, uint at)
+{
+    float3 c = at < 12u ? t.p0 : (at < 24u ? t.p1 : t.p2);
+    uint i = (at % 12u) >> 2u;
+    return asuint(i == 0u ? c.x : (i == 1u ? c.y : c.z));
+}
+uint3 rt_words3(RtTriangle t, uint at) { return uint3(rt_word(t, at), rt_word(t, at + 4u), rt_word(t, at + 8u)); }
+
+void rt_count(uint i, bool lanes) {}
+#else
+
 RWByteAddressBuffer rt_pool : register(u254, space1);
 
 RWByteAddressBuffer rt_instances0 : register(u248, space1);
@@ -43,6 +72,17 @@ void rt_count(uint i, bool lanes)
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
 }
+
+struct RtTriangle { uint at; };
+RtTriangle rt_none() { RtTriangle t; t.at = RT_NONE; return t; }
+RtTriangle rt_in(uint at) { RtTriangle t; t.at = at; return t; }
+
+#define RT_COMMITTED(instances, q) rt_in(rt_triangle(instances.Load(4u * q.CommittedInstanceIndex()), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex()))
+bool rt_has(RtTriangle t) { return t.at != RT_NONE; }
+
+uint rt_word(RtTriangle t, uint at) { return rt_pool.Load(t.at + at); }
+uint3 rt_words3(RtTriangle t, uint at) { return rt_pool.Load3(t.at + at); }
+#endif
 cbuffer _63_65 : register(b0, space0)
 {
     float4 _65_m0[5] : packoffset(c0);
@@ -651,7 +691,7 @@ void comp_main()
                                     uint rq1_index = 0u;
                                     uint rq1_geom = 0u;
                                     uint rq1_prim = 0u;
-                                    uint rq1_tri = RT_NONE;
+                                    RtTriangle rq1_tri = rt_none();
                                     float3x4 rq1_o2w = (float3x4)0;
                                     float2 rq1_bary = float2(0.0f, 0.0f);
                                     bool rq1_front = false;
@@ -1393,7 +1433,7 @@ void comp_main()
                                                 rq1_index = rq.CommittedInstanceIndex();
                                                 rq1_geom = rq.CommittedGeometryIndex();
                                                 rq1_prim = rq.CommittedPrimitiveIndex();
-                                                rq1_tri = rt_triangle(rt_instances0.Load(4u * rq.CommittedInstanceIndex()), rq.CommittedGeometryIndex(), rq.CommittedPrimitiveIndex());
+                                                rq1_tri = RT_COMMITTED(rt_instances0, rq);
                                                 rq1_o2w = rq.CommittedObjectToWorld3x4();
                                             }
                                         }
@@ -1582,7 +1622,7 @@ void comp_main()
                                             {
                                                 uint _11238 = 7u & _10952;
 
-                                                bool _11239 = rq1_tri != RT_NONE;
+                                                bool _11239 = rt_has(rq1_tri);
                                                 rt_count(0u, true);
                                                 rt_count(1u, _11239);
                                                 bool _11240 = !_11239;
@@ -1647,9 +1687,9 @@ void comp_main()
                                                     uint _11466 = asuint(_11463.x);
                                                     uint _11476 = min((_205 + _11466), 999999u);
                                                     uint _11481 = min((asuint(_11463.y) + (_11422 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _11483 = rt_pool.Load(rq1_tri + 12u);
-                                                    uint _11486 = rt_pool.Load(rq1_tri + 12u + 4u);
-                                                    uint _11489 = rt_pool.Load(rq1_tri + 12u + 8u);
+                                                    uint _11483 = rt_word(rq1_tri, 12u);
+                                                    uint _11486 = rt_word(rq1_tri, 12u + 4u);
+                                                    uint _11489 = rt_word(rq1_tri, 12u + 8u);
                                                     float3 _11491 = asfloat(uint3(_11483, _11486, _11489));
                                                     float _11492 = _11491.x;
                                                     float _11494 = _11491.y;
@@ -1660,9 +1700,9 @@ void comp_main()
                                                     uint _11515 = asuint(_11512.x);
                                                     uint _11525 = min((_205 + _11515), 999999u);
                                                     uint _11530 = min((asuint(_11512.y) + (_11431 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _11532 = rt_pool.Load(rq1_tri + 0u);
-                                                    uint _11535 = rt_pool.Load(rq1_tri + 0u + 4u);
-                                                    uint _11538 = rt_pool.Load(rq1_tri + 0u + 8u);
+                                                    uint _11532 = rt_word(rq1_tri, 0u);
+                                                    uint _11535 = rt_word(rq1_tri, 0u + 4u);
+                                                    uint _11538 = rt_word(rq1_tri, 0u + 8u);
                                                     float3 _11540 = asfloat(uint3(_11532, _11535, _11538));
                                                     float _11541 = _11540.x;
                                                     float _11543 = _11540.y;
@@ -1673,7 +1713,7 @@ void comp_main()
                                                     uint _11565 = asuint(_11562.x);
                                                     uint _11575 = min((_205 + _11565), 999999u);
                                                     uint _11580 = min((asuint(_11562.y) + (_11440 & 65535u)), 2147483584u) >> 2u;
-                                                    float3 _11590 = asfloat(rt_pool.Load3(rq1_tri + 24u));
+                                                    float3 _11590 = asfloat(rt_words3(rq1_tri, 24u));
                                                     rt_count(2u, !(dot(cross(_11491 - _11540, _11590 - _11540), cross(_11491 - _11540, _11590 - _11540)) > 0.0f));
                                                     float _11591 = _11590.x;
                                                     float _11593 = _11590.y;
@@ -2350,7 +2390,7 @@ void comp_main()
                                     uint rq2_index = 0u;
                                     uint rq2_geom = 0u;
                                     uint rq2_prim = 0u;
-                                    uint rq2_tri = RT_NONE;
+                                    RtTriangle rq2_tri = rt_none();
                                     float3x4 rq2_o2w = (float3x4)0;
                                     float2 rq2_bary = float2(0.0f, 0.0f);
                                     bool rq2_front = false;
@@ -3024,7 +3064,7 @@ void comp_main()
                                                 rq2_index = rq.CommittedInstanceIndex();
                                                 rq2_geom = rq.CommittedGeometryIndex();
                                                 rq2_prim = rq.CommittedPrimitiveIndex();
-                                                rq2_tri = rt_triangle(rt_instances0.Load(4u * rq.CommittedInstanceIndex()), rq.CommittedGeometryIndex(), rq.CommittedPrimitiveIndex());
+                                                rq2_tri = RT_COMMITTED(rt_instances0, rq);
                                                 rq2_o2w = rq.CommittedObjectToWorld3x4();
                                             }
                                         }
@@ -3212,7 +3252,7 @@ void comp_main()
                                             {
                                                 uint _5629 = 7u & _5346;
 
-                                                bool _5630 = rq2_tri != RT_NONE;
+                                                bool _5630 = rt_has(rq2_tri);
                                                 rt_count(3u, true);
                                                 rt_count(4u, _5630);
                                                 bool _5631 = !_5630;
@@ -3277,9 +3317,9 @@ void comp_main()
                                                     uint _5862 = asuint(_5859.x);
                                                     uint _5872 = min((_205 + _5862), 999999u);
                                                     uint _5877 = min((asuint(_5859.y) + (_5818 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _5879 = rt_pool.Load(rq2_tri + 12u);
-                                                    uint _5882 = rt_pool.Load(rq2_tri + 12u + 4u);
-                                                    uint _5885 = rt_pool.Load(rq2_tri + 12u + 8u);
+                                                    uint _5879 = rt_word(rq2_tri, 12u);
+                                                    uint _5882 = rt_word(rq2_tri, 12u + 4u);
+                                                    uint _5885 = rt_word(rq2_tri, 12u + 8u);
                                                     float3 _5887 = asfloat(uint3(_5879, _5882, _5885));
                                                     float _5888 = _5887.x;
                                                     float _5890 = _5887.y;
@@ -3290,9 +3330,9 @@ void comp_main()
                                                     uint _5911 = asuint(_5908.x);
                                                     uint _5921 = min((_205 + _5911), 999999u);
                                                     uint _5926 = min((asuint(_5908.y) + (_5827 & 65535u)), 2147483584u) >> 2u;
-                                                    uint _5928 = rt_pool.Load(rq2_tri + 0u);
-                                                    uint _5931 = rt_pool.Load(rq2_tri + 0u + 4u);
-                                                    uint _5934 = rt_pool.Load(rq2_tri + 0u + 8u);
+                                                    uint _5928 = rt_word(rq2_tri, 0u);
+                                                    uint _5931 = rt_word(rq2_tri, 0u + 4u);
+                                                    uint _5934 = rt_word(rq2_tri, 0u + 8u);
                                                     float3 _5936 = asfloat(uint3(_5928, _5931, _5934));
                                                     float _5937 = _5936.x;
                                                     float _5939 = _5936.y;
@@ -3303,7 +3343,7 @@ void comp_main()
                                                     uint _5961 = asuint(_5958.x);
                                                     uint _5971 = min((_205 + _5961), 999999u);
                                                     uint _5976 = min((asuint(_5958.y) + (_5836 & 65535u)), 2147483584u) >> 2u;
-                                                    float3 _5986 = asfloat(rt_pool.Load3(rq2_tri + 24u));
+                                                    float3 _5986 = asfloat(rt_words3(rq2_tri, 24u));
                                                     rt_count(5u, !(dot(cross(_5887 - _5936, _5986 - _5936), cross(_5887 - _5936, _5986 - _5936)) > 0.0f));
                                                     float _5987 = _5986.x;
                                                     float _5989 = _5986.y;

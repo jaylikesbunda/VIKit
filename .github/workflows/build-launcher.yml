@@ -46,34 +46,35 @@ jobs:
             larp-core
             launcher/src-tauri
 
-      - name: Build tracked larp runtime
-        working-directory: larp-core
-        run: cargo build -p larp --release --locked
-
-      - name: Download pinned DXC and verify SHA-256
+      - name: Download pinned DXC 1.10 and verify SHA-256
         shell: pwsh
         run: |
-          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip"
-          $zip = Join-Path $env:RUNNER_TEMP "dxc_2026_09_29.zip"
-          $zipSha = "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1"
-          $dxcSha = "aa7965b3763d9c710baaa5a28cedcc633449962a75d1391d161a85304a41b3e2"
+          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "dxc_2026_11_26.zip"
+          $zipSha = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
+          $dxcSha = "b72f208e5df4d40c7eb52a241942f49f88dccc377af6701b4b575f80a8b1cc0c"
           Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
           $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $zipSha) { throw "DXC archive SHA-256 mismatch: $actual" }
-          $root = Join-Path $env:RUNNER_TEMP "dxc-1.9.2609"
+          $root = Join-Path $env:RUNNER_TEMP "dxc-1.10.2611"
           Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
           $dxc = Join-Path $root "bin/x64/dxc.exe"
           if (-not (Test-Path -LiteralPath $dxc)) { throw "dxc.exe not found in the pinned archive" }
           $actual = (Get-FileHash -LiteralPath $dxc -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $dxcSha) { throw "dxc.exe SHA-256 mismatch: $actual" }
           "VIKIT_DXC=$dxc" >> $env:GITHUB_ENV
+          "DXC=$dxc" >> $env:GITHUB_ENV
 
-      - name: Compile the source Title Pack with pinned DXC
+      - name: Build tracked larp runtime
+        working-directory: larp-core
+        run: cargo build -p larp --release --locked
+
+      - name: Compile the source Title Pack with pinned DXC 1.10
         working-directory: .
         shell: pwsh
         run: |
           $out = Join-Path $env:GITHUB_WORKSPACE "launcher/src-tauri/target/title-pack"
-          python -I scripts/build_title_pack.py packs/b99f876b74d4a77f $out --dxc $env:VIKIT_DXC --require-count 86
+          python -I scripts/build_title_pack.py packs/b99f876b74d4a77f $out --dxc $env:VIKIT_DXC --require-count 86 --require-6-10-count 6
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "VIKIT_EMBED_TITLE_PACK=$out" >> $env:GITHUB_ENV
 

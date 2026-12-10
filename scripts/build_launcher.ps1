@@ -15,7 +15,7 @@ if (-not (Test-Path $Larp)) { throw "larp.exe not found: $Larp (cargo build -p l
 
 $packSource = Join-Path $root "packs\b99f876b74d4a77f"
 $packOut = Join-Path $root "launcher\src-tauri\target\title-pack"
-python -I (Join-Path $root "scripts\build_title_pack.py") $packSource $packOut --dxc $Dxc --require-count 86
+python -I (Join-Path $root "scripts\build_title_pack.py") $packSource $packOut --dxc $Dxc --require-count 86 --require-6-10-count 6
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $env:VIKIT_EMBED_LARP = (Resolve-Path $Larp).Path
