@@ -78,6 +78,7 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod lane;
 mod finals;
 pub mod cardzones;
 mod busacct;

@@ -389,12 +389,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     };
     let mut code = ffx::ERROR;
     let mut ran = false;
+    // With lanes on, settle queued calls before inspecting or cutting the list.
+    crate::list::settle(title_list, crate::lane::Why::Upscaler);
     // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): the evaluate draws and
     // sets graphics state; a compute-type list continues on a direct part.
     if !crate::list::go_direct(title_list, crate::computegate::Class::ForeignEvaluate) {
         return ffx::ERROR;
     }
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_settled(title_list, |list, state| {
         ran = true;
         crate::cardzones::own_all(list, "layer: upscaler evaluate (FSR)"); // `LARP_CARD_TIMES=all`
         let named = title.resources.map(|r| r.resource as This);

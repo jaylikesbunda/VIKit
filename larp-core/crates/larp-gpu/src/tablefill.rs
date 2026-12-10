@@ -104,6 +104,19 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     })
 }
 
+/// The slots a table of `layout` has, each a record of 32 bytes: the 16 bits
+/// at +8 of the layout ([`entries`] reads the same). Used by `crate::list`'s
+/// lane table thunk (`crate::lane`) to snapshot a filled transient table.
+#[inline]
+pub(crate) fn slots_of(layout: u64) -> u32 {
+    if layout == 0 {
+        return 0;
+    }
+    // SAFETY: a layout the title's fill was given, title data that stands
+    // while its shader does.
+    u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {

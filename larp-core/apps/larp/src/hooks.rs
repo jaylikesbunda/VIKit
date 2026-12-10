@@ -746,7 +746,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
         let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
         Some((zone, before))
     });
+    let recorded = larp_hle::lane::records_phase(true);
     let result = original(phase);
+    larp_hle::lane::records_phase(recorded);
     if let Some((_zone, before)) = named {
         guard("frame_render_phase_invoke", || {
             larp_hle::cardzones::title_records(before);
@@ -755,12 +757,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or with lanes on (`LARP_LANES`):
+/// detours the title's call of a render phase in the image at `base`, if it
+/// is a build we have it for, so the zones of the card's time are grouped by
+/// the phase whose work they are, and so only the list calls of a phase are
+/// run behind the title's threads. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !larp_hle::lane::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -785,7 +788,10 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Ok(()) => {
+            larp_hle::lane::phases_told();
+            tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
     }
 }

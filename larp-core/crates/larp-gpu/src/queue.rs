@@ -718,6 +718,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    if crate::lane::on() {
+        // The lists' calls run behind the title's threads: all of them have
+        // run before a submission looks at what they recorded.
+        // SAFETY: the title passes `count` lists.
+        for &list in unsafe { std::slice::from_raw_parts(lists, count as usize) } {
+            crate::list::settle(list, crate::lane::Why::Submit);
+        }
+    }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

@@ -1,0 +1,977 @@
+//! List calls run behind the title's threads (`LARP_LANES=1..=4` or `step`;
+//! off by default until verified on live flights).
+//!
+//! Ported from Velox (`crates/velox-gpu/src/lane.rs`, GPL-3.0-or-later,
+//! commits `21616a1`, `fe7c473`, `430ecc1`), adapted for `larp-core`.
+//!
+//! With lanes enabled a title command list gets a vtable of thunks. Each thunk
+//! copies what its call reads at the call site (pointed-to arguments into an
+//! [`Arena`], a filled transient table's descriptor records, target/depth view
+//! records, and calling-thread notes like `tablefill::noted` / `rootsize`),
+//! then queues the call onto a lane thread. The lane thread executes the real
+//! list method in the title's exact call order while the title thread returns
+//! immediately to game recording work.
+//!
+//! Calls outside a title render phase (when the front end installs the render
+//! phase hook via [`phases_told`] / [`records_phase`]) and with no queued work
+//! pending run inline on the calling thread. Submissions (`queue::execute`),
+//! RT build/trace hooks (`list::with_recording`, `list::rt_boundary`,
+//! `list::rt_trace_cut`), upscaler passes (`dlss`, `fsr`), cross-thread list
+//! handovers, and list releases call [`settle`] first.
+//!
+//! `LARP_LANES=step` runs calls on a lane thread one at a time, waiting after
+//! every call to separate hand-over/snapshot bugs from ordering bugs.
+
+use std::cell::{Cell, UnsafeCell};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, WaitOnAddress,
+    WakeByAddressAll,
+};
+
+use crate::object::This;
+
+/// Whether list calls are run behind the title's threads.
+pub fn on() -> bool {
+    mode().0 != 0
+}
+
+/// The lanes a title thread has at most (0: lanes are off), and whether
+/// every call is waited for. `LARP_LANES=1` to `4`, or `step` (one lane,
+/// each call waited for).
+fn mode() -> (usize, bool) {
+    static MODE: OnceLock<(usize, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_LANES").as_deref() {
+        Ok("step") => {
+            tracing::warn!("LARP_LANES=step: list calls are run on lane threads, each waited for");
+            (1, true)
+        }
+        Ok(n) => match n.trim().parse::<usize>() {
+            Ok(n @ 1..=MOST) => {
+                tracing::warn!(
+                    "LARP_LANES: list calls are run behind the title's threads, {n} lanes a thread at most"
+                );
+                (n, false)
+            }
+            _ => (0, false),
+        },
+        _ => (0, false),
+    })
+}
+
+/// The most lanes of one title thread.
+const MOST: usize = 4;
+
+/// How a queued call is run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub(crate) enum Run {
+    /// `f(this, a[0], .., a[6])`: a method whose arguments are integers and
+    /// pointers (a method that takes fewer ignores the rest).
+    Plain,
+    /// `f(this, a[0] as f32 bits, a[1] as f32 bits)`.
+    Floats,
+    /// The depth clear: `f(this, a[0], a[1], a[2] as f32 bits, a[3], a[4], a[5])`.
+    ClearDepth,
+    /// `a[0]` is a `Box<Box<dyn FnOnce() + Send>>`, run and dropped.
+    Boxed,
+}
+
+/// A queued call.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct Call {
+    run: Run,
+    f: *const (),
+    this: This,
+    a: [u64; 7],
+    /// The side of the list it is a call of: its count of calls run.
+    side: *const Side,
+}
+
+/// Calls a lane holds at most: a title thread that gets further ahead waits.
+const SLOTS: usize = 1 << 15;
+
+#[repr(align(64))]
+struct Padded<T>(T);
+
+/// A queue of one title thread's calls and the thread that runs it.
+pub(crate) struct Lane {
+    /// The title thread it is a lane of ([`Set::id`]).
+    set: usize,
+    ring: Box<[UnsafeCell<Call>]>,
+    /// Calls queued so far: written by the title's thread.
+    tail: Padded<AtomicUsize>,
+    /// Calls run so far: written by the lane's thread.
+    head: Padded<AtomicUsize>,
+    /// The lane's thread found nothing and is about to park, or parked.
+    asleep: Padded<AtomicBool>,
+    thread: OnceLock<std::thread::Thread>,
+    /// The thread's handle, kept for [`Lane::lift`], and the priority it
+    /// runs at when nobody waits for it.
+    handle: OnceLock<(usize, i32)>,
+    /// Threads waiting for calls of this lane right now ([`Lane::lift`]).
+    waiters: std::sync::Mutex<u32>,
+}
+
+// SAFETY: one thread writes the ring's slots from `tail` on and another reads
+// those before `tail`; the rest are atomics.
+unsafe impl Sync for Lane {}
+unsafe impl Send for Lane {}
+
+static LANES: AtomicUsize = AtomicUsize::new(0);
+static SETS: AtomicUsize = AtomicUsize::new(1);
+
+/// A title thread's lanes.
+struct Set {
+    /// The thread's number among those that record (from 1).
+    id: usize,
+    lanes: [Cell<*const Lane>; MOST],
+    made: Cell<usize>,
+}
+
+thread_local! {
+    static MINE: Cell<*const Set> = const { Cell::new(std::ptr::null()) };
+    /// This is a lane's thread.
+    static RUNS: Cell<bool> = const { Cell::new(false) };
+    /// The thread is recording a render phase of the title's ([`records_phase`]).
+    static PHASE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The front end tells render phases ([`phases_told`]).
+static TOLD: AtomicBool = AtomicBool::new(false);
+
+/// The front end has placed its detour of the title's call of a render
+/// phase and will say [`records_phase`] around each: from now on only the
+/// calls made in a phase are queued (and those behind them).
+pub fn phases_told() {
+    TOLD.store(true, Ordering::Relaxed);
+    if on() {
+        tracing::info!(
+            "lanes: the front end tells the title's render phases: only the list calls of a phase are run behind its thread"
+        );
+    }
+}
+
+/// The calling thread begins to record a render phase of the title's
+/// (`yes`) or has ended one; what was said before is returned, for the
+/// caller to put back.
+pub fn records_phase(yes: bool) -> bool {
+    PHASE.replace(yes)
+}
+
+/// Whether a call of the list made now is queued: in a render phase, or
+/// behind calls of the list that have not run yet (which it must not
+/// overtake). Otherwise the list is the calling thread's alone and the
+/// method runs here.
+#[inline]
+pub(crate) fn queues(side: &Side) -> bool {
+    if side.ran.0.load(Ordering::Acquire) != side.queued.0.load(Ordering::Relaxed) {
+        return true;
+    }
+    PHASE.get() || !TOLD.load(Ordering::Relaxed)
+}
+
+/// The calling thread's lanes, the first made at its first call. Lanes are
+/// never ended: a title thread that records once records every frame.
+#[inline]
+fn mine() -> &'static Set {
+    let at = MINE.get();
+    if !at.is_null() {
+        // SAFETY: leaked below.
+        return unsafe { &*at };
+    }
+    let set: &'static Set = Box::leak(Box::new(Set {
+        id: SETS.fetch_add(1, Ordering::Relaxed),
+        lanes: [const { Cell::new(std::ptr::null()) }; MOST],
+        made: Cell::new(0),
+    }));
+    MINE.set(set);
+    set
+}
+
+/// Calls a lane may have waiting before its thread is given another lane
+/// (while it has fewer than `LARP_LANES`): a thread that records little
+/// keeps one.
+const ENOUGH: usize = 32;
+
+impl Set {
+    /// The lane for a recording that begins: the one with the fewest calls
+    /// waiting, a new one if that has [`ENOUGH`] and the thread may have
+    /// more.
+    fn pick(&self) -> *mut Lane {
+        let made = self.made.get();
+        let (mut best, mut least) = (std::ptr::null::<Lane>(), usize::MAX);
+        for lane in &self.lanes[..made] {
+            // SAFETY: lanes are leaked.
+            let l = unsafe { &*lane.get() };
+            let waiting = l.tail.0.load(Ordering::Relaxed).wrapping_sub(l.head.0.load(Ordering::Relaxed));
+            if waiting < least {
+                (best, least) = (lane.get(), waiting);
+            }
+        }
+        if (best.is_null() || least >= ENOUGH) && made < mode().0.clamp(1, MOST) {
+            let lane = make(self.id);
+            self.lanes[made].set(lane);
+            self.made.set(made + 1);
+            return std::ptr::from_ref(lane).cast_mut();
+        }
+        best.cast_mut()
+    }
+}
+
+#[cold]
+fn make(set: usize) -> &'static Lane {
+    let empty = Call {
+        run: Run::Plain,
+        f: std::ptr::null(),
+        this: std::ptr::null(),
+        a: [0; 7],
+        side: std::ptr::null(),
+    };
+    let lane: &'static Lane = Box::leak(Box::new(Lane {
+        set,
+        ring: (0..SLOTS).map(|_| UnsafeCell::new(empty)).collect(),
+        tail: Padded(AtomicUsize::new(0)),
+        head: Padded(AtomicUsize::new(0)),
+        asleep: Padded(AtomicBool::new(false)),
+        thread: OnceLock::new(),
+        handle: OnceLock::new(),
+        waiters: std::sync::Mutex::new(0),
+    }));
+    let n = LANES.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a plain query of the calling thread.
+    let inherited = unsafe { GetThreadPriority(GetCurrentThread()) };
+    let priority = match std::env::var("LARP_LANE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+    {
+        Some(asked @ -2..=2) => asked,
+        _ => inherited,
+    };
+    let spawned = std::thread::Builder::new()
+        .name(format!("larp-lane-{n}"))
+        .stack_size(8 << 20)
+        .spawn(move || {
+            // SAFETY: sets the calling thread's own priority; a refusal leaves it normal.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority)) };
+            work(lane)
+        });
+    match spawned {
+        Ok(handle) => {
+            let _ = lane.thread.set(handle.thread().clone());
+            use std::os::windows::io::AsRawHandle;
+            let _ = lane.handle.set((handle.as_raw_handle() as usize, priority));
+            // Lanes are never ended: the handle is kept for the process's life.
+            std::mem::forget(handle);
+        }
+        Err(e) => crate::host::fail(format_args!("lanes: no thread for a lane: {e}")),
+    }
+    tracing::debug!(lane = n, thread = set, "lanes: a lane is made for a title thread that records lists");
+    lane
+}
+
+/// What a list keeps for its lane (`crate::list` `List::lane`).
+pub(crate) struct Side {
+    /// Calls queued for the list, by the title's thread.
+    queued: Padded<AtomicU64>,
+    /// Calls of the list run, by the lane's thread.
+    ran: Padded<AtomicU64>,
+    /// The count of calls run that a thread waits for ([`settle`]; the
+    /// least, if several wait; `u64::MAX` for nobody): the lane's thread
+    /// wakes the waiters when it gets there, not at every call before.
+    wanted: AtomicU64,
+    /// The lane its calls are queued on (null: none yet).
+    lane: AtomicPtr<Lane>,
+    /// Memory for what the calls of the recording point at. The title's
+    /// thread's alone, until it is handed over at the next reset.
+    arena: UnsafeCell<Arena>,
+}
+
+// SAFETY: `arena` is touched by the one thread recording the list (D3D12's
+// rule for a list), the rest are atomics.
+unsafe impl Sync for Side {}
+unsafe impl Send for Side {}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self {
+            queued: Padded(AtomicU64::new(0)),
+            ran: Padded(AtomicU64::new(0)),
+            wanted: AtomicU64::new(u64::MAX),
+            lane: AtomicPtr::new(std::ptr::null_mut()),
+            arena: UnsafeCell::new(Arena::default()),
+        }
+    }
+}
+
+const CHUNK: usize = 64 << 10;
+
+static SPARE: std::sync::Mutex<Vec<Box<[u8]>>> = std::sync::Mutex::new(Vec::new());
+/// Chunks kept for the next recordings (64 MiB max).
+const SPARE_MOST: usize = 1024;
+
+/// A recording's memory: chunks filled one after the other, and blocks of
+/// their own for what is larger than a chunk.
+#[derive(Default)]
+pub(crate) struct Arena {
+    chunks: Vec<Box<[u8]>>,
+    /// Bytes used of the last chunk.
+    used: usize,
+    large: Vec<Box<[u8]>>,
+}
+
+impl Arena {
+    /// `len` bytes on 16, zeroed or of an earlier recording.
+    fn take(&mut self, len: usize) -> *mut u8 {
+        let len = len.next_multiple_of(16).max(16);
+        if len > CHUNK / 4 {
+            self.large.push(vec![0u8; len + 16].into_boxed_slice());
+            let block = self.large.last_mut().map_or(std::ptr::null_mut(), |b| b.as_mut_ptr());
+            // SAFETY: the offset is below 16 and the block has 16 bytes to spare.
+            return unsafe { block.add(block.align_offset(16)) };
+        }
+        if self.chunks.is_empty() || self.used + len > CHUNK {
+            let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            self.chunks.push(spare.unwrap_or_else(|| vec![0u8; CHUNK + 16].into_boxed_slice()));
+            let start = self.chunks.last().map_or(0, |c| c.as_ptr().align_offset(16));
+            self.used = start;
+        }
+        let chunk = self.chunks.last_mut().map_or(std::ptr::null_mut(), |c| c.as_mut_ptr());
+        // SAFETY: `used + len` is within the chunk (checked above; a new chunk
+        // has `CHUNK + 16` bytes and starts at most 15 in).
+        let at = unsafe { chunk.add(self.used) };
+        self.used += len;
+        at
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.len() < SPARE_MOST
+            && let Some(chunk) = self.chunks.pop()
+        {
+            spare.push(chunk);
+        }
+    }
+}
+
+impl Side {
+    /// `len` bytes of the recording's memory, on 16, for the caller to
+    /// write.
+    ///
+    /// # Safety
+    /// The caller is the thread recording the list.
+    pub(crate) unsafe fn room(&self, len: usize) -> *mut u8 {
+        // SAFETY: the recording thread's alone (the type's note).
+        unsafe { (*self.arena.get()).take(len) }
+    }
+
+    /// A copy of `len` bytes at `from` in the recording's memory (null for
+    /// null or nothing). The title's recording thread only.
+    ///
+    /// # Safety
+    /// `from` is readable for `len` bytes, and the caller is the thread
+    /// recording the list.
+    pub(crate) unsafe fn copy(&self, from: *const u8, len: usize) -> *mut u8 {
+        if from.is_null() || len == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the recording thread's alone (the type's note).
+        let at = unsafe { (*self.arena.get()).take(len) };
+        // SAFETY: `at` has `len` bytes of ours; `from` is the caller's word.
+        unsafe { std::ptr::copy_nonoverlapping(from, at, len) };
+        at
+    }
+
+    /// `count` items of `T` at `from`, copied ([`Side::copy`]).
+    ///
+    /// # Safety
+    /// As [`Side::copy`], for `count` items.
+    pub(crate) unsafe fn items<T: Copy>(&self, from: *const T, count: u32) -> *mut T {
+        // SAFETY: the caller's.
+        unsafe { self.copy(from.cast(), count as usize * size_of::<T>()).cast() }
+    }
+
+    /// The recording's memory so far, for the lane to drop once it has run
+    /// what points into it: taken at a reset, the next recording starts
+    /// with none.
+    ///
+    /// # Safety
+    /// The caller is the thread recording the list.
+    pub(crate) unsafe fn hand_over(&self) -> Arena {
+        // SAFETY: the recording thread's alone.
+        unsafe { std::mem::take(&mut *self.arena.get()) }
+    }
+}
+
+/// Calls queued before checking whether a sleeping lane needs waking
+/// (power of two). Short tails are woken by [`flush`] on list `Close`,
+/// [`queue_boxed`], [`full`], and [`wait_for`]. `LARP_LANE_WAKE_BATCH=0`
+/// restores per-call `SeqCst` tail stores and asleep checks.
+const WAKE_BATCH: usize = 32;
+
+fn wake_batch() -> bool {
+    static BATCH: OnceLock<bool> = OnceLock::new();
+    *BATCH.get_or_init(|| {
+        let on = !std::env::var_os("LARP_LANE_WAKE_BATCH").is_some_and(|v| v == "0");
+        if !on {
+            tracing::warn!("LARP_LANE_WAKE_BATCH=0: per-call SeqCst tail store and unbatched wake checks");
+        }
+        on
+    })
+}
+
+/// Wakes `lane` at most once per sleep episode (Dekker pair with `work`'s
+/// `asleep.store(true, SeqCst)` + `tail.load(Acquire)`).
+#[inline]
+fn maybe_wake(lane: &Lane) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if lane.asleep.0.load(Ordering::Relaxed) && lane.asleep.0.swap(false, Ordering::AcqRel) {
+        wake(lane);
+    }
+}
+
+/// Ensures the lane currently holding `side` is awake so a short tail batch
+/// (< [`WAKE_BATCH`] calls) does not wait for the lane's park timeout.
+#[inline]
+pub(crate) fn flush(side: &Side) {
+    let lane = side.lane.load(Ordering::Relaxed);
+    if !lane.is_null() {
+        // SAFETY: lanes are leaked.
+        maybe_wake(unsafe { &*lane });
+    }
+}
+
+/// Queues a call of the list `this`, whose side is `side`, on the calling
+/// thread's lane: `f` with `a`, run as `run` says. The side outlives the
+/// call's run (a list's release waits for the lane).
+#[inline]
+pub(crate) fn queue(side: &Side, run: Run, f: *const (), this: This, a: [u64; 7]) {
+    let call = Call { run, f, this, a, side };
+    let set = mine();
+    let mut lane_at = side.lane.load(Ordering::Relaxed);
+    // SAFETY: lanes are leaked.
+    if lane_at.is_null() || unsafe { (*lane_at).set } != set.id {
+        // Another thread recorded it last: what that left is run first.
+        settle(side, Why::Taken);
+        lane_at = set.pick();
+        side.lane.store(lane_at, Ordering::Relaxed);
+    }
+    // SAFETY: as above.
+    let lane = unsafe { &*lane_at };
+    let tail = lane.tail.0.load(Ordering::Relaxed);
+    if tail.wrapping_sub(lane.head.0.load(Ordering::Acquire)) >= SLOTS {
+        full(lane, tail);
+    }
+    // SAFETY: the slot at `tail` is the queueing thread's until `tail` moves.
+    unsafe { lane.ring[tail & (SLOTS - 1)].get().write(call) };
+    side.queued.0.store(side.queued.0.load(Ordering::Relaxed) + 1, Ordering::Release);
+    let next = tail.wrapping_add(1);
+    if wake_batch() {
+        lane.tail.0.store(next, Ordering::Release);
+        if (next & (WAKE_BATCH - 1)) == 0 {
+            maybe_wake(lane);
+        }
+    } else {
+        lane.tail.0.store(next, Ordering::SeqCst);
+        if lane.asleep.0.load(Ordering::SeqCst) {
+            wake(lane);
+        }
+    }
+    if mode().1 {
+        settle(side, Why::Step);
+    }
+}
+
+/// A recording of the list begins (its reset): with nothing of the list
+/// left to run, it may go to any of the calling thread's lanes, and is
+/// given the least loaded ([`Set::pick`]). With calls of it still waiting
+/// it stays where they are, behind them.
+pub(crate) fn begin(side: &Side) {
+    if side.ran.0.load(Ordering::Acquire) == side.queued.0.load(Ordering::Relaxed) {
+        side.lane.store(mine().pick(), Ordering::Relaxed);
+    }
+}
+
+/// Queues `f` to run on the list's lane, in the calls' order.
+pub(crate) fn queue_boxed(side: &Side, this: This, f: Box<dyn FnOnce() + Send>) {
+    let boxed = Box::into_raw(Box::new(f));
+    queue(side, Run::Boxed, std::ptr::null(), this, [boxed as u64, 0, 0, 0, 0, 0, 0]);
+    if wake_batch() {
+        flush(side);
+    }
+}
+
+#[cold]
+fn wake(lane: &Lane) {
+    if let Some(thread) = lane.thread.get() {
+        thread.unpark();
+    }
+}
+
+#[cold]
+fn full(lane: &Lane, tail: usize) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("lanes: a title thread is {SLOTS} calls ahead of its lane and waits (said once)");
+    }
+    while tail.wrapping_sub(lane.head.0.load(Ordering::Acquire)) >= SLOTS {
+        maybe_wake(lane);
+        std::thread::yield_now();
+    }
+}
+
+/// Who waits for a list's calls ([`settle`]), for the report ([`line`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Why {
+    /// `ExecuteCommandLists`, for each list it is given.
+    Submit,
+    /// A hook of the title's thread that records into the list itself
+    /// (`crate::list::with_recording`, `rt_boundary`, `rt_trace_cut`).
+    Hook,
+    /// An upscaler's pass recorded in place of the title's.
+    Upscaler,
+    /// A thread calling a list another thread's lane still has calls of.
+    Taken,
+    /// The list's release.
+    Release,
+    /// `LARP_LANES=step`.
+    Step,
+}
+
+const WHYS: [&str; 6] = [
+    "submissions",
+    "hooks that record",
+    "upscaler passes",
+    "lists taken over",
+    "releases",
+    "steps",
+];
+
+/// Per [`Why`], since the last report: waits that found calls still to run,
+/// their microseconds, the longest.
+static WAITED: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
+/// For the frame-rate line, with lanes on: who waited for lists' calls,
+/// per frame, and the longest wait of each.
+pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
+    let mut text = String::new();
+    for (why, waited) in WHYS.iter().zip(&WAITED) {
+        let [n, us, most] = [0, 1, 2].map(|i| waited[i].swap(0, Ordering::Relaxed));
+        if n != 0 {
+            use std::fmt::Write;
+            let _ = write!(
+                text,
+                " {why}: {:.1} waits a frame, {:.2} ms a frame, {:.2} ms the longest;",
+                n as f64 / frames,
+                us as f64 / 1000.0 / frames,
+                most as f64 / 1000.0
+            );
+        }
+    }
+    tracing::info!(
+        "lanes: waits for lists' calls to have run, since the last line:{}",
+        if text.is_empty() { " none" } else { &text }
+    );
+}
+
+/// Waits until every call queued for the list has run. For a thread that is
+/// about to touch what the list's methods touch (its host list, its draw
+/// state), or to hand the list on.
+pub(crate) fn settle(side: &Side, why: Why) {
+    let want = side.queued.0.load(Ordering::Acquire);
+    if side.ran.0.load(Ordering::Acquire) >= want {
+        return;
+    }
+    if RUNS.get() {
+        // A lane's thread waits for no lane: its own would never move.
+        return;
+    }
+    let began = std::time::Instant::now();
+    wait_for(side, want);
+    let us = began.elapsed().as_micros() as u64;
+    let waited = &WAITED[why as usize];
+    waited[0].fetch_add(1, Ordering::Relaxed);
+    waited[1].fetch_add(us, Ordering::Relaxed);
+    waited[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// While a thread waits for a lane's calls to have run ([`settle`]), the
+/// lane's thread runs at thread priority 2 (above normal / job threads)
+/// and returns to its own priority when the last waiter completes.
+/// `LARP_LANE_LIFT=<n>` selects another priority (1 or 15), 0 disables lift.
+fn lift() -> Option<i32> {
+    static LIFT: OnceLock<Option<i32>> = OnceLock::new();
+    *LIFT.get_or_init(|| {
+        match std::env::var("LARP_LANE_LIFT")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            Some(0) => {
+                tracing::warn!("LARP_LANE_LIFT=0: a lane a thread waits for stays at its own priority");
+                None
+            }
+            Some(n @ (1 | 15)) => {
+                tracing::warn!(
+                    "LARP_LANE_LIFT: a lane a thread waits for runs at thread priority {n} until the wait is over"
+                );
+                Some(n)
+            }
+            _ => Some(2),
+        }
+    })
+}
+
+impl Lane {
+    /// A thread begins (`up`) or ends a wait for calls of this lane.
+    fn lift(&self, to: i32, up: bool) {
+        let Some(&(handle, own)) = self.handle.get() else { return };
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *waiters;
+        *waiters = if up { before + 1 } else { before.saturating_sub(1) };
+        if (before == 0) == up && (*waiters == 0) != up {
+            // SAFETY: the handle of a lane's thread, which is never closed.
+            let _ = unsafe {
+                SetThreadPriority(
+                    windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void),
+                    THREAD_PRIORITY(if up { to } else { own }),
+                )
+            };
+        }
+    }
+}
+
+/// Ends a lift when the wait it was made for is over.
+struct Lifted(*const Lane, i32);
+
+impl Drop for Lifted {
+    fn drop(&mut self) {
+        // SAFETY: lanes are leaked.
+        unsafe { (*self.0).lift(self.1, false) };
+    }
+}
+
+fn wait_for(side: &Side, want: u64) {
+    // Wake a sleeping lane immediately so short (< WAKE_BATCH) tails don't
+    // spin before waking it.
+    if wake_batch() {
+        flush(side);
+    }
+    let mut spins = 0u32;
+    let mut lifted: Option<Lifted> = None;
+    loop {
+        if side.ran.0.load(Ordering::Acquire) >= want {
+            return;
+        }
+        spins += 1;
+        if spins < 2000 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let lane = side.lane.load(Ordering::Relaxed);
+        if !lane.is_null() {
+            // SAFETY: lanes are leaked.
+            let lane = unsafe { &*lane };
+            if lifted.is_none()
+                && let Some(to) = lift()
+            {
+                lane.lift(to, true);
+                lifted = Some(Lifted(lane, to));
+            }
+            if wake_batch() {
+                maybe_wake(lane);
+            } else if lane.asleep.0.load(Ordering::SeqCst) {
+                wake(lane);
+            }
+        }
+        side.wanted.fetch_min(want, Ordering::SeqCst);
+        let seen = side.ran.0.load(Ordering::SeqCst);
+        if seen < want {
+            // SAFETY: sleeps while the eight bytes of the count are `seen`,
+            // until the lane's thread wakes the count's waiters.
+            let _ = unsafe { WaitOnAddress(side.ran.0.as_ptr().cast(), (&raw const seen).cast(), 8, Some(2)) };
+        }
+    }
+}
+
+/// Rounds a lane's thread looks again for calls before it parks: 16 (~0.15 us)
+/// so idle lanes yield cores immediately on 6C/12T hosts. `LARP_LANE_LOOKS=<n>`
+/// overrides the spin count.
+const LOOKS: u32 = 16;
+
+fn looks() -> u32 {
+    static LOOKS_SET: OnceLock<u32> = OnceLock::new();
+    *LOOKS_SET.get_or_init(|| {
+        match std::env::var("LARP_LANE_LOOKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            Some(n) => {
+                tracing::warn!("LARP_LANE_LOOKS={n}: a lane's thread looks that often for calls before it parks");
+                n
+            }
+            None => LOOKS,
+        }
+    })
+}
+
+fn work(lane: &'static Lane) {
+    RUNS.set(true);
+    let mut head = 0usize;
+    loop {
+        let mut tail = lane.tail.0.load(Ordering::Acquire);
+        if head == tail {
+            let (mut looks, most) = (0, looks());
+            while looks < most && head == tail {
+                std::hint::spin_loop();
+                tail = lane.tail.0.load(Ordering::Acquire);
+                looks += 1;
+            }
+            if head == tail {
+                lane.asleep.0.store(true, Ordering::SeqCst);
+                if lane.tail.0.load(Ordering::Acquire) == head {
+                    std::thread::park_timeout(std::time::Duration::from_millis(1));
+                }
+                lane.asleep.0.store(false, Ordering::Relaxed);
+                continue;
+            }
+        }
+        while head != tail {
+            // SAFETY: slots before `tail` were written and are not written
+            // again until `head` has passed them.
+            let call = unsafe { lane.ring[head & (SLOTS - 1)].get().read() };
+            run(&call);
+            head = head.wrapping_add(1);
+            lane.head.0.store(head, Ordering::Release);
+        }
+    }
+}
+
+type Plain = extern "system" fn(This, u64, u64, u64, u64, u64, u64, u64);
+type Floats = extern "system" fn(This, f32, f32);
+type ClearDepth = extern "system" fn(This, u64, u32, f32, u8, u32, u64);
+
+fn run(call: &Call) {
+    let a = call.a;
+    match call.run {
+        Run::Plain => {
+            // SAFETY: `f` is a list method or one of `crate::list`'s runners,
+            // all `extern "system"` with integer and pointer arguments after
+            // the list; on Win64 ABI a callee that takes fewer ignores the rest.
+            let f = unsafe { std::mem::transmute::<*const (), Plain>(call.f) };
+            f(call.this, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+        }
+        Run::Floats => {
+            // SAFETY: queued so by the thunk of a method of this shape.
+            let f = unsafe { std::mem::transmute::<*const (), Floats>(call.f) };
+            f(call.this, f32::from_bits(a[0] as u32), f32::from_bits(a[1] as u32));
+        }
+        Run::ClearDepth => {
+            // SAFETY: queued so by the depth clear's thunk.
+            let f = unsafe { std::mem::transmute::<*const (), ClearDepth>(call.f) };
+            f(
+                call.this,
+                a[0],
+                a[1] as u32,
+                f32::from_bits(a[2] as u32),
+                a[3] as u8,
+                a[4] as u32,
+                a[5],
+            );
+        }
+        Run::Boxed => {
+            // SAFETY: made by `queue_boxed`, run once.
+            let f = unsafe { Box::from_raw(a[0] as *mut Box<dyn FnOnce() + Send>) };
+            f();
+        }
+    }
+    // SAFETY: the side of the call's list, which stands until its calls have
+    // run (`queue`'s note).
+    let side = unsafe { &*call.side };
+    let ran = side.ran.0.load(Ordering::Relaxed) + 1;
+    side.ran.0.store(ran, Ordering::SeqCst);
+    if ran >= side.wanted.load(Ordering::SeqCst) {
+        side.wanted.store(u64::MAX, Ordering::SeqCst);
+        // SAFETY: wakes the threads waiting on the count's address.
+        unsafe { WakeByAddressAll(side.ran.0.as_ptr().cast()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_arena_gives_aligned_room_and_starts_a_chunk_when_one_is_full() {
+        let mut arena = Arena::default();
+        let first = arena.take(24);
+        assert_eq!(first as usize % 16, 0);
+        let second = arena.take(1);
+        assert_eq!(second as usize, first as usize + 32);
+        let mut last = second;
+        for _ in 0..(CHUNK / 4096 + 1) {
+            last = arena.take(4096);
+            assert_eq!(last as usize % 16, 0);
+        }
+        assert_eq!(arena.chunks.len(), 2);
+        let large = arena.take(CHUNK);
+        assert_eq!(large as usize % 16, 0);
+        assert_eq!(arena.large.len(), 1);
+        let _ = last;
+    }
+
+    static SEEN: std::sync::Mutex<Vec<(usize, u64, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+
+    extern "system" fn note(this: This, a0: u64) {
+        SEEN.lock().unwrap().push((this as usize, a0, std::thread::current().id()));
+    }
+
+    extern "system" fn note_floats(this: This, a: f32, b: f32) {
+        SEEN.lock().unwrap().push((this as usize, u64::from((a + b).to_bits()), std::thread::current().id()));
+    }
+
+    fn seen_of(list: usize) -> Vec<(u64, std::thread::ThreadId)> {
+        SEEN.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.0 == list)
+            .map(|s| (s.1, s.2))
+            .collect()
+    }
+
+    #[test]
+    fn a_lane_is_lifted_while_any_thread_waits_for_it_and_put_back_with_the_last() {
+        let lane = make(usize::MAX);
+        let &(handle, own) = lane.handle.get().expect("a lane has its thread's handle");
+        let handle = windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void);
+        // SAFETY: the handle of the lane's thread, never closed.
+        let now = || unsafe { GetThreadPriority(handle) };
+        let began = std::time::Instant::now();
+        while now() != own && began.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        let to = if own == 2 { 1 } else { 2 };
+        lane.lift(to, true);
+        assert_eq!(now(), to);
+        lane.lift(to, true);
+        lane.lift(to, false);
+        assert_eq!(now(), to, "a second waiter is still there");
+        lane.lift(to, false);
+        assert_eq!(now(), own);
+        lane.lift(to, false);
+        assert_eq!(now(), own);
+    }
+
+    #[test]
+    fn calls_run_in_their_order_on_the_lane_s_thread() {
+        let side = Side::default();
+        let list = 0x1000 as This;
+        for i in 0..5000u64 {
+            queue(&side, Run::Plain, note as *const (), list, [i, 0, 0, 0, 0, 0, 0]);
+        }
+        settle(&side, Why::Submit);
+        let seen = seen_of(list as usize);
+        assert_eq!(seen.len(), 5000);
+        assert!(seen.iter().enumerate().all(|(i, s)| s.0 == i as u64));
+        assert!(seen.iter().all(|s| s.1 != std::thread::current().id()));
+        assert!(seen.iter().all(|s| s.1 == seen[0].1));
+    }
+
+    #[test]
+    fn floats_and_boxed_calls_run_too() {
+        let side = Side::default();
+        let list = 0x2000 as This;
+        let a = [u64::from(1.5f32.to_bits()), u64::from(2.25f32.to_bits()), 0, 0, 0, 0, 0];
+        queue(&side, Run::Floats, note_floats as *const (), list, a);
+        let ran = std::sync::Arc::new(AtomicU64::new(0));
+        let told = ran.clone();
+        queue_boxed(
+            &side,
+            list,
+            Box::new(move || {
+                told.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        settle(&side, Why::Submit);
+        assert_eq!(seen_of(list as usize).first().map(|s| s.0), Some(u64::from(3.75f32.to_bits())));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_second_thread_s_calls_of_a_list_run_behind_the_first_s() {
+        let side = std::sync::Arc::new(Side::default());
+        let list = 0x3000usize;
+        let first = side.clone();
+        std::thread::spawn(move || {
+            for i in 0..2000u64 {
+                queue(&first, Run::Plain, note as *const (), list as This, [i, 0, 0, 0, 0, 0, 0]);
+            }
+        })
+        .join()
+        .unwrap();
+        for i in 2000..4000u64 {
+            queue(&side, Run::Plain, note as *const (), list as This, [i, 0, 0, 0, 0, 0, 0]);
+        }
+        settle(&side, Why::Submit);
+        let seen = seen_of(list);
+        assert_eq!(seen.len(), 4000);
+        assert!(seen.iter().enumerate().all(|(i, s)| s.0 == i as u64));
+        assert_ne!(seen[0].1, seen[3999].1);
+    }
+
+    #[test]
+    fn a_thread_further_ahead_than_the_lane_holds_waits_and_loses_nothing() {
+        let side = Side::default();
+        let list = 0x4000 as This;
+        let n = SLOTS as u64 * 2 + 17;
+        for i in 0..n {
+            queue(&side, Run::Plain, note as *const (), list, [i, 0, 0, 0, 0, 0, 0]);
+        }
+        settle(&side, Why::Submit);
+        let seen = seen_of(list as usize);
+        assert_eq!(seen.len() as u64, n);
+        assert!(seen.iter().enumerate().all(|(i, s)| s.0 == i as u64));
+    }
+
+    #[test]
+    fn short_tail_batch_wakes_sleeping_lane_immediately_on_flush_and_settle() {
+        let side = Side::default();
+        let list = 0x5000 as This;
+        queue(&side, Run::Plain, note as *const (), list, [0, 0, 0, 0, 0, 0, 0]);
+        flush(&side);
+        settle(&side, Why::Submit);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 1..5u64 {
+            queue(&side, Run::Plain, note as *const (), list, [i, 0, 0, 0, 0, 0, 0]);
+        }
+        flush(&side);
+        settle(&side, Why::Submit);
+        let seen = seen_of(list as usize);
+        assert_eq!(seen.len(), 5);
+        assert!(seen.iter().enumerate().all(|(i, s)| s.0 == i as u64));
+    }
+
+    #[test]
+    fn a_copy_of_nothing_is_null() {
+        let side = Side::default();
+        // SAFETY: null and empty are told before anything is read.
+        assert!(unsafe { side.copy(std::ptr::null(), 8) }.is_null());
+        let bytes = [1u8, 2, 3];
+        // SAFETY: as above.
+        assert!(unsafe { side.copy(bytes.as_ptr(), 0) }.is_null());
+        // SAFETY: three readable bytes, one thread.
+        let copy = unsafe { side.copy(bytes.as_ptr(), 3) };
+        // SAFETY: the copy has three bytes.
+        assert_eq!(unsafe { std::slice::from_raw_parts(copy, 3) }, &bytes);
+    }
+}

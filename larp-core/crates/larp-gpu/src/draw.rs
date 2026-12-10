@@ -970,6 +970,10 @@ impl Reads<'_> {
 #[derive(Default)]
 struct SlotTable {
     table: u64,
+    /// Where the table's records are read: 0 for at `table` itself, else a
+    /// copy taken when the title bound it (`crate::lane`: the bind runs
+    /// behind the title's thread, which may reuse its transient page).
+    records: u64,
     described: Described,
     built: Box<Built>,
 }
@@ -977,6 +981,7 @@ struct SlotTable {
 impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
+        self.records = 0;
         self.described = Described::None;
         self.built.made = false;
     }
@@ -2402,20 +2407,46 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle), 0);
+    }
+
+    /// [`State::set_table`] with the fill's note given explicitly: `noted` is
+    /// the layout of the fill the title's thread made of this table before
+    /// binding it (`crate::tablefill::noted`), and `records` is a snapshot
+    /// copy of the table's records taken at bind time (0: read at `handle`).
+    pub(crate) fn set_table_noted(
+        &mut self,
+        compute: bool,
+        slot: u32,
+        handle: u64,
+        noted: Option<u64>,
+        records: u64,
+    ) {
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
-            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            (at.table, at.records, at.described, at.built.made) = (handle, records, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
-            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            (at.table, at.records, at.described, at.built.made) =
+                (handle, 0, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
+    }
+
+    /// Where the records of the table bound at `(compute, slot)` are read:
+    /// the lane snapshot if one was taken for `table`, else `table` itself.
+    #[inline]
+    fn table_records(&self, compute: bool, slot: u8, table: u64) -> u64 {
+        self.table_slots[usize::from(compute)]
+            .get(usize::from(slot))
+            .filter(|s| s.table == table && s.records != 0)
+            .map_or(table, |s| s.records)
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -2821,7 +2852,10 @@ impl State {
         // or of the ray-tracing structure a view names (the passes that walk
         // structures read the view's address dwords as numbers).
         let view = match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
+            Some(&Root::Table(table)) => {
+                let records = self.table_records(compute, slot, table);
+                crate::descriptor::view(records + u64::from(dword) * 4)
+            }
             _ => None,
         };
         let address = view
@@ -3343,7 +3377,8 @@ impl State {
                             let &Root::Table(table) = self.roots_ref(compute).get(usize::from(table_slot))? else {
                                 return None;
                             };
-                            match crate::descriptor::view(table + u64::from(entry) * 32) {
+                            let records = self.table_records(compute, table_slot, table);
+                            match crate::descriptor::view(records + u64::from(entry) * 32) {
                                 Some(View::Constant(address, size)) => Some((address, u64::from(size))),
                                 Some(v @ (View::Shader(_, Some(_)) | View::Placed(false, ..))) => {
                                     crate::descriptor::host::buffer_range(&v)
@@ -5176,10 +5211,12 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
-            let described = self.table_slots[usize::from(compute)]
+            let (described, records) = self.table_slots[usize::from(compute)]
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
-                .map_or(Described::None, |s| s.described);
+                .map_or((Described::None, table), |s| {
+                    (s.described, if s.records != 0 { s.records } else { table })
+                });
             let at = match described {
                 Described::None => {
                     once!(
@@ -5218,7 +5255,7 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, records, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5231,7 +5268,7 @@ impl State {
             viewed.clear();
             kinds.clear();
             if !table_plan.half_dwords.is_empty() {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords, &mut twins);
+                half_twins(heap, &self.live, table, records, &table_plan.half_dwords, &mut twins);
             }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
@@ -5289,7 +5326,7 @@ impl State {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
                 for (k, kind) in viewed.iter().copied() {
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                    let word = self.view_entry(list, host, heap_key, records + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
@@ -5313,7 +5350,7 @@ impl State {
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
-                        && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
+                        && let Some(View::Constant(address, size)) = crate::descriptor::view(records + k as u64 * 32)
                     {
                         let place = (std::ptr::from_ref(t) as usize, slot, dword);
                         crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
@@ -5419,7 +5456,7 @@ impl State {
         heap: &crate::descriptor::Heap,
         heap_key: usize,
         staged_here: bool,
-        (table, first, described): (u64, u32, Described),
+        (table, records, first, described): (u64, u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
@@ -5429,14 +5466,16 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        // The table's place in its heap is `table`; from here on its records
+        // are read where `records` says (`SlotTable::records`).
+        let in_heap = entries_in(heap, table);
+        let table = records;
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
-        // The entries with a record: those in the heap ([`entries_in`]).
-        let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
@@ -6905,14 +6944,16 @@ fn half_twins(
     heap: &crate::descriptor::Heap,
     live: &crate::descriptor::stage::Live,
     table: u64,
+    records: u64,
     halves: &[u32],
     twins: &mut Vec<(u32, View, View)>,
 ) {
     for &dword in halves {
         let k = dword / 8;
-        let handle = table + u64::from(k) * 32;
+        let in_heap = heap.index(table + u64::from(k) * 32).is_some();
+        let handle = records + u64::from(k) * 32;
         // (An entry past the heap's end has no record: the list names the null slot.)
-        let view = if heap.index(handle).is_none() {
+        let view = if !in_heap {
             None
         } else if let Some(r) = crate::descriptor::staged_record(handle)
             && let Some(taken) = crate::descriptor::stage::find(&r, live)
@@ -7463,4 +7504,33 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| {
         x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom
     })
+}
+
+#[cfg(test)]
+mod lane_table_tests {
+    use super::*;
+
+    #[test]
+    fn a_table_bound_with_a_copy_of_its_records_is_read_there_until_another_is_bound() {
+        let mut state = State::default();
+        // A fill's bind run behind its thread: the note and the copy come with it.
+        state.set_table_noted(false, 3, 0x1000, Some(0x77), 0x9000);
+        let at = &state.table_slots[0][3];
+        assert_eq!((at.table, at.records, at.described), (0x1000, 0x9000, Described::Transient(0x77)));
+        assert_eq!(state.table_records(false, 3, 0x1000), 0x9000);
+        // Bound again with no fill: the same table, the same records.
+        state.set_table_noted(false, 3, 0x1000, None, 0);
+        let at = &state.table_slots[0][3];
+        assert_eq!((at.table, at.records, at.described), (0x1000, 0x9000, Described::Transient(0x77)));
+        // Filled anew at the same address: the new copy.
+        state.set_table_noted(false, 3, 0x1000, Some(0x77), 0xA000);
+        assert_eq!(state.table_slots[0][3].records, 0xA000);
+        // Another table with no fill: nothing of the copy is left to read.
+        state.set_table_noted(false, 3, 0x2000, None, 0);
+        let at = &state.table_slots[0][3];
+        assert_eq!((at.table, at.records), (0x2000, 0));
+        assert_eq!(state.table_records(false, 3, 0x2000), 0x2000);
+        // The compute side has its own slots.
+        assert!(state.table_slots[1].is_empty());
+    }
 }

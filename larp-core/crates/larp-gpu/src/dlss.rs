@@ -1604,12 +1604,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_color, title_depth, title_vectors, title_exposure, title_reactive, title_out) =
         (color, depth, vectors, exposure, reactive, out);
+    // With lanes on, settle queued calls before inspecting or cutting the list.
+    crate::list::settle(title_list, crate::lane::Why::Upscaler);
     // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): the evaluate draws and
     // sets graphics state; a compute-type list continues on a direct part.
     if !crate::list::go_direct(title_list, crate::computegate::Class::ForeignEvaluate) {
         return FFX_ERROR;
     }
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_settled(title_list, |list, state| {
         ran = true;
         let found = (
             input(list, color),

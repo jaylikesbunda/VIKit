@@ -222,6 +222,7 @@ pub(super) fn reader(list: usize) {
     if mode() == OFF {
         return;
     }
+    crate::list::settle(list as crate::object::This, crate::lane::Why::Hook);
     let Some(host) = crate::list::host_list(list as crate::object::This) else { return };
     if trace_needs_cut(list, host) && !crate::list::rt_trace_cut(list as crate::object::This) {
         guard(TRACE_UNCUT);

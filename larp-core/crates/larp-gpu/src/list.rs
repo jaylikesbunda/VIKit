@@ -115,6 +115,7 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    has_uploads: std::sync::atomic::AtomicBool,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -132,6 +133,32 @@ struct List {
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
     shading_rate: Option<ShadingRate>,
+    /// With `crate::lane` on: the list's calls queued and run, and the
+    /// memory of what they point at. While calls are queued, every field
+    /// from `host` on is owned by the lane thread until [`settle`];
+    /// `uploads` stays on the title's thread.
+    lane: crate::lane::Side,
+}
+
+/// The lane's side of the title's list `this` (`crate::lane`), if non-null.
+#[inline]
+pub(crate) fn lane_side<'a>(this: This) -> Option<&'a crate::lane::Side> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: a list of ours, kept alive until release (which settles first).
+    Some(unsafe { &(*this.cast::<List>()).lane })
+}
+
+/// Waits until every call the title made of list `this` has run
+/// (`crate::lane::settle`; a no-op with lanes off).
+#[inline]
+pub(crate) fn settle(this: This, why: crate::lane::Why) {
+    if crate::lane::on()
+        && let Some(side) = lane_side(this)
+    {
+        crate::lane::settle(side, why);
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -173,6 +200,15 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// [`with_state`] for a hook on the title's thread that records into the
+/// title's list `this` directly (an upscaler's pass): settles queued lane
+/// calls first.
+#[inline]
+pub(crate) fn with_state_settled(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    settle(this, crate::lane::Why::Upscaler);
+    with_state(this, f);
+}
+
 /// `LARP_RT_BUILD_QUEUE=compute` (`crate::rt::buildq`): the title list `this` is cut where it
 /// records now, as at a bottom-of-pipe write ([`end_at_write`], with no write): its host list
 /// so far becomes a part of its own, and the title's calls record into a new one from here,
@@ -189,6 +225,7 @@ pub(crate) fn rt_boundary<R>(
     if !ours(this) {
         return None;
     }
+    settle(this, crate::lane::Why::Hook);
     // SAFETY: one of our lists, by its table; a list is recorded by one thread at a time and
     // is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -208,6 +245,7 @@ pub(crate) fn rt_trace_cut(this: This) -> bool {
     if !ours(this) {
         return false;
     }
+    settle(this, crate::lane::Why::Hook);
     // SAFETY: as in [`rt_boundary`].
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     if !split_here(list) {
@@ -234,7 +272,10 @@ fn ours(this: This) -> bool {
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    table == LIST_FUNCTIONS.0.as_ptr().cast() || table == NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+    table == LIST_FUNCTIONS.0.as_ptr().cast()
+        || table == NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+        || table == LANE_LIST_FUNCTIONS.0.as_ptr().cast()
+        || table == LANE_NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
 }
 
 /// [`rt_boundary`]'s cut of `list` where it records now: true if the current host list is
@@ -399,12 +440,12 @@ pub(crate) fn with_recording<R>(
     if this.is_null() {
         return None;
     }
-    // SAFETY: the title passes a command list, ours or not: an object whose first field is
-    // its function table.
-    let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    if !ours(this) {
         return None;
     }
+    // The hook records now, on the title's thread: what the title recorded
+    // before it has run first.
+    settle(this, crate::lane::Why::Hook);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -1084,11 +1125,13 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
+    let lanes = crate::lane::on();
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+        object: match (crate::device::newer(), lanes) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&LANE_NEWER_LIST_FUNCTIONS),
+            (false, true) => Object::new(&LANE_LIST_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -1098,6 +1141,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        has_uploads: std::sync::atomic::AtomicBool::new(false),
         host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::title_allocator_kind(kind)) {
             Ok(mut list) => {
                 list.mark_title();
@@ -1119,6 +1163,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         shading_rate: None,
+        lane: Default::default(),
     });
     if let Some(host) = &list.host {
         host.gate.set_bound(kind == 2);
@@ -1161,12 +1206,33 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    drop_uploads(this);
+    reset_rest(this, allocator, pipeline);
+    S_OK
+}
+
+/// A reset's first part: clears upload memory of an unsubmitted recording
+/// (`allocate_upload`). Stays on the title's thread even with lanes on so
+/// subsequent `allocate_upload` calls do not race with a queued reset.
+fn drop_uploads(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if list.has_uploads.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// A reset's second part, everything besides upload memory: runs on the lane
+/// when lanes are active.
+extern "system" fn reset_rest(this: This, _allocator: This, pipeline: This) {
+    if this.is_null() {
+        return;
+    }
     let _zone = larp_tracy::zone!("list: reset");
     let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Reset); // `LARP_SUBMIT_SPLIT`
-    // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
@@ -1197,7 +1263,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
-    S_OK
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -2326,10 +2391,16 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    let list = unsafe { &*this.cast::<List>() };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    list.has_uploads.store(true, std::sync::atomic::Ordering::Release);
+    if in_lanes(this) {
+        // The block is the title's at once; the state is told in the calls' order.
+        thunks::upload_block(this, at as u64, size);
+    } else {
+        with_state(this, |_, s| s.upload_block(at as u64, size));
+    }
     at
 }
 
@@ -2618,7 +2689,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LARP_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -3294,3 +3365,553 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+/// Whether the title's list `this` has the lanes' vtable ([`thunks`]): its
+/// methods run behind the title's threads.
+#[inline]
+fn in_lanes(this: This) -> bool {
+    if this.is_null() || !crate::lane::on() {
+        return false;
+    }
+    // SAFETY: an object of ours, whose first field is its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    table == LANE_LIST_FUNCTIONS.0.as_ptr().cast() || table == LANE_NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+}
+
+/// The list methods with `crate::lane` on (ported from Velox `list.rs`,
+/// GPL-3.0-or-later): each thunk snapshots what its call reads at the call
+/// site and queues the real method on the calling thread's lane. Calls outside
+/// a title render phase on a list with no queued work run inline as normal.
+mod thunks {
+    use super::{
+        Barrier, CopyLocation, E_INVALIDARG, HRESULT, LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS, Rect, S_OK, This,
+        lane_side, with_state,
+    };
+    use crate::draw::{IndexView, VertexView};
+    use crate::lane::{Run, Side, queue, queue_boxed, queues};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    /// A method called with integers and pointers alone ([`Run::Plain`]).
+    type Plain = extern "system" fn(This, u64, u64, u64, u64, u64, u64, u64);
+
+    #[inline]
+    fn plain_on(side: &Side, this: This, f: *const (), a: [u64; 7]) {
+        queue(side, Run::Plain, f, this, a);
+    }
+
+    pub(super) extern "system" fn plain<const S: usize>(
+        this: This,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            // SAFETY: the method itself, with what the title passed it.
+            let f = unsafe { std::mem::transmute::<*const (), Plain>(LIST_FUNCTIONS.0[S]) };
+            return f(this, a0, a1, a2, a3, a4, a5, a6);
+        }
+        plain_on(side, this, LIST_FUNCTIONS.0[S], [a0, a1, a2, a3, a4, a5, a6]);
+    }
+
+    pub(super) extern "system" fn plain_newer<const S: usize>(
+        this: This,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            // SAFETY: the method itself, with what the title passed it.
+            let f = unsafe { std::mem::transmute::<*const (), Plain>(NEWER_LIST_FUNCTIONS.0[S]) };
+            return f(this, a0, a1, a2, a3, a4, a5, a6);
+        }
+        plain_on(side, this, NEWER_LIST_FUNCTIONS.0[S], [a0, a1, a2, a3, a4, a5, a6]);
+    }
+
+    /// The list's release waits for what is queued: the last release frees
+    /// the list that queued calls reference.
+    pub(super) extern "system" fn release(this: This) -> u32 {
+        super::settle(this, crate::lane::Why::Release);
+        super::list_release(this)
+    }
+
+    pub(super) extern "system" fn close(this: This) -> HRESULT {
+        let Some(side) = lane_side(this) else { return S_OK };
+        if !queues(side) {
+            return super::close(this);
+        }
+        plain_on(side, this, super::close as *const (), [0; 7]);
+        crate::lane::flush(side);
+        S_OK
+    }
+
+    /// Upload memory is cleared on the title thread (`drop_uploads`); the rest
+    /// of the reset is queued, followed by dropping the previous recording's
+    /// arena once the reset has run.
+    pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+        if allocator.is_null() {
+            return E_INVALIDARG;
+        }
+        let Some(side) = lane_side(this) else { return S_OK };
+        if !queues(side) {
+            // SAFETY: the title resets a list on the thread that records it.
+            drop(unsafe { side.hand_over() });
+            return super::reset(this, allocator, pipeline);
+        }
+        crate::lane::begin(side);
+        super::drop_uploads(this);
+        // SAFETY: the title resets a list on the thread that records it.
+        let before = unsafe { side.hand_over() };
+        plain_on(side, this, super::reset_rest as *const (), [allocator as u64, pipeline as u64, 0, 0, 0, 0, 0]);
+        queue_boxed(side, this, Box::new(move || drop(before)));
+        S_OK
+    }
+
+    pub(super) extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+        reset(this, allocator, pipeline)
+    }
+
+    pub(super) fn upload_block(this: This, at: u64, size: u64) {
+        extern "system" fn behind(this: This, at: u64, size: u64) {
+            with_state(this, |_, s| s.upload_block(at, size));
+        }
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return behind(this, at, size);
+        }
+        plain_on(side, this, behind as *const (), [at, size, 0, 0, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn viewports(this: This, count: u32, viewports: *const D3D12_VIEWPORT) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::viewports(this, count, viewports);
+        }
+        // SAFETY: the title passes `count` viewports on its recording thread.
+        let copy = unsafe { side.items(viewports, count) };
+        plain_on(side, this, super::state::viewports as *const (), [u64::from(count), copy as u64, 0, 0, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::scissors(this, count, rects);
+        }
+        // SAFETY: the title passes `count` rectangles on its recording thread.
+        let copy = unsafe { side.items(rects, count) };
+        plain_on(side, this, super::state::scissors as *const (), [u64::from(count), copy as u64, 0, 0, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::blend_factor(this, factor);
+        }
+        // SAFETY: four floats or null, on the recording thread.
+        let copy = unsafe { side.items(factor, 1) };
+        plain_on(side, this, super::state::blend_factor as *const (), [copy as u64, 0, 0, 0, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::depth_bounds(this, min, max);
+        }
+        let a = [u64::from(min.to_bits()), u64::from(max.to_bits()), 0, 0, 0, 0, 0];
+        queue(side, Run::Floats, super::state::depth_bounds as *const (), this, a);
+    }
+
+    pub(super) extern "system" fn set_shading_rate(this: This, rate: u32, combiners: *const u32) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::set_shading_rate(this, rate, combiners);
+        }
+        // SAFETY: pair of combiner u32s or null, on the recording thread.
+        let copy = unsafe { side.items(combiners, 2) };
+        plain_on(side, this, super::set_shading_rate as *const (), [u64::from(rate), copy as u64, 0, 0, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::heaps(this, count, heaps);
+        }
+        // SAFETY: the title passes `count` heaps on its recording thread.
+        let copy = unsafe { side.items(heaps, count) };
+        plain_on(side, this, super::state::heaps as *const (), [u64::from(count), copy as u64, 0, 0, 0, 0, 0]);
+    }
+
+    /// A table bind: for a transient table just filled by the calling thread,
+    /// takes the thread-local fill note here and snapshots its 32-byte records
+    /// into the recording arena before the title can reuse its transient page.
+    fn table(this: This, compute: bool, slot: u32, handle: u64) {
+        extern "system" fn behind(this: This, compute: u64, slot: u64, handle: u64, layout: u64, records: u64) {
+            with_state(this, |_, s| s.set_table_noted(compute != 0, slot as u32, handle, Some(layout), records));
+        }
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return if compute {
+                super::state::compute_table(this, slot, handle)
+            } else {
+                super::state::graphics_table(this, slot, handle)
+            };
+        }
+        match crate::tablefill::noted(handle) {
+            Some(layout) => {
+                let bytes = crate::tablefill::slots_of(layout) as usize * 32;
+                // SAFETY: the title's fill wrote every slot of `layout` just now.
+                let records = unsafe { side.copy(handle as *const u8, bytes) };
+                let a = [u64::from(compute), u64::from(slot), handle, layout, records as u64, 0, 0];
+                plain_on(side, this, behind as *const (), a);
+            }
+            None => {
+                let f = if compute {
+                    super::state::compute_table as *const ()
+                } else {
+                    super::state::graphics_table as *const ()
+                };
+                plain_on(side, this, f, [u64::from(slot), handle, 0, 0, 0, 0, 0]);
+            }
+        }
+    }
+
+    pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        table(this, true, slot, handle);
+    }
+
+    pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        table(this, false, slot, handle);
+    }
+
+    fn constants(this: This, f: *const (), slot: u32, count: u32, values: *const u32, offset: u32) {
+        let Some(side) = lane_side(this) else { return };
+        // SAFETY: the title passes `count` values on its recording thread.
+        let copy = unsafe { side.items(values, count) };
+        plain_on(side, this, f, [u64::from(slot), u64::from(count), copy as u64, u64::from(offset), 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+        if lane_side(this).is_some_and(|side| !queues(side)) {
+            return super::state::compute_constants(this, slot, count, values, offset);
+        }
+        constants(this, super::state::compute_constants as *const (), slot, count, values, offset);
+    }
+
+    pub(super) extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+        if lane_side(this).is_some_and(|side| !queues(side)) {
+            return super::state::graphics_constants(this, slot, count, values, offset);
+        }
+        constants(this, super::state::graphics_constants as *const (), slot, count, values, offset);
+    }
+
+    fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
+        extern "system" fn behind(this: This, compute: u64, slot: u64, address: u64, size: u64) {
+            with_state(this, |_, s| s.set_view(compute != 0, slot as u32, address, size));
+        }
+        let Some(side) = lane_side(this) else { return };
+        let size = super::state::root_size(compute, uav, slot, address);
+        if !queues(side) {
+            return behind(this, u64::from(compute), u64::from(slot), address, size);
+        }
+        plain_on(side, this, behind as *const (), [u64::from(compute), u64::from(slot), address, size, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        root_view(this, true, false, slot, address);
+    }
+
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        root_view(this, false, false, slot, address);
+    }
+
+    pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        root_view(this, true, true, slot, address);
+    }
+
+    pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        root_view(this, false, true, slot, address);
+    }
+
+    pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::index_buffer(this, view);
+        }
+        // SAFETY: one view or null, on the recording thread.
+        let copy = unsafe { side.copy(view.cast(), size_of::<IndexView>()) };
+        plain_on(side, this, super::state::index_buffer as *const (), [copy as u64, 0, 0, 0, 0, 0, 0]);
+    }
+
+    pub(super) extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::vertex_buffers(this, start, count, views);
+        }
+        // SAFETY: `count` views or null, on the recording thread.
+        let copy = unsafe { side.copy(views.cast(), count as usize * size_of::<VertexView>()) };
+        let a = [u64::from(start), u64::from(count), copy as u64, 0, 0, 0, 0];
+        plain_on(side, this, super::state::vertex_buffers as *const (), a);
+    }
+
+    /// Snapshot of an RTV/DSV descriptor record at `handle` before the title
+    /// can overwrite the slot after the call returns.
+    fn record(side: &Side, handle: u64) -> u64 {
+        if handle == 0 {
+            return 0;
+        }
+        // SAFETY: a view slot in one of our RTV/DSV heaps, on the recording thread.
+        unsafe { side.copy(handle as *const u8, size_of::<crate::descriptor::RtvRecord>()) as u64 }
+    }
+
+    pub(super) extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::state::targets(this, count, handles, one_range, depth);
+        }
+        let n = if handles.is_null() { 0 } else { count as usize };
+        // SAFETY: room for `n` handles, written below; the recording thread.
+        let copies = if n == 0 { std::ptr::null_mut() } else { unsafe { side.room(n * 8) }.cast::<u64>() };
+        for i in 0..n {
+            // SAFETY: with one_range, views follow at the heap's 128-byte stride; else `count` handles.
+            let handle = unsafe { if one_range != 0 { handles.read() + 128 * i as u64 } else { handles.add(i).read() } };
+            // SAFETY: `copies` has `n` slots.
+            unsafe { copies.add(i).write(record(side, handle)) };
+        }
+        let depth = if depth.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: the title passes one handle.
+            let copy = record(side, unsafe { depth.read() });
+            // SAFETY: eight bytes of ours.
+            unsafe { side.copy((&raw const copy).cast(), 8) }
+        };
+        let a = [n as u64, copies as u64, 0, depth as u64, 0, 0, 0];
+        plain_on(side, this, super::state::targets as *const (), a);
+    }
+
+    pub(super) extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::clear_rtv(this, handle, color, count, rects);
+        }
+        // SAFETY: four floats or null, `count` rectangles or null; the recording thread.
+        let (color, rects) = unsafe { (side.items(color, 1), side.copy(rects.cast(), count as usize * size_of::<Rect>())) };
+        let a = [record(side, handle), color as u64, u64::from(count), rects as u64, 0, 0, 0];
+        plain_on(side, this, super::clear_rtv as *const (), a);
+    }
+
+    pub(super) extern "system" fn clear_dsv(
+        this: This,
+        handle: u64,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        count: u32,
+        rects: *const Rect,
+    ) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::clear_dsv(this, handle, flags, depth, stencil, count, rects);
+        }
+        // SAFETY: `count` rectangles or null; the recording thread.
+        let rects = unsafe { side.copy(rects.cast(), count as usize * size_of::<Rect>()) };
+        let a = [
+            record(side, handle),
+            u64::from(flags),
+            u64::from(depth.to_bits()),
+            u64::from(stencil),
+            u64::from(count),
+            rects as u64,
+            0,
+        ];
+        queue(side, Run::ClearDepth, super::clear_dsv as *const (), this, a);
+    }
+
+    pub(super) extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+        let Some(side) = lane_side(this) else { return 0 };
+        if !queues(side) {
+            return super::barrier(this, count, barriers);
+        }
+        // SAFETY: the title passes `count` barriers on its recording thread.
+        let copy = unsafe { side.items(barriers, count) };
+        plain_on(side, this, super::barrier as *const (), [u64::from(count), copy as u64, 0, 0, 0, 0, 0]);
+        0
+    }
+
+    pub(super) extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+        let Some(side) = lane_side(this) else { return };
+        if !queues(side) {
+            return super::barrier_groups(this, count, groups);
+        }
+        if count == 0 || groups.is_null() {
+            return;
+        }
+        // SAFETY: the title passes `count` groups; the recording thread.
+        let copy = unsafe { side.copy(groups, count as usize * 16) };
+        for g in 0..count as usize {
+            // SAFETY: group `g` of the copy; its barriers are `num` of its type's stride.
+            unsafe {
+                let at = copy.add(g * 16);
+                let kind = at.cast::<u32>().read_unaligned();
+                let num = at.add(4).cast::<u32>().read_unaligned() as usize;
+                let barriers = at.add(8).cast::<*const u8>().read_unaligned();
+                let stride = match kind {
+                    0 => 16,
+                    1 => 64,
+                    2 => 40,
+                    _ => continue,
+                };
+                at.add(8).cast::<*const u8>().write_unaligned(side.copy(barriers, num * stride));
+            }
+        }
+        plain_on(side, this, super::barrier_groups as *const (), [u64::from(count), copy as u64, 0, 0, 0, 0, 0]);
+    }
+
+    fn copy_region(
+        this: This,
+        f: *const (),
+        dst: *const CopyLocation,
+        at: [u32; 3],
+        src: *const CopyLocation,
+        source_box: *const [u32; 6],
+        flags: u32,
+    ) {
+        let Some(side) = lane_side(this) else { return };
+        // SAFETY: two locations and a box or null, on the recording thread.
+        let (dst, src, source_box) = unsafe { (side.items(dst, 1), side.items(src, 1), side.items(source_box, 1)) };
+        let a = [
+            dst as u64,
+            u64::from(at[0]),
+            u64::from(at[1]),
+            u64::from(at[2]),
+            src as u64,
+            source_box as u64,
+            u64::from(flags),
+        ];
+        plain_on(side, this, f, a);
+    }
+
+    pub(super) extern "system" fn copy_texture_region(
+        this: This,
+        dst: *const CopyLocation,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: *const CopyLocation,
+        source_box: *const [u32; 6],
+    ) {
+        if lane_side(this).is_some_and(|side| !queues(side)) {
+            return super::copy_texture_region(this, dst, x, y, z, src, source_box);
+        }
+        copy_region(this, super::copy_texture_region as *const (), dst, [x, y, z], src, source_box, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) extern "system" fn copy_texture_region_x(
+        this: This,
+        dst: *const CopyLocation,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: *const CopyLocation,
+        source_box: *const [u32; 6],
+        flags: u32,
+    ) {
+        if lane_side(this).is_some_and(|side| !queues(side)) {
+            return super::copy_texture_region_x(this, dst, x, y, z, src, source_box, flags);
+        }
+        copy_region(this, super::copy_texture_region_x as *const (), dst, [x, y, z], src, source_box, flags);
+    }
+}
+
+/// The lane thunks by their methods' slots in older lists' tables ([`METHODS`]).
+const LANE_METHODS: [(usize, *const ()); 53] = [
+    (2, thunks::release as *const ()),
+    (9, thunks::close as *const ()),
+    (10, thunks::reset as *const ()),
+    (12, thunks::plain::<12> as *const ()),
+    (13, thunks::plain::<13> as *const ()),
+    (14, thunks::plain::<14> as *const ()),
+    (15, thunks::plain::<15> as *const ()),
+    (16, thunks::copy_texture_region as *const ()),
+    (17, thunks::plain::<17> as *const ()),
+    (19, thunks::plain::<19> as *const ()),
+    (20, thunks::plain::<20> as *const ()),
+    (21, thunks::viewports as *const ()),
+    (22, thunks::scissors as *const ()),
+    (23, thunks::blend_factor as *const ()),
+    (24, thunks::plain::<24> as *const ()),
+    (25, thunks::plain::<25> as *const ()),
+    (26, thunks::barrier as *const ()),
+    (28, thunks::plain::<28> as *const ()),
+    (29, thunks::plain::<29> as *const ()),
+    (30, thunks::plain::<30> as *const ()),
+    (32, thunks::heaps as *const ()),
+    (35, thunks::compute_table as *const ()),
+    (36, thunks::graphics_table as *const ()),
+    (37, thunks::plain::<37> as *const ()),
+    (38, thunks::plain::<38> as *const ()),
+    (39, thunks::compute_constants as *const ()),
+    (40, thunks::graphics_constants as *const ()),
+    (41, thunks::plain::<41> as *const ()),
+    (42, thunks::plain::<42> as *const ()),
+    (43, thunks::compute_srv as *const ()),
+    (44, thunks::graphics_srv as *const ()),
+    (45, thunks::compute_uav as *const ()),
+    (46, thunks::graphics_uav as *const ()),
+    (47, thunks::index_buffer as *const ()),
+    (48, thunks::vertex_buffers as *const ()),
+    (50, thunks::targets as *const ()),
+    (51, thunks::clear_dsv as *const ()),
+    (52, thunks::clear_rtv as *const ()),
+    (59, thunks::plain::<59> as *const ()),
+    (60, thunks::plain::<60> as *const ()),
+    (68, thunks::depth_bounds as *const ()),
+    (69, thunks::plain::<69> as *const ()),
+    (70, thunks::plain::<70> as *const ()),
+    (71, thunks::plain::<71> as *const ()),
+    (72, thunks::plain::<72> as *const ()),
+    (78, thunks::plain::<78> as *const ()),
+    (83, thunks::copy_texture_region_x as *const ()),
+    (84, thunks::plain::<84> as *const ()),
+    (98, thunks::plain::<98> as *const ()),
+    (124, thunks::set_shading_rate as *const ()),
+    (127, thunks::plain::<127> as *const ()),
+    (130, thunks::plain::<130> as *const ()),
+    (137, thunks::reset_x as *const ()),
+];
+
+/// Thunks for methods only newer lists have ([`NEWER_METHODS`]).
+const LANE_NEWER_METHODS: [(usize, *const ()); 2] = [
+    (142, thunks::plain_newer::<142> as *const ()),
+    (146, thunks::barrier_groups as *const ()),
+];
+
+const fn lane_list_table(newer: bool) -> [*const (); 160] {
+    let mut f = list_table(newer);
+    let mut i = 0;
+    while i < LANE_METHODS.len() {
+        let (slot, method) = LANE_METHODS[i];
+        f[if newer { newer_slot(slot) } else { slot }] = method;
+        i += 1;
+    }
+    let mut i = 0;
+    while newer && i < LANE_NEWER_METHODS.len() {
+        f[LANE_NEWER_METHODS[i].0] = LANE_NEWER_METHODS[i].1;
+        i += 1;
+    }
+    f
+}
+
+static LANE_LIST_FUNCTIONS: Table<160> = Table(lane_list_table(false));
+static LANE_NEWER_LIST_FUNCTIONS: Table<160> = Table(lane_list_table(true));
