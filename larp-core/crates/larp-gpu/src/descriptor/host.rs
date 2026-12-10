@@ -1148,6 +1148,16 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
+    /// The raw view byte shift (`0, 4, 8 or 12`) currently recorded for host
+    /// view heap slot `index` (CPU mirror of `Shifts`, zero GPU readback).
+    #[inline]
+    pub(crate) fn shift_of(&self, index: u32) -> u32 {
+        self.shifts
+            .as_ref()
+            .and_then(|s| s.2.held.get(index as usize))
+            .map_or(0, |a| u32::from(a.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -2482,6 +2492,22 @@ unsafe impl Send for Shifts {}
 // SAFETY: as above.
 unsafe impl Sync for Shifts {}
 
+/// Monotonic generation bumped whenever any view heap slot's raw byte shift
+/// changes from its previously recorded value; lets `draw.rs` reuse table lists
+/// with packed shift bits without re-checking individual slots.
+static SHIFTS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NONZERO_SHIFTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn shifts_gen() -> u64 {
+    SHIFTS_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn has_nonzero_shift() -> bool {
+    NONZERO_SHIFTS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Shifts stored to a table, and those its slot held already (diagnostics
 /// builds).
 #[cfg(feature = "diagnostics")]
@@ -2500,7 +2526,7 @@ impl Shifts {
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
 pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
@@ -2512,6 +2538,10 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
         return;
     }
     held.store(shift as u8, Relaxed);
+    if shift != 0 {
+        NONZERO_SHIFTS.store(true, Release);
+    }
+    SHIFTS_GEN.fetch_add(1, Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).

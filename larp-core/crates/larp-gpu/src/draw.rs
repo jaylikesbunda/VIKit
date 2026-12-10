@@ -1026,6 +1026,91 @@ impl State {
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
 /// again. A list no word of which changed keeps its place too.
+/// Raw-view byte shift (`0, 4, 8, 12`) that `write_packed_words` packs into
+/// bits `21..22` of `w` in `SLOT_TABLES` (`t252`). Ported from Velox
+/// (`f960227`, `0404bb7`, GPL-3.0-or-later).
+#[inline]
+fn slot_packed_shift(host: &crate::descriptor::host::HostHeap, title_null: u32, w: u32) -> u8 {
+    if w & larp_shader::emit::BYTES_IN_HEAP == 0 && w != title_null {
+        (host.shift_of(w) & 12) as u8
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn packed_shifts_stale(
+    host: &crate::descriptor::host::HostHeap,
+    words: &[u32],
+    prev_shifts: &[u8],
+) -> bool {
+    if !larp_shader::emit::packed_table_shifts() || !crate::descriptor::host::has_nonzero_shift() {
+        return false;
+    }
+    if prev_shifts.len() != words.len() {
+        return true;
+    }
+    let title_null = host.title_null();
+    for (&w, &prev) in words.iter().zip(prev_shifts) {
+        if slot_packed_shift(host, title_null, w) != prev {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn record_packed_shifts(
+    host: &crate::descriptor::host::HostHeap,
+    words: &[u32],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    if !larp_shader::emit::packed_table_shifts() || !crate::descriptor::host::has_nonzero_shift() {
+        return;
+    }
+    let title_null = host.title_null();
+    out.reserve(words.len());
+    for &w in words {
+        out.push(slot_packed_shift(host, title_null, w));
+    }
+}
+
+/// Copies table-list words into GPU scratch memory, optionally packing each
+/// non-in-heap view slot's raw byte shift (`0, 4, 8 or 12`) into bits `21..22`
+/// (`SLOT_TABLE_SHIFT_POS`). Returns `true` if any word carried a non-zero shift.
+#[inline]
+unsafe fn write_packed_words(
+    host: &crate::descriptor::host::HostHeap,
+    words: &[u32],
+    to: *mut u32,
+    pack_shifts: bool,
+) -> bool {
+    if !pack_shifts
+        || !larp_shader::emit::packed_table_shifts()
+        || !crate::descriptor::host::has_nonzero_shift()
+    {
+        // SAFETY: caller guarantees `to` has room for `words.len()` u32s.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        return false;
+    }
+    let title_null = host.title_null();
+    let mut any_packed = false;
+    for (i, &w) in words.iter().enumerate() {
+        let shift = u32::from(slot_packed_shift(host, title_null, w));
+        let out = if shift != 0 {
+            any_packed = true;
+            (w & larp_shader::emit::SLOT_TABLE_INDEX_MASK)
+                | (shift << larp_shader::emit::SLOT_TABLE_SHIFT_POS)
+        } else {
+            w
+        };
+        // SAFETY: caller guarantees `to` has room for `words.len()` u32s.
+        unsafe { to.add(i).write(out) };
+    }
+    any_packed
+}
+
 #[derive(Default)]
 struct Built {
     /// It holds a list.
@@ -1058,6 +1143,15 @@ struct Built {
     at: Vec<u16>,
     /// The list: a word per slot, at least one.
     words: Vec<u32>,
+    /// Per-slot packed shift snapshot (`0, 4, 8, 12`) matching the words last
+    /// uploaded into `chunk`/`offset` (empty while `!has_nonzero_shift()`).
+    packed_shifts: Vec<u8>,
+    /// True when the words uploaded into `chunk` have at least one non-zero
+    /// raw view shift packed into bits `21..22`. Pre-compiled replacement
+    /// shaders expect raw unmasked slots and route through `Source::Own`.
+    has_packed_shifts: bool,
+    /// `descriptor::host::shifts_gen()` when `chunk`/`offset` was uploaded.
+    shifts_gen: u64,
     /// The slots whose word names bytes of the fed heap by their place
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
@@ -5567,7 +5661,8 @@ impl State {
                     (table_plan.every_slot || slot) && reads.has(k)
                 })
                 .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let needs_unpacked = t.replaced && built.has_packed_shifts;
+            if twins.is_empty() && viewed.is_empty() && !needs_unpacked && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5649,8 +5744,9 @@ impl State {
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
         // The stage's own lists, together.
+        let pack_own = !t.replaced;
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset, _) = self.put_packed(list, heap_key, host, words, pack_own)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5664,6 +5760,7 @@ impl State {
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        let cur_shifts_gen = crate::descriptor::host::shifts_gen();
         for _ in 0..3 {
             let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
             if away == 0 {
@@ -5672,7 +5769,7 @@ impl State {
             let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
-                {
+                let has_packed = {
                     let from: &[u32] = match p.source {
                         Source::Table(table) => &self.built_ref(compute, table).words,
                         Source::Own(start) => &words[start..start + p.len],
@@ -5680,12 +5777,16 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
-                }
+                    unsafe { write_packed_words(host, from, to.add(at), pack_own) }
+                };
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
-                    (built.chunk, built.offset) = (p.chunk, p.offset);
+                    (built.chunk, built.offset, built.has_packed_shifts) = (p.chunk, p.offset, has_packed);
+                    if pack_own {
+                        record_packed_shifts(host, &built.words, &mut built.packed_shifts);
+                        built.shifts_gen = cur_shifts_gen;
+                    }
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += p.len;
@@ -5874,8 +5975,15 @@ impl State {
                 built.entries[i] = walked(e, &entry);
             }
             built.owe();
-            if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+            let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+            if changed
+                || built.shifts_gen != cur_shifts_gen
+                || packed_shifts_stale(host, &built.words, &built.packed_shifts)
+            {
+                let (chunk, offset, has_packed) = self.put_packed(list, heap_key, host, &built.words, true)?;
+                (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
+                record_packed_shifts(host, &built.words, &mut built.packed_shifts);
+                built.shifts_gen = cur_shifts_gen;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -5921,15 +6029,34 @@ impl State {
                 *e = walked(*e, &entry);
             }
             built.owe();
-            if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+            let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+            if changed
+                || built.shifts_gen != cur_shifts_gen
+                || packed_shifts_stale(host, &built.words, &built.packed_shifts)
+            {
+                let Some((chunk, offset, has_packed)) = self.put_packed(list, heap_key, host, &built.words, true) else {
                     built.made = false;
                     return None;
                 };
-                (built.chunk, built.offset) = place;
+                (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
+                record_packed_shifts(host, &built.words, &mut built.packed_shifts);
+                built.shifts_gen = cur_shifts_gen;
             }
             built.counts = now;
             return Some(());
+        }
+        let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+        if stands
+            && (built.shifts_gen != cur_shifts_gen
+                || packed_shifts_stale(host, &built.words, &built.packed_shifts))
+        {
+            let Some((chunk, offset, has_packed)) = self.put_packed(list, heap_key, host, &built.words, true) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
+            record_packed_shifts(host, &built.words, &mut built.packed_shifts);
+            built.shifts_gen = cur_shifts_gen;
         }
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
@@ -6159,20 +6286,22 @@ impl State {
         Some((chunk, offset, to.cast()))
     }
 
-    /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
-    fn put(
+    /// `words` written into `list`'s scratch memory ([`State::place`]),
+    /// optionally packing non-zero raw view shifts into bits `21..22`:
+    /// returns `(chunk, offset, has_packed_shifts)`.
+    fn put_packed(
         &mut self,
         list: &HostList,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
-    ) -> Option<(usize, u64)> {
+        pack_shifts: bool,
+    ) -> Option<(usize, u64, bool)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
-        Some((chunk, offset))
+        let has_packed = unsafe { write_packed_words(host, words, to, pack_shifts) };
+        Some((chunk, offset, has_packed))
     }
 
     /// The word a table's list holds for the record at `handle`, an entry

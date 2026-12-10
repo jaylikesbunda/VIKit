@@ -42,6 +42,10 @@
 
 use std::collections::HashMap;
 
+mod lca_hoist;
+mod sink;
+mod waterfall;
+
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -212,6 +216,30 @@ pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
         }
     }
     v
+}
+
+/// Whether block `a` dominates block `b` using immediate dominators `idom`.
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    while b != 0 && b != usize::MAX {
+        let p = idom[b];
+        if p == a {
+            return true;
+        }
+        if p == b {
+            break;
+        }
+        b = p;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OptBounds {
+    pub(super) annotate_fn: Option<u32>,
+    pub(super) binding_fn: Option<u32>,
 }
 
 /// Replaces every value `op` reads by `f` of it.
@@ -565,10 +593,22 @@ impl Module {
                     changed |= self.hoist_loops();
                 }
                 if passes & FOLD != 0 {
+                    changed |= self.collapse_dead_waterfalls();
+                    changed |= self.elide_redundant_pre_cull_emit_indices();
                     changed |= self.prune();
                 }
                 if !changed {
                     break;
+                }
+            }
+            if passes & (REUSE | FIXED) != 0 && super::super::lca_hoist_enabled() {
+                let t = self.dominator_tree();
+                if self.hoist_sibling_invariants(&t) {
+                    let _ = self.merge(passes);
+                    if passes & FOLD != 0 {
+                        let _ = self.elide_redundant_pre_cull_emit_indices();
+                        let _ = self.prune();
+                    }
                 }
             }
         }
@@ -612,12 +652,211 @@ impl Module {
         if passes & FOLD != 0 {
             self.narrow_raw_loads();
         }
+        if passes & (REUSE | FIXED) != 0 && super::super::sink_enabled() {
+            let _ = self.sink_and_rematerialize();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         } else if d2_changed {
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+    }
+
+    pub(super) fn opt_bounds(&self, _threads: Option<[u32; 3]>, _wave_size: Option<u32>) -> OptBounds {
+        let mut annotate_fn = None;
+        let mut binding_fn = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if f.name == "dx.op.annotateHandle" {
+                annotate_fn = Some(idx as u32);
+            } else if f.name == "dx.op.createHandleFromBinding" {
+                binding_fn = Some(idx as u32);
+            }
+        }
+        OptBounds {
+            annotate_fn,
+            binding_fn,
+        }
+    }
+
+    pub(super) fn root_srv_slot(
+        &self,
+        h: V,
+        annotate_fn: Option<u32>,
+        binding_fn: Option<u32>,
+    ) -> Option<u64> {
+        let (ann_id, bind_id) = (annotate_fn?, binding_fn?);
+        let V::Inst(a) = h else { return None };
+        let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
+            return None;
+        };
+        if *cf != ann_id {
+            return None;
+        }
+        let V::Inst(b) = *cargs.get(1)? else {
+            return None;
+        };
+        let Op::Call(bf, bargs) = &self.insts[b as usize].op else {
+            return None;
+        };
+        if *bf != bind_id {
+            return None;
+        }
+        let V::Const(bind) = *bargs.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        if field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0 {
+            field(0)
+        } else {
+            None
+        }
+    }
+
+    /// Removes redundant pre-cull `dx.op.emitIndices(idx, 0, 0, 0)` calls
+    /// whenever every execution path to `ret` (under the same guard condition,
+    /// if guarded) is guaranteed to overwrite `idx` with a subsequent
+    /// `dx.op.emitIndices(idx, _, _, _)` (ported from Velox, GPL-3.0-or-later).
+    fn elide_redundant_pre_cull_emit_indices(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let is_emit_indices = |inst_id: u32| -> Option<(V, bool)> {
+            if self.dx_code(inst_id) != Some(169) {
+                return None;
+            }
+            let Op::Call(_, args) = &self.insts[inst_id as usize].op else {
+                return None;
+            };
+            if args.len() != 5 {
+                return None;
+            }
+            let all_zero = self.int_k(args[2]).is_some_and(|(_, k)| k == 0)
+                && self.int_k(args[3]).is_some_and(|(_, k)| k == 0)
+                && self.int_k(args[4]).is_some_and(|(_, k)| k == 0);
+            Some((args[1], all_zero))
+        };
+        let reached = self.reached();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                if s < n && reached[s] {
+                    preds[s].push(b);
+                }
+            }
+        }
+        let overwritten_from =
+            |origin: usize, start_blocks: &[usize], idx: V, assumed: Option<(V, bool)>| -> bool {
+                let mut seen = vec![false; n];
+                let mut stack: Vec<usize> = Vec::new();
+                for &s in start_blocks {
+                    if s < n && reached[s] && !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+                let mut saw_overwrite = false;
+                while let Some(u) = stack.pop() {
+                    if u == origin {
+                        return false;
+                    }
+                    let redefines_tracked = self.blocks[u].phis.iter().any(|&p| {
+                        let pv = V::Inst(p);
+                        pv == idx || assumed.is_some_and(|(cond, _)| pv == cond)
+                    });
+                    if redefines_tracked {
+                        return false;
+                    }
+                    if self.blocks[u]
+                        .body
+                        .iter()
+                        .any(|&id| is_emit_indices(id).is_some_and(|(i2, _)| i2 == idx))
+                    {
+                        saw_overwrite = true;
+                        continue;
+                    }
+                    match self.blocks[u].term {
+                        None | Some(Term::Ret) => return false,
+                        Some(Term::Br(s)) => {
+                            if s < n && reached[s] && !seen[s] {
+                                seen[s] = true;
+                                stack.push(s);
+                            }
+                        }
+                        Some(Term::CondBr(c2, t2, f2)) => {
+                            if let Some((cond, val)) = assumed
+                                && c2 == cond
+                            {
+                                let next = if val { t2 } else { f2 };
+                                if next < n && reached[next] && !seen[next] {
+                                    seen[next] = true;
+                                    stack.push(next);
+                                }
+                            } else {
+                                for next in [t2, f2] {
+                                    if next < n && reached[next] && !seen[next] {
+                                        seen[next] = true;
+                                        stack.push(next);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                saw_overwrite
+            };
+
+        let mut drop: Vec<(usize, u32)> = Vec::new();
+        for b in 0..n {
+            if !reached[b] {
+                continue;
+            }
+            for (pos, &inst_id) in self.blocks[b].body.iter().enumerate() {
+                let Some((idx, true)) = is_emit_indices(inst_id) else {
+                    continue;
+                };
+                if self.blocks[b].body[pos + 1..]
+                    .iter()
+                    .any(|&id| is_emit_indices(id).is_some_and(|(i2, _)| i2 == idx))
+                {
+                    drop.push((b, inst_id));
+                    continue;
+                }
+                let mut assumed = None;
+                if preds[b].len() == 1
+                    && self.blocks[b].phis.is_empty()
+                    && let Some(Term::Br(after)) = self.blocks[b].term
+                    && let Some(Term::CondBr(cond, t, f)) = self.blocks[preds[b][0]].term
+                {
+                    if t == b && f == after {
+                        assumed = Some((cond, true));
+                    } else if f == b && t == after {
+                        assumed = Some((cond, false));
+                    }
+                }
+                let succs: Vec<usize> = successors(self.blocks[b].term).iter().copied().collect();
+                if !succs.is_empty() && overwritten_from(b, &succs, idx, assumed) {
+                    drop.push((b, inst_id));
+                }
+            }
+        }
+        if drop.is_empty() {
+            return false;
+        }
+        for (b, inst_id) in drop {
+            self.blocks[b].body.retain(|&id| id != inst_id);
+        }
+        true
     }
 
     /// Shrinks `dx.op.rawBufferLoad.*` trailing channel masks when every user
@@ -1509,7 +1748,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -2043,7 +2282,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(super) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {

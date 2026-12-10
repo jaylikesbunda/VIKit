@@ -9827,13 +9827,18 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                let trusted = !sampler && self.through_tables(src, true);
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let h = if trusted {
+                    self.s
+                        .heap_handle_trusted(self.cur, index, sampler, per_lane, props)
+                } else {
+                    self.s
+                        .heap_handle(self.cur, index, sampler, per_lane, props)
+                };
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -9903,24 +9908,39 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let trusted = !sampler && self.through_tables(src, true);
                 let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
+                Ok(if trusted {
+                    self.s.heap_handle_trusted(self.cur, phi, sampler, false, props)
+                } else {
+                    self.s.heap_handle(self.cur, phi, sampler, false, props)
+                })
             }
             Source::Select { scc, args } => {
                 let index = self.select_index(*scc, args, sampler)?;
+                let trusted = !sampler && self.through_tables(src, true);
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                Ok(if trusted {
+                    self.s.heap_handle_trusted(self.cur, index, sampler, false, props)
+                } else {
+                    self.s.heap_handle(self.cur, index, sampler, false, props)
+                })
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                let trusted = !sampler && self.through_tables(src, true);
                 let index = self.listed(src, index, sampler, props);
                 let nonuniform = !super::fast_handles() || !self.s.m.is_wave_uniform(index);
-                Ok(self
-                    .s
-                    .heap_handle(self.cur, index, sampler, nonuniform, props))
+                Ok(if trusted {
+                    self.s
+                        .heap_handle_trusted(self.cur, index, sampler, nonuniform, props)
+                } else {
+                    self.s
+                        .heap_handle(self.cur, index, sampler, nonuniform, props)
+                })
             }
         }
     }
@@ -9940,12 +9960,26 @@ impl<'a> Lower<'a> {
         let uav = props == (0x100b, 0) && super::shader::fed_uav_bytes();
         if props != (11, 0) && !uav {
             self.note_slot(src);
-            return index;
+            return if self.through_tables(src, false) {
+                self.unmask_table_slot(self.cur, index)
+            } else {
+                index
+            };
         }
         if self.through_tables(src, false) {
             self.in_heap(index, uav).1
         } else {
             index
+        }
+    }
+
+    #[inline]
+    fn unmask_table_slot(&mut self, c: usize, entry: V) -> V {
+        if super::packed_table_shifts() {
+            let mask = self.s.m.i32(super::shader::SLOT_TABLE_INDEX_MASK);
+            self.s.m.bin(c, Bin::And, entry, mask)
+        } else {
+            entry
         }
     }
 
@@ -10033,7 +10067,8 @@ impl<'a> Lower<'a> {
         } else {
             super::shader::heap_view_slot()
         });
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let plain = self.unmask_table_slot(c, entry);
+        let slot = self.s.m.select(c, in_heap, heap_view, plain);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -10551,7 +10586,16 @@ impl<'a> Lower<'a> {
             return self.s.m.i32(shift);
         }
         let (in_heap, _, offset) = self.in_heap(index, false);
-        let shift = self.shift_at(index);
+        if super::packed_table_shifts() && self.through_tables(src, true) {
+            let c = self.cur;
+            let sh = self.s.m.i32(super::shader::SLOT_TABLE_SHIFT_POS);
+            let shifted = self.s.m.bin(c, Bin::LShr, index, sh);
+            let mask = self.s.m.i32(12);
+            let packed_shift = self.s.m.bin(c, Bin::And, shifted, mask);
+            return self.s.m.select(c, in_heap, offset, packed_shift);
+        }
+        let slot = self.unmask_table_slot(self.cur, index);
+        let shift = self.shift_at(slot);
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -10590,6 +10634,12 @@ impl<'a> Lower<'a> {
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
+        if self.s.m.int_value(off) == Some(0) {
+            return shift;
+        }
+        if self.s.m.int_value(shift) == Some(0) {
+            return off;
+        }
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);

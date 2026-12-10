@@ -45,6 +45,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("FAST_LEGACY_MUL", "1"),
     ("SHADER_TABLE_CBVS", "16"),
     ("SHADER_VIEW_CBVS", "1"),
+    ("SHADER_MESH_FOLD", "1"),
     ("SWEEP", "1"),
     ("TEX_SPARES", "1"),
     ("TEX_MAKE", "ahead"),

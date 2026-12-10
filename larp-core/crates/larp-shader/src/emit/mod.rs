@@ -135,7 +135,7 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLE_INDEX_MASK, SLOT_TABLE_SHIFT_POS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, fed_uav_bytes, heap_uav_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -201,6 +201,45 @@ pub(crate) fn fast_legacy_mul() -> bool {
 pub(crate) fn guard_shifts() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| opt_in(std::env::var("LARP_GUARD_SHIFTS").ok().as_deref()))
+}
+
+/// `LARP_SHADER_MESH_FOLD=1`: folds 64..=128-thread wave32-compatible mesh
+/// shaders without LDS into 32 threads executing 2..=4 console lanes in turn
+/// (one host wave per meshlet; ported from Velox `e2e5210`, GPL-3.0-or-later).
+pub fn mesh_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_in(std::env::var("LARP_SHADER_MESH_FOLD").ok().as_deref()))
+}
+
+/// `LARP_SHADER_SINK_EXPAND=0` (default on): extends late LCA sinking with
+/// strictly monotonic `<= 1` VGPR-operand float/unary/cast/constant-row
+/// `cbufferLoadLegacy` + `Extract` sinking across two passes (Velox `3338a8d`).
+pub fn sink_expand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SHADER_SINK_EXPAND").is_some_and(|v| v == "0"))
+}
+
+/// `LARP_SHADER_LCA_HOIST=0` (default on): dominator-tree LCA hoisting for
+/// duplicated host-table reads and handle setup across sibling branches (Velox).
+pub fn lca_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SHADER_LCA_HOIST").is_some_and(|v| v == "0"))
+}
+
+/// `LARP_SHADER_PACKED_SHIFTS=0` (default on): pack each tabled view's 2-bit
+/// raw byte shift (`0, 4, 8 or 12`) into bits `21..22` of its `SLOT_TABLES`
+/// (`t252`) word, eliminating `SLOT_SHIFTS` (`t253`) loads for tabled views
+/// (ported from Velox `f960227`, GPL-3.0-or-later).
+pub fn packed_table_shifts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SHADER_PACKED_SHIFTS").is_some_and(|v| v == "0"))
+}
+
+/// `LARP_SHADER_SINK=0` (default on): late register-pressure LCA sinking and
+/// handle rematerialization across barriers (Velox).
+pub fn sink_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SHADER_SINK").is_some_and(|v| v == "0"))
 }
 
 pub fn static_samplers() -> &'static [[u32; 10]] {

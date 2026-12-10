@@ -66,6 +66,12 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
+/// Low 21 bits of a non-in-heap [`SLOT_TABLES`] word: the host view heap slot
+/// (all heap slots lie below [`SLOT_STRIDES_COUNT`]).
+pub const SLOT_TABLE_INDEX_MASK: u32 = SLOT_STRIDES_COUNT - 1;
+/// Bit shift packing the raw view byte shift (`0, 4, 8 or 12`) into bits
+/// `21..22` of a non-in-heap [`SLOT_TABLES`] word as `(shift & 12) << SLOT_TABLE_SHIFT_POS`.
+pub const SLOT_TABLE_SHIFT_POS: u32 = 19;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
@@ -765,6 +771,40 @@ impl Shader {
         )
     }
 
+    /// Like [`Self::heap_handle`], for a view index loaded from the host-written
+    /// [`SLOT_TABLES`] (`t252`): every host-populated slot (and `heap_view_slot()`)
+    /// is already `<= VIEW_LIMIT`, so the per-handle `UMin(index, VIEW_LIMIT)` clamp
+    /// is omitted (ported from Velox `f960227`, GPL-3.0-or-later).
+    pub fn heap_handle_trusted(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+    ) -> V {
+        if sampler {
+            return self.heap_handle(block, index, true, nonuniform, props);
+        }
+        self.flags |= flags::RESOURCE_HEAP;
+        let (s, n) = (self.m.bool(false), self.m.bool(nonuniform));
+        let h = self.op(
+            block,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            self.t.handle,
+            218,
+            &[index, s, n],
+        );
+        let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
+            self.flags |= flags::ROVS;
+            props.0 | 0x2000
+        } else {
+            props.0
+        };
+        self.annotate(block, h, props0, props.1)
+    }
+
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
     pub fn heap_handle(
@@ -878,8 +918,53 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A mesh program of 64 to 128 threads as 32 threads that each do two to
+    /// four of the console's lanes in turn: one host wave a meshlet. Not for
+    /// a program with group memory, another wave size, or outputs over
+    /// `most` bytes; false, and nothing changed, where it does not apply.
+    /// Ported from Velox (`e2e5210`, GPL-3.0-or-later).
+    pub(crate) fn try_fold_mesh_wave32(&mut self, most: u64) -> bool {
+        if !super::host_uses_wave32() {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let out_bytes = container::mesh_output_bytes(
+            &self.outputs,
+            &self.prims,
+            mesh.max_vertices,
+            mesh.max_primitives,
+        );
+        if out_bytes > most {
+            return false;
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if super::mesh_fold() {
+            self.try_fold_mesh_wave32(u64::MAX);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
