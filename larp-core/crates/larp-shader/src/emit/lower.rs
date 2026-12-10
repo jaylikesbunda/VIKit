@@ -2379,6 +2379,31 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host GPU's own `fptrunc` / `legacyF32ToF16` match the console's
+/// f16 bits for every non-NaN f32 (verified by `larp-gpu::f16test`).
+static HOST_F16_EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_f16_exact(exact: bool) {
+    HOST_F16_EXACT.store(exact, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_f16_exact() -> bool {
+    HOST_F16_EXACT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether native D3D12 bounds accesses through descriptor-heap handles
+/// (true on Windows native D3D12, false under vkd3d-proton/Wine).
+static HOST_BOUNDS_HEAP_VIEWS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_bounds_heap_views(bounded: bool) {
+    HOST_BOUNDS_HEAP_VIEWS.store(bounded, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_bounds_heap_views() -> bool {
+    HOST_BOUNDS_HEAP_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -5382,6 +5407,34 @@ impl<'a> Lower<'a> {
             let narrowed = self.s.m.cast(self.cur, Cast::FpTrunc, f, half);
             let bits = self.s.m.cast(self.cur, Cast::Bitcast, narrowed, i16t);
             return self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32);
+        }
+        if host_f16_exact() {
+            let c = self.cur;
+            let f_val = self.as_float(f);
+            let x = self.as_int(f_val);
+            let h = if rtz {
+                self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f_val])
+            } else {
+                let half = self.s.m.half();
+                let i16t = self.s.m.int(16);
+                let t = self.s.m.cast(c, Cast::FpTrunc, f_val, half);
+                let b = self.s.m.cast(c, Cast::Bitcast, t, i16t);
+                flags::native_16bit(&mut self.s.flags, true);
+                self.s.m.cast(c, Cast::ZExt, b, self.s.t.i32)
+            };
+            let (k13, k16) = (self.s.m.i32(13), self.s.m.i32(16));
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            let a = self.s.m.bin(c, Bin::And, x, m);
+            let infinity = self.s.m.i32(0x7F80_0000);
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let payload = self.s.m.bin(c, Bin::LShr, x, k13);
+            let low10 = self.s.m.i32(0x3FF);
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let t = self.s.m.bin(c, Bin::LShr, x, k16);
+            let top_m = self.s.m.i32(0xFE00);
+            let top = self.s.m.bin(c, Bin::And, t, top_m);
+            let nan = self.s.m.bin(c, Bin::Or, payload, top);
+            return self.s.m.select(c, is_nan, nan, h);
         }
         let mode = f16_native();
         if mode == F16Native::Off {

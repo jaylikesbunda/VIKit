@@ -379,6 +379,20 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Whether `v` is a resource handle drawn from the shader-visible descriptor
+    /// heap (`createHandleFromHeap`, optionally wrapped in `annotateHandle`).
+    pub fn from_heap(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            "dx.op.createHandleFromHeap" => true,
+            "dx.op.annotateHandle" => args.get(1).is_some_and(|&h| self.from_heap(h)),
+            _ => false,
+        }
+    }
+
     pub fn resize_global_array(&mut self, global: V, count: u32) -> bool {
         let V::Global(index) = global else { return false };
         let g = &self.globals[index as usize];

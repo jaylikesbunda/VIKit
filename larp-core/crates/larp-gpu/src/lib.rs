@@ -108,6 +108,7 @@ pub mod queue;
 mod queues;
 /// `LARP_COMPUTE_LIST_GATE`: the gate and classifier of compute-type host lists.
 mod computegate;
+mod f16test;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -228,6 +229,11 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+/// Supplies build-embedded `f16_bits.dxil` bytecode for the host f16 conversion self-test.
+pub fn set_f16_selftest(bytes: &'static [u8]) {
+    f16test::set_embedded(bytes);
+}
+
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

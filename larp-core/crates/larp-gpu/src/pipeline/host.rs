@@ -1553,8 +1553,7 @@ fn root_signature(
         ROOT_NS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         return Ok((root.clone(), bytes));
     }
-    // SAFETY: the bytes contain a serialized root signature.
-    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytes)? };
+    let root = super::roots::get(device, &bytes)?;
     interned.roots.insert(bytes.clone(), root.clone());
     ROOT_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ROOT_NS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

@@ -1741,6 +1741,32 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Whether the translation may use the host's own conversions to f16:
+        // found on the device before any program is translated.
+        crate::f16test::probe(&device);
+        // Native D3D12 bounds accesses through the view heap; vkd3d-proton on
+        // NVIDIA adds a wrapped offset to the address without bounding it.
+        let bounded = !on_wine();
+        larp_shader::emit::set_host_bounds_heap_views(bounded);
+        tracing::info!(
+            bounded,
+            "view heap accesses: the translation clamps their offsets unless the host bounds them (native D3D12)"
+        );
+        // Shader model 6.10 (0x6A): ray queries give a triangle hit's corners, which
+        // replacements compiled at that model read in place of the layer's copies
+        // (`crate::shader_replace`, `crate::rt`).
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL(0x6A),
+        };
+        let corners = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+            .is_ok()
+            && model.HighestShaderModel.0 >= 0x6A;
+        crate::shader_replace::set_triangle_positions(corners);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

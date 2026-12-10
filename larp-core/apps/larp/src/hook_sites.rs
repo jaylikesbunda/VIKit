@@ -89,6 +89,7 @@ pub fn planned(blake3_hex: &str) -> Vec<HookSite> {
         }
     }
     out.extend(crate::weather::planned_sites());
+    out.extend(crate::subrender_order::planned_sites());
     out.sort_by_key(|site| (site.rva, site.len, site.name.clone()));
     out.dedup_by(|a, b| a.rva == b.rva && a.len == b.len && a.name == b.name);
     out

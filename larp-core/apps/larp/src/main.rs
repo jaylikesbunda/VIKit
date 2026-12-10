@@ -18,9 +18,13 @@ mod prepare;
 mod run;
 mod shader;
 mod subrender;
+mod subrender_order;
 mod translate;
 mod warm;
 mod weather;
+
+/// Build-compiled `shaders/selftest/f16_bits.hlsl` (empty when `dxc` was absent at build time).
+pub(crate) const F16_SELFTEST_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/f16_bits.dxil"));
 
 use std::path::PathBuf;
 

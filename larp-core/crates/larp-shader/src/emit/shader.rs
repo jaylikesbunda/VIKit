@@ -567,7 +567,10 @@ impl Shader {
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
         let bounded: Vec<V>;
+        let heap_bounded =
+            super::host_bounds_heap_views() && args.first().is_some_and(|&h| self.m.from_heap(h));
         let args = match opcode {
+            _ if heap_bounded => args,
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.

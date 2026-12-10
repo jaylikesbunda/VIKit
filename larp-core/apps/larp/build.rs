@@ -35,6 +35,69 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
     replacements();
+    selftests();
+}
+
+/// Compiles `shaders/selftest/f16_bits.hlsl` into `$OUT_DIR/f16_bits.dxil`
+/// for embedding into the binary (`include_bytes!`). If `dxc` is unavailable
+/// (e.g. a CI host without Windows SDK), writes an empty placeholder so the
+/// build still succeeds and the runtime falls back to the built f16 path.
+fn selftests() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let source = repo.join("shaders").join("selftest").join("f16_bits.hlsl");
+    println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let to = out_dir.join("f16_bits.dxil");
+    if !source.is_file() {
+        let _ = std::fs::write(&to, []);
+        return;
+    }
+    if modified(&to).is_some_and(|made| Some(made) >= modified(&source))
+        && std::fs::metadata(&to).is_ok_and(|m| m.len() > 0)
+    {
+        return;
+    }
+    let part = to.with_extension("dxil.part");
+    let run = Command::new(dxc())
+        .args([
+            "-nologo",
+            "-T",
+            "cs_6_6",
+            "-E",
+            "main",
+            "-HV",
+            "2021",
+            "-O3",
+            "-Qstrip_reflect",
+            "-enable-16bit-types",
+        ])
+        .arg(&source)
+        .arg("-Fo")
+        .arg(&part)
+        .output();
+    match run {
+        Ok(run) if run.status.success() => {
+            if let Err(e) = std::fs::rename(&part, &to) {
+                println!("cargo:warning=f16_bits.dxil rename failed ({e}); embedding empty placeholder");
+                let _ = std::fs::write(&to, []);
+            }
+        }
+        Ok(run) => {
+            println!(
+                "cargo:warning=dxc failed on f16_bits.hlsl ({}); embedding empty placeholder",
+                String::from_utf8_lossy(&run.stderr).trim()
+            );
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::write(&to, []);
+        }
+        Err(e) => {
+            println!(
+                "cargo:warning=dxc unavailable for f16_bits.hlsl ({e}); embedding empty placeholder"
+            );
+            let _ = std::fs::write(&to, []);
+        }
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.

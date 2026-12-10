@@ -627,7 +627,9 @@ const X_WITH: usize = 7;
 const X_WITHOUT: usize = 8;
 /// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
 const X_ARRAYS_MOVED: usize = 9;
-static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// Copies kept as they were on a bottom-level update (same triangles, not rewritten).
+const X_KEPT: usize = 10;
+static POS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
@@ -4236,15 +4238,24 @@ fn record_jobs(
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
-                let range = if triangles == 0 {
-                    None
+                let (range, write) = if triangles == 0 || !crate::shader_replace::positions_read() {
+                    (None, false)
                 } else if let Some(own) = own {
-                    POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
-                    Some(own)
+                    if updating {
+                        POS[X_KEPT].fetch_add(1, Ordering::Relaxed);
+                        (Some(own), false)
+                    } else {
+                        POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                        (Some(own), true)
+                    }
                 } else {
-                    allocate(len, triangles, false)
+                    let r = allocate(len, triangles, false);
+                    let w = r.is_some();
+                    (r, w)
                 };
-                if let Some(r) = &range {
+                if write
+                    && let Some(r) = &range
+                {
                     writes.push((k, r.clone()));
                 }
                 range
@@ -6037,7 +6048,7 @@ fn positions_report(frames: f64, delta: &[u32]) {
     tracing::debug!(
         "  host ray tracing, vertex positions: pool {:.0} MB, {:.1} MB in use, at most {:.1} \
          MB; copies alive {copies} ({:.1} MB, {triangles} triangles), instance arrays alive {arrays} ({:.2} MB); per \
-         frame: copies written {:.2} (in their own range again {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
+         frame: copies written {:.2} (in their own range again {:.2}, kept on update {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
          copies refused (no room) {:.2}, instance arrays written {:.2}, arrays refused (no room: no host top level) \
          {:.2}, arrays made anew at another place for a top level that had one {:.2} (must be 0); instances whose bottom level has a copy {:.1}, whose bottom level has a host structure without one \
          {:.1}; read by replacements, lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
@@ -6048,6 +6059,7 @@ fn positions_report(frames: f64, delta: &[u32]) {
         mb(array_bytes),
         per(X_WRITTEN),
         per(X_IN_PLACE),
+        per(X_KEPT),
         per(X_TRIANGLES),
         per(X_COPIED),
         per(X_REFUSED),

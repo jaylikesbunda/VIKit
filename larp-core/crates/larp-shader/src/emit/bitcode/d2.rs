@@ -2283,7 +2283,12 @@ impl Module {
                     //   non-wrapping if `off + 12 <= 0x7fff_ffbc`.
                     // - Unclamped dynamic base (`shift == None`): only merge within the
                     //   same 16-byte aligned window when `bv` is proven 16-byte aligned.
-                    let max_n: usize = if first.clamped && first.offset.is_multiple_of(4) {
+                    let max_n: usize = if (first.clamped
+                        || (first.shift.is_some()
+                            && super::super::host_bounds_heap_views()
+                            && m.from_heap(first.handle)))
+                        && first.offset.is_multiple_of(4)
+                    {
                         4
                     } else if first.shift.is_none() {
                         match first.base {

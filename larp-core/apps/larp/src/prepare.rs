@@ -58,6 +58,7 @@ pub fn run(
     if !game_exe.is_file() {
         bail!("game executable does not exist: {}", game_exe.display());
     }
+    larp_hle::modules::d3d12x::set_f16_selftest(crate::F16_SELFTEST_DXIL);
     let cfg = larp_core::Config::load()?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     gpu_prepare::reset_stop();

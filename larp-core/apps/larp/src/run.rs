@@ -23,6 +23,7 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    larp_hle::modules::d3d12x::set_f16_selftest(crate::F16_SELFTEST_DXIL);
     let identity = crate::identity::resolve(exe, title_source)?;
     crate::identity::publish_base_hash(&identity);
     let cfg = larp_core::Config::load()?;
@@ -230,8 +231,12 @@ pub fn run(
         )
     };
 
+    // Check the row-ordering sites before `recording_threads` changes the rank bounds inside the task maker.
+    crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: the image is mapped and no title code runs yet.
+    unsafe { crate::subrender_order::install(image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
