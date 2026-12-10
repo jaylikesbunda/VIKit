@@ -364,6 +364,9 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Of [`Self::root_cbvs`], registers `>= 0x80` that read a table's
+    /// constant or buffer view: `(register, table_slot, entry)`.
+    pub(crate) table_cbvs: Vec<(u8, u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -860,6 +863,7 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
+                table_cbvs: t.table_cbvs.clone(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))

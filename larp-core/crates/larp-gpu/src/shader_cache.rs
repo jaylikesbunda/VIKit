@@ -490,6 +490,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    if !s.table_cbvs.is_empty() {
+        word(&mut out, s.table_cbvs.len() as u32);
+        for &(register, slot, entry) in &s.table_cbvs {
+            word(&mut out, u32::from(register));
+            word(&mut out, u32::from(slot));
+            word(&mut out, entry);
+        }
+    }
     out
 }
 
@@ -575,6 +583,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mut table_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        table_cbvs.reserve(n.min(256));
+        for _ in 0..n {
+            table_cbvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -589,6 +609,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_accesses,
         lds_meetings,
         constant_reads,
+        table_cbvs,
         slot_views,
     })
 }

@@ -609,12 +609,90 @@ impl Module {
         if passes & LICM != 0 && super::super::remat() {
             self.rematerialize_uniforms();
         }
+        if passes & FOLD != 0 {
+            self.narrow_raw_loads();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         } else if d2_changed {
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+    }
+
+    /// Shrinks `dx.op.rawBufferLoad.*` trailing channel masks when every user
+    /// of the load is `Op::Extract(_, ch)` with `ch < 4` and high channels are
+    /// unread (`mask = (1 << (max_ch + 1)) - 1`). Bit-exact.
+    fn narrow_raw_loads(&mut self) -> bool {
+        let mut is_raw_load = vec![false; self.funcs.len()];
+        let mut any_fn = false;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if f.name.starts_with("dx.op.rawBufferLoad.") {
+                is_raw_load[idx] = true;
+                any_fn = true;
+            }
+        }
+        if !any_fn {
+            return false;
+        }
+        let reached = self.reached();
+        let n = self.insts.len();
+        let mut used_ch = vec![0u8; n];
+        let mut non_extract = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                match self.insts[id as usize].op {
+                    Op::Extract(V::Inst(src), ch) if ch < 4 => {
+                        used_ch[src as usize] |= 1u8 << ch;
+                    }
+                    _ => {
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(op_id) = v {
+                                non_extract[op_id as usize] = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                non_extract[c as usize] = true;
+            }
+        }
+        let mut edits: Vec<(u32, u8)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if non_extract[id as usize] || used_ch[id as usize] == 0 {
+                    continue;
+                }
+                if let Op::Call(f, ref args) = self.insts[id as usize].op
+                    && is_raw_load[f as usize]
+                    && args.len() == 6
+                    && let Some((8, cur_mask)) = self.int_k(args[4])
+                {
+                    let hi = 8 - used_ch[id as usize].leading_zeros();
+                    let need_mask = (1u8 << hi) - 1;
+                    if u64::from(need_mask) < cur_mask {
+                        edits.push((id, need_mask));
+                    }
+                }
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        for (id, need_mask) in edits {
+            let mask_v = self.i8(need_mask);
+            if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                args[4] = mask_v;
+            }
+        }
+        true
     }
 
     pub(crate) fn is_wave_uniform(&self, value: V) -> bool {

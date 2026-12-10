@@ -883,6 +883,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_accesses: 0,
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
     };
     for p in &native.layout {

@@ -64,6 +64,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/fdiv.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
@@ -112,5 +113,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_REMAT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_TABLE_CBVS",
+    "LARP_SHADER_VIEW_CBVS",
     "LARP_TILED_SHADOWS",
 ];

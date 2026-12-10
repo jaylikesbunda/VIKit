@@ -43,6 +43,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("F16_SM62", "1"),
     ("AUTO_ALIKE", "1"),
     ("FAST_LEGACY_MUL", "1"),
+    ("SHADER_TABLE_CBVS", "16"),
+    ("SHADER_VIEW_CBVS", "1"),
     ("SWEEP", "1"),
     ("TEX_SPARES", "1"),
     ("TEX_MAKE", "ahead"),

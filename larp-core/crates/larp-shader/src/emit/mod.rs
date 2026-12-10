@@ -363,6 +363,10 @@ pub struct HostShader {
     /// the code computes. For the host's diagnostics: the reads past a
     /// view's size.
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// Tables' constant/buffer views the compute program reads as root constant
+    /// buffers ([`table_cbvs`]): `(register, table_slot, entry)`, where
+    /// `register >= 0x80` is also in [`Self::root_cbvs`].
+    pub table_cbvs: Vec<(u8, u8, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
     /// numbers (its size), or reads or writes the view through a handle that
@@ -374,6 +378,31 @@ pub struct HostShader {
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
 }
+
+/// `LARP_SHADER_TABLE_CBVS=<n>` (0, off unless set): a compute program reads
+/// up to `n` of its tables' constant views as root constant buffers
+/// (`cbufferLoadLegacy` on `b<0x80 + k>`, [`HostShader::table_cbvs`]).
+pub fn table_cbvs() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LARP_SHADER_TABLE_CBVS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `LARP_SHADER_VIEW_CBVS=1` (off unless set; shares registers with
+/// `LARP_SHADER_TABLE_CBVS`): a compute program also reads a table's buffer
+/// view through a root constant buffer where a scalar load reads it at a fixed
+/// byte under [`VIEW_CBV_REACH`].
+pub fn view_cbvs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_VIEW_CBVS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Maximum byte reach of a buffer view promoted to a root constant buffer.
+pub const VIEW_CBV_REACH: u32 = 1 << 16;
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
@@ -471,6 +500,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
     })
@@ -1129,6 +1159,7 @@ fn emit_program(
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
+        table_cbvs: l.table_cbvs,
         slot_views: l.slot_views,
     };
     Ok((shader, wave_size))

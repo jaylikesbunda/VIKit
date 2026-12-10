@@ -20,6 +20,9 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+/// Pattern matcher collapsing canonical RDNA2 IEEE fdiv DAGs to one DXIL `fdiv`.
+#[path = "lower/fdiv.rs"]
+mod fdiv;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
@@ -71,6 +74,8 @@ pub(crate) struct Lowered {
     pub half_accesses: u32,
     /// See [`super::HostShader::constant_reads`].
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// See [`super::HostShader::table_cbvs`].
+    pub table_cbvs: Vec<(u8, u8, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
@@ -381,6 +386,10 @@ struct Lower<'a> {
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
+    /// Tables' constant/buffer views promoted to root CBVs (`b<0x80 + n>`).
+    table_cbvs: Vec<(u8, u32)>,
+    /// Canonical RDNA2 IEEE fdiv DAGs matched on this program.
+    fdiv: fdiv::FdivMatches,
     /// Table entries (root parameter, entry) whose word the code takes as
     /// a view's slot alone, as lowered so far: a handle that does not take
     /// a list's word either way ([`Self::listed`]) was made of it; every
@@ -3191,6 +3200,8 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
+            table_cbvs: Vec::new(),
+            fdiv: fdiv::find(p, x.st),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -4180,6 +4191,12 @@ impl<'a> Lower<'a> {
                 .constant_reads
                 .iter()
                 .map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed))
+                .collect(),
+            table_cbvs: self
+                .table_cbvs
+                .iter()
+                .enumerate()
+                .map(|(n, &(slot, entry))| (0x80 + n as u8, slot, entry))
                 .collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
@@ -7979,9 +7996,13 @@ impl<'a> Lower<'a> {
     // ---- instructions ----
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        if self.fdiv.dead.contains(&(b, i)) {
+            return Ok(());
+        }
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         self.cur_inst = i;
+        self.cur_site = (b, i);
         let name = inst.name();
         self.cur_site = (b, i);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
@@ -8953,6 +8974,35 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            if super::view_cbvs()
+                && matches!(addr, V::Const(_))
+                && matches!(soffset, Operand::Scalar { code: NULL, .. })
+                && extra.is_none()
+                && let base = *offset as u32
+                && base.is_multiple_of(4)
+                && base.checked_add(4 * count).is_some_and(|end| end <= super::VIEW_CBV_REACH)
+                && let Source::Loaded { load, first } = src
+                && let Some((param, entry)) = self.fixed_table_place(*load, *first, false)
+                && let Some(h) = self.table_cbv(param, entry)
+            {
+                let zero = self.s.m.i32(0);
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let r = self.constants_row(h, zero, byte >> 4);
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    let x = self.s.m.extract(self.cur, row, (byte >> 2) & 3);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -10050,6 +10100,13 @@ impl<'a> Lower<'a> {
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
                 }
+                if let Some((param, entry)) = self.fixed_table_place(*load, *first, false)
+                    && let Some(h) = self.table_cbv(param, entry)
+                {
+                    let zero = self.s.m.i32(0);
+                    self.constants.insert(key, (h, zero));
+                    return Ok(Some((h, zero)));
+                }
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -10073,11 +10130,56 @@ impl<'a> Lower<'a> {
         Ok(Some((h, at)))
     }
 
+    fn fixed_table_place(&self, load: Site, first: u8, sampler: bool) -> Option<(usize, u32)> {
+        if sampler || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        if a.dynamic.is_some() {
+            return None;
+        }
+        let rp = self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let byte_off = a.offset.checked_add(4 * u32::from(first))?;
+        if byte_off >= 0x8000_0000 {
+            return None;
+        }
+        Some((a.param, byte_off >> 5))
+    }
+
+    fn table_cbv(&mut self, param: usize, entry: u32) -> Option<V> {
+        let most = super::table_cbvs() as usize;
+        if most == 0 || self.x.native.stage != HwStage::Cs {
+            return None;
+        }
+        let slot = self.x.native.layout.get(param)?.slot;
+        let place = (slot, entry);
+        let n = match self.table_cbvs.iter().position(|&p| p == place) {
+            Some(n) => n,
+            None if self.table_cbvs.len() < most.min(0x60) => {
+                self.table_cbvs.push(place);
+                self.table_cbvs.len() - 1
+            }
+            None => return None,
+        };
+        Some(self.s.root_cbv_handle(0x80 + n as u8))
+    }
+
+    fn is_table_cbv(&self, h: V) -> bool {
+        self.s.root_cbvs.iter().any(|&(slot, handle)| slot >= 0x80 && handle == h)
+    }
+
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
     /// buffer `h` ([`Self::table_constants`]), as the load's result: four
     /// floats to read as integers.
     fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
         let c = self.cur;
+        if self.is_table_cbv(h) {
+            let r = self.s.m.i32(row);
+            return self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, r]);
+        }
         let k = self.s.m.i32(row << 4);
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
@@ -10142,6 +10244,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let base = self.s.m.bin(c, Bin::And, addr, whole);
+        if self.is_table_cbv(h) {
+            return (0..count)
+                .map(|k| {
+                    let off = self.s.m.i32(4 * k);
+                    let byte = self.s.m.bin(c, Bin::Add, base, off);
+                    self.cbuffer_dword(h, byte)
+                })
+                .collect();
+        }
         let mut out = Vec::with_capacity(count as usize);
         let mut k = 0u32;
         while k < count {
@@ -11214,6 +11325,11 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_div_fixup_f32" => {
+                if self.fdiv.fixups.contains(&self.cur_site) {
+                    let (den, num) = (f(self, 1)?, f(self, 2)?);
+                    let r = self.s.m.bin(c, Bin::SDiv, num, den);
+                    return float(self, r);
+                }
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (

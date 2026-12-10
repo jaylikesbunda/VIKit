@@ -3336,14 +3336,42 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
-                        }
-                        continue;
+                    let (address, size) = if !srv && slot >= 0x80 {
+                        // A compute table's constant/buffer view promoted to a
+                        // root CBV (`LARP_SHADER_TABLE_CBVS` / `LARP_SHADER_VIEW_CBVS`).
+                        let found = stage.table_cbvs.iter().find(|t| t.0 == slot).and_then(|&(_, table_slot, entry)| {
+                            let &Root::Table(table) = self.roots_ref(compute).get(usize::from(table_slot))? else {
+                                return None;
+                            };
+                            match crate::descriptor::view(table + u64::from(entry) * 32) {
+                                Some(View::Constant(address, size)) => Some((address, u64::from(size))),
+                                Some(v @ (View::Shader(_, Some(_)) | View::Placed(false, ..))) => {
+                                    crate::descriptor::host::buffer_range(&v)
+                                        .filter(|&(_, len)| len != 0)
+                                        .map(|(address, len)| (address, len.min(1 << 16)))
+                                }
+                                _ => None,
+                            }
+                        });
+                        let Some(found) = found else {
+                            once!(slot, "table constants: a program reads a view as a root constant buffer where its table has none");
+                            if let Some(zeros) = crate::shadow::zeros() {
+                                // SAFETY: open list; zeros buffer lives for the run.
+                                unsafe { self.sent.set(list, compute, param, Arg::Cbv, zeros) };
+                            }
+                            continue;
+                        };
+                        found
+                    } else {
+                        let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                            once!(slot, "root view: a shader reads one the title did not set");
+                            // A root view left unset is undefined: zeros.
+                            if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                                return false;
+                            }
+                            continue;
+                        };
+                        (address, size)
                     };
                     if srv {
                         #[cfg(feature = "diagnostics")]
@@ -4294,7 +4322,7 @@ impl State {
         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
         for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav")] {
             for &(slot, _) in views {
-                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                if slot >= 0x80 {
                     continue;
                 }
                 let name = format!("root{slot} {what}");
