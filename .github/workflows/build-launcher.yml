@@ -67,6 +67,8 @@ jobs:
 
       - name: Build tracked larp runtime
         working-directory: larp-core
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
         run: cargo build -p larp --release --locked
 
       - name: Compile the source Title Pack with pinned DXC 1.10
