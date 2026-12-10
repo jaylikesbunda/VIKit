@@ -351,19 +351,18 @@ pub(crate) fn direct_enabled() -> bool {
     enabled
 }
 
-/// `LARP_HEAPFEED_FENCE_EACH=1`: execute a local fence after every direct
-/// ReBAR announcement. Default is deferred (`false`, ported from Velox
-/// commit `430ecc1`, GPL-3.0-or-later): [`fence_rebar_local`] drains the
-/// calling core's WC buffers at coarse publish points, and
-/// [`flush_rebar_for_submit`] calls `FlushProcessWriteBuffers()` before
-/// `ExecuteCommandLists` whenever any thread wrote to ReBAR since the last
-/// submit.
+/// `LARP_HEAPFEED_FENCE_EACH=0`: opt into deferred ReBAR WC fences
+/// (`FlushProcessWriteBuffers()` before `ExecuteCommandLists`, ported from
+/// Velox commit `430ecc1`, GPL-3.0-or-later). Default is `true` (local
+/// `_mm_sfence()` after each direct ReBAR range) because
+/// `FlushProcessWriteBuffers()` fires a cross-core kernel IPI on every submit
+/// that regresses 6C/12T CPUs by ~2.5-3 ms/frame.
 fn fence_each() -> bool {
     static EACH: OnceLock<bool> = OnceLock::new();
     *EACH.get_or_init(|| {
-        let each = std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "1");
-        if each {
-            tracing::warn!("LARP_HEAPFEED_FENCE_EACH=1: local WC fence after every ReBAR write range");
+        let each = !std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "0");
+        if !each {
+            tracing::warn!("LARP_HEAPFEED_FENCE_EACH=0: deferred ReBAR WC fences via FlushProcessWriteBuffers");
         }
         each
     })

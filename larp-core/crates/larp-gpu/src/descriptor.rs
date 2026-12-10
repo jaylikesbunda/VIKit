@@ -1803,6 +1803,56 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Monotonic generation bumped whenever a sampler descriptor is created or
+/// copied into a sampler heap; lets `draw::StageCache` / `BindCache` keep
+/// stages with sampler tables cacheable safely.
+static SAMPLER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn sampler_gen() -> u64 {
+    SAMPLER_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Decoded contents of a 32-byte view-heap descriptor slot read once.
+pub(crate) enum DecodedRecord {
+    Empty,
+    Constant(u64, u32),
+    Staged(Record),
+}
+
+/// Reads the 32 bytes of a view-heap descriptor slot once. When `private_copy`
+/// is true (a lane's private immutable arena snapshot), skips the write-stripe
+/// seqlock and Acquire fence.
+#[inline]
+pub(crate) fn read_raw_record(handle: u64, private_copy: bool) -> [u64; 4] {
+    let words: [u32; 8] = if private_copy {
+        // SAFETY: `private_copy` is true only for a lane's private arena copy
+        // of the 32-byte descriptor records (valid for the call's duration).
+        unsafe { (handle as *const [u32; 8]).read_unaligned() }
+    } else {
+        read_record::<8>(handle)
+    };
+    // SAFETY: `[u32; 8]` and `[u64; 4]` are both plain 32-byte POD arrays.
+    unsafe { std::mem::transmute(words) }
+}
+
+/// Decodes a previously-read 32-byte view-heap slot without re-reading memory.
+#[inline]
+pub(crate) fn decode_raw_record(raw: [u64; 4]) -> DecodedRecord {
+    // SAFETY: `[u64; 4]` and `[u32; 8]` are both plain 32-byte POD arrays.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(raw) };
+    if tag != VIEW_TAG {
+        return DecodedRecord::Empty;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        if let View::Constant(address, size) = constant_of(i, generation) {
+            return DecodedRecord::Constant(address, size);
+        }
+        return DecodedRecord::Empty;
+    }
+    DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
@@ -1974,6 +2024,7 @@ fn placed_record(handle: u64, view: View) {
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
+        SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1981,6 +2032,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
+        SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2006,6 +2058,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
+        } else if kind == SAMPLERS {
+            SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }

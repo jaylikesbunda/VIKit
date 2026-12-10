@@ -1053,6 +1053,19 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
+    /// Returns the `[start, end)` title address range covered by the heap view
+    /// if already initialized, without allocating or mutating state.
+    #[inline]
+    pub(crate) fn heap_view_range(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let end = self.heap_view.0[1].load(Acquire);
+        if end != 0 {
+            let start = self.heap_view.0[0].load(Acquire);
+            return Some((start, end));
+        }
+        None
+    }
+
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;

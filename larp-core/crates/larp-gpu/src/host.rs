@@ -1862,6 +1862,27 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
+/// Maps a `HostTexture` pointer to a 1-based bit index (`1..=64`) for a 64-bit
+/// texture-write bloom filter (inspired by Velox `draw.rs`, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn tex_bloom_idx(ptr: usize) -> u8 {
+    let h = (ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 58) & 63) as u8 + 1
+}
+
+/// 64-bit bloom mask for a `HostTexture` pointer.
+#[inline]
+pub(crate) fn tex_bloom_bit(ptr: usize) -> u64 {
+    1u64 << (tex_bloom_idx(ptr) - 1)
+}
+
+/// Converts a stored `tex_bloom_idx` (`0` = unknown/all, `1..=64` = single bit)
+/// to a 64-bit bloom mask.
+#[inline]
+pub(crate) fn tex_bloom_mask(idx: u8) -> u64 {
+    if idx == 0 { u64::MAX } else { 1u64 << ((idx - 1) & 63) }
+}
+
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
@@ -1921,6 +1942,10 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    /// 64-entry ring of `tex_bloom_bit(Arc::as_ptr(copy))` recorded at each
+    /// `texture_writes` transition, enabling targeted invalidation in
+    /// `draw::State` (`StageCache`, `BindCache`, `Built`, `RawCache`).
+    tex_write_ring: [std::sync::atomic::AtomicU64; 64],
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
@@ -6490,6 +6515,7 @@ impl Host {
                 bound_heaps: Mutex::new(None),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                tex_write_ring: [const { std::sync::atomic::AtomicU64::new(0) }; 64],
                 prelude,
                 behind: OnceLock::new(),
                 behind_compute: OnceLock::new(),
@@ -10189,7 +10215,7 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<&'static str> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -10894,7 +10920,10 @@ impl HostList {
         // (A texture the list names first has no draw of the list that
         // made it readable.)
         if write && before != 0 {
-            self.texture_writes.fetch_add(1, Ordering::Relaxed);
+            let bit = tex_bloom_bit(std::sync::Arc::as_ptr(copy) as usize);
+            let prev = self.texture_writes.load(Ordering::Relaxed);
+            self.tex_write_ring[(prev as usize) & 63].store(bit, Ordering::Relaxed);
+            self.texture_writes.store(prev + 1, Ordering::Release);
         }
         true
     }
@@ -10904,8 +10933,30 @@ impl HostList {
     /// destination, a clear): while it and [`HostList::id`] stand, what a
     /// draw did to make a texture readable for its shaders still holds
     /// (`crate::draw`'s `Seen`).
+    #[inline]
     pub(crate) fn texture_writes(&self) -> u64 {
-        self.texture_writes.load(Ordering::Relaxed)
+        self.texture_writes.load(Ordering::Acquire)
+    }
+
+    /// Returns `(now, bloom)` where `bloom` is the bitwise OR of
+    /// [`tex_bloom_bit`] for every texture write recorded on this list since
+    /// `since` (`u64::MAX` if more than 64 writes elapsed).
+    #[inline]
+    pub(crate) fn tex_written_bloom_since(&self, since: u64) -> (u64, u64) {
+        let now = self.texture_writes.load(Ordering::Acquire);
+        if since >= now {
+            return (now, 0);
+        }
+        if now - since > 64 {
+            return (now, u64::MAX);
+        }
+        let mut bloom = 0u64;
+        let mut s = since;
+        while s < now {
+            bloom |= self.tex_write_ring[(s as usize) & 63].load(Ordering::Relaxed);
+            s += 1;
+        }
+        (now, bloom)
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:

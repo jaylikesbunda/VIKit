@@ -158,7 +158,7 @@ pub(super) fn marked(i: u32) -> (u32, bool) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Guard {
+pub(crate) enum Guard {
     Off,
     Verify,
     On,
@@ -210,7 +210,7 @@ pub(super) fn counting() -> bool {
     s.report || s.guard != Guard::Off || super::setnames::mode() != super::setnames::Mode::Off
 }
 
-pub(super) fn guard() -> Guard {
+pub(crate) fn guard() -> Guard {
     switches().guard
 }
 
