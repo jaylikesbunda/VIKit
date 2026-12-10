@@ -1150,8 +1150,17 @@ impl HostHeap {
 
     /// The raw view byte shift (`0, 4, 8 or 12`) currently recorded for host
     /// view heap slot `index` (CPU mirror of `Shifts`, zero GPU readback).
+    /// Uses the 4 KiB L1-resident coarse page bitmap to skip touching the
+    /// 2 MiB `held` array for pages that have never held a non-zero shift.
     #[inline]
     pub(crate) fn shift_of(&self, index: u32) -> u32 {
+        let word = (index >> 12) as usize;
+        let bit = 1u64 << ((index >> 6) & 63);
+        if word >= NONZERO_SHIFT_PAGES.len()
+            || (NONZERO_SHIFT_PAGES[word].load(std::sync::atomic::Ordering::Relaxed) & bit) == 0
+        {
+            return 0;
+        }
         self.shifts
             .as_ref()
             .and_then(|s| s.2.held.get(index as usize))
@@ -2497,6 +2506,11 @@ unsafe impl Sync for Shifts {}
 /// with packed shift bits without re-checking individual slots.
 static SHIFTS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NONZERO_SHIFTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 4 KiB L1-resident coarse bitmap (1 bit per 64 view-heap slots across `2^21`
+/// slots): set whenever any slot in that 64-slot page has ever held a non-zero
+/// raw view shift, avoiding 2 MiB `Shifts::held` cache misses on unshifted pages.
+static NONZERO_SHIFT_PAGES: [std::sync::atomic::AtomicU64; 512] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 512];
 
 #[inline]
 pub(crate) fn shifts_gen() -> u64 {
@@ -2539,6 +2553,13 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     }
     held.store(shift as u8, Relaxed);
     if shift != 0 {
+        let word = (index >> 12) as usize;
+        if let Some(cell) = NONZERO_SHIFT_PAGES.get(word) {
+            let bit = 1u64 << ((index >> 6) & 63);
+            if (cell.load(Relaxed) & bit) == 0 {
+                cell.fetch_or(bit, Relaxed);
+            }
+        }
         NONZERO_SHIFTS.store(true, Release);
     }
     SHIFTS_GEN.fetch_add(1, Release);
