@@ -751,7 +751,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let file = file(hash, stage)?;
     let code = code(file);
     let read = reads_positions(code);
-    let with = match with_views(host, &file.views, read) {
+    let mut with = match with_views(host, &file.views, read) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -764,6 +764,24 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // With `LARP_SHADER_TABLE_CBVS`/`LARP_SHADER_VIEW_CBVS`, the translated
+    // program may promote all raw table loads to root CBVs (`b >= 0x80`) and
+    // drop `SLOT_SHIFTS` (`t253 space1`), whereas a precompiled replacement
+    // DXIL still reads `t253` and does not use the promoted table CBVs.
+    let shifts = u32::from(larp_shader::emit::SLOT_SHIFTS);
+    if code.bindings.iter().any(|b| {
+        b.kind == 4 && !b.structure && b.space == ROOT_CBV_SPACE && b.lower <= shifts && shifts <= b.upper
+    }) && !with.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS)
+    {
+        with.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
+    }
+    let uses_promoted_cbv = code.bindings.iter().any(|b| {
+        b.kind == 2 && b.space == ROOT_CBV_SPACE && b.upper >= 0x80
+    });
+    if !uses_promoted_cbv {
+        with.root_cbvs.retain(|&s| s < 0x80);
+        with.table_cbvs.clear();
+    }
     let undeclared = code.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
