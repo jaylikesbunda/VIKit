@@ -592,45 +592,95 @@ impl RootFillCache {
 /// Small per-list cache of aligned root/table CBV resolutions in `root_view`:
 /// avoids repeating `memo.find` + `shadow.refresh` for the same CBV within a
 /// command list when neither the shadow map nor list refresh epoch changed.
-#[derive(Default)]
+const ROOT_VIEW_CACHE_SLOTS: usize = 128;
+
 struct RootViewCache {
     epoch: ((u64, u64), u64, u64, u64),
-    entries: Vec<(u64, u64, u64)>,
+    stamp: u32,
+    entries: Box<[(u32, u64, u64, u64); ROOT_VIEW_CACHE_SLOTS]>,
+}
+
+impl Default for RootViewCache {
+    fn default() -> Self {
+        Self {
+            epoch: ((0, 0), 0, 0, 0),
+            stamp: 1,
+            entries: Box::new([(0, 0, 0, 0); ROOT_VIEW_CACHE_SLOTS]),
+        }
+    }
 }
 
 impl RootViewCache {
-    fn clear(&mut self) {
-        self.epoch = ((0, 0), 0, 0, 0);
-        self.entries.clear();
+    #[inline]
+    fn slot(address: u64, size: u64) -> usize {
+        let h = address
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ size.wrapping_mul(0x517C_C1B7_2722_0A95);
+        ((h >> 57) as usize) & (ROOT_VIEW_CACHE_SLOTS - 1)
     }
 
+    #[inline]
+    fn bump(&mut self) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamp = 1;
+            self.entries.fill((0, 0, 0, 0));
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.epoch = ((0, 0), 0, 0, 0);
+        self.bump();
+    }
+
+    #[inline]
     fn get(&mut self, epoch: ((u64, u64), u64, u64, u64), address: u64, size: u64) -> Option<u64> {
         if self.epoch != epoch {
             self.epoch = epoch;
-            self.entries.clear();
+            self.bump();
             return None;
         }
-        self.entries
-            .iter()
-            .find(|&&(a, s, _)| a == address && s == size)
-            .map(|&(_, _, gpu)| gpu)
+        let e = self.entries[Self::slot(address, size)];
+        (e.0 == self.stamp && e.1 == address && e.2 == size).then_some(e.3)
     }
 
+    #[inline]
     fn insert(&mut self, epoch: ((u64, u64), u64, u64, u64), address: u64, size: u64, gpu: u64) {
         if self.epoch != epoch {
             self.epoch = epoch;
-            self.entries.clear();
+            self.bump();
         }
-        if self.entries.len() >= 64 {
-            self.entries.remove(0);
-        }
-        self.entries.push((address, size, gpu));
+        let idx = Self::slot(address, size);
+        self.entries[idx] = (self.stamp, address, size, gpu);
     }
 }
 
 /// Per-frame telemetry for promoted compute table CBVs (`TABLE_CBVS`/`VIEW_CBVS`):
 /// `[bound, fed_fast, cache_hit, card_copied, scratch_fills, scratch_bytes, missing]`.
 static TABLE_CBV_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Batched TLS increment for hot `TABLE_CBV_STATS` indices (0: bound, 1: fed_fast,
+/// 2: cache_hit) so 8-16 recording/lane threads avoid ~24,000 shared atomic
+/// cache-line bounces per frame (Velox `430ecc1`).
+#[inline]
+fn note_table_cbv_stat(idx: usize) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+    LOCAL.with(|c| {
+        let mut counts = c.get();
+        let next = counts[idx] + 1;
+        if next >= 256 {
+            counts[idx] = 0;
+            c.set(counts);
+            TABLE_CBV_STATS[idx].fetch_add(u64::from(next), Ordering::Relaxed);
+        } else {
+            counts[idx] = next;
+            c.set(counts);
+        }
+    });
+}
 
 pub(crate) fn table_cbvs_line(frames: f64) {
     let s = TABLE_CBV_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -1865,6 +1915,7 @@ fn root_view(
     memo: &mut Memo,
     root_fills: &mut RootFillCache,
     root_view_cache: &mut RootViewCache,
+    rv_epoch: ((u64, u64), u64, u64, u64),
     address: u64,
     size: u64,
     promoted: bool,
@@ -1874,15 +1925,9 @@ fn root_view(
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let rv_epoch = (
-        list.refresh_key(),
-        crate::descriptor::stage::seq(),
-        crate::frame::current(),
-        crate::bufobj::opened(),
-    );
     if let Some(gpu) = root_view_cache.get(rv_epoch, address, size) {
         if promoted {
-            TABLE_CBV_STATS[2].fetch_add(1, Ordering::Relaxed);
+            note_table_cbv_stat(2);
         }
         return Some(gpu);
     }
@@ -1916,7 +1961,7 @@ fn root_view(
         && let Some(gpu) = root_fills.get(fill_key, address, len)
     {
         if promoted {
-            TABLE_CBV_STATS[2].fetch_add(1, Ordering::Relaxed);
+            note_table_cbv_stat(2);
         }
         return Some(gpu);
     }
@@ -2593,13 +2638,20 @@ impl State {
     }
 
     /// Where the records of the table bound at `(compute, slot)` are read:
-    /// the lane snapshot if one was taken for `table`, else `table` itself.
+    /// `(records_ptr, is_private_lane_snapshot)`.
     #[inline]
-    fn table_records(&self, compute: bool, slot: u8, table: u64) -> u64 {
+    fn table_records_with_kind(&self, compute: bool, slot: u8, table: u64) -> (u64, bool) {
         self.table_slots[usize::from(compute)]
             .get(usize::from(slot))
             .filter(|s| s.table == table && s.records != 0)
-            .map_or(table, |s| s.records)
+            .map_or((table, false), |s| (s.records, true))
+    }
+
+    /// Where the records of the table bound at `(compute, slot)` are read:
+    /// the lane snapshot if one was taken for `table`, else `table` itself.
+    #[inline]
+    fn table_records(&self, compute: bool, slot: u8, table: u64) -> u64 {
+        self.table_records_with_kind(compute, slot, table).0
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -3465,154 +3517,122 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
-                    if srv && slot == larp_shader::emit::SLOT_MEMORY {
-                        // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
+            let mut rv_epoch_cache: Option<((u64, u64), u64, u64, u64)> = None;
+            let no_uploads = self.upload_blocks.is_empty();
+            // 1. Console root CBVs (`slot < 0x80`).
+            for &(slot, param) in &stage.console_cbvs {
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    once!(slot, "root view: a shader reads one the title did not set");
+                    continue;
+                };
+                let block = if no_uploads {
+                    None
+                } else {
+                    self.upload_view(list, address)
+                        .map(|(_, _, gpu, _)| gpu)
+                        .filter(|gpu| gpu % 256 == 0)
+                };
+                let Some(gpu) = block.or_else(|| {
+                    let epoch = *rv_epoch_cache.get_or_insert_with(|| {
+                        (
+                            list.refresh_key(),
+                            crate::descriptor::stage::seq(),
+                            crate::frame::current(),
+                            crate::bufobj::opened(),
+                        )
+                    });
+                    root_view(
+                        list,
+                        &mut self.memo,
+                        &mut self.root_fills,
+                        &mut self.root_view_cache,
+                        epoch,
+                        address,
+                        size,
+                        false,
+                    )
+                }) else {
+                    continue;
+                };
+                // SAFETY: an open list; the address is in live memory.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+            }
+            // 2. Promoted compute table CBVs (`slot >= 0x80`, Velox `430ecc1` fast path).
+            if !stage.bound_table_cbvs.is_empty() {
+                let list_id = list.id();
+                let fed = crate::heapfeed::range_and_gpu();
+                let mut last_table_slot = u16::MAX;
+                let mut last_records = 0u64;
+                let mut last_private = false;
+                for &(slot, table_slot, entry, param) in &stage.bound_table_cbvs {
+                    let ts = u16::from(table_slot);
+                    if ts != last_table_slot {
+                        last_table_slot = ts;
+                        if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) {
+                            (last_records, last_private) = self.table_records_with_kind(compute, table_slot, table);
+                        } else {
+                            last_records = 0;
+                            last_private = false;
                         }
-                        continue;
                     }
-                    if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
-                        // Ours: the host top level of the structure view the shader's
-                        // query traces (`crate::rt`).
-                        let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
-                        let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
-                        };
-                        // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
-                        arrays[k as usize] = Some(array);
-                        // SAFETY: an open list; the structure lives while the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_TABLES {
-                        // Ours: the stage's table lists, a one-view table of
-                        // the scratch chunk that holds them.
-                        if let Some(handle) = list_view {
-                            // SAFETY: an open list; the slot is in the bound
-                            // view heap and the list holds the chunk.
-                            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
-                        }
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_STRIDES {
-                        // Ours, not the title's: the shader picks buffers
-                        // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
-                        }
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_SHIFTS {
-                        // Ours, not the title's: the bytes each raw buffer
-                        // view of the bound view heap begins before the
-                        // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
-                        }
-                        continue;
-                    }
-                    let promoted = !srv && slot >= 0x80;
-                    let (address, size) = if promoted {
-                        // A compute table's constant/buffer view promoted to a
-                        // root CBV (`LARP_SHADER_TABLE_CBVS` / `LARP_SHADER_VIEW_CBVS`).
-                        let found = stage.table_cbvs.iter().find(|t| t.0 == slot).and_then(|&(_, table_slot, entry)| {
-                            let &Root::Table(table) = self.roots_ref(compute).get(usize::from(table_slot))? else {
-                                return None;
-                            };
-                            let records = self.table_records(compute, table_slot, table);
-                            match crate::descriptor::view(records + u64::from(entry) * 32) {
-                                Some(View::Constant(address, size)) => Some((address, u64::from(size))),
-                                Some(v @ (View::Shader(_, Some(_)) | View::Placed(false, ..))) => {
-                                    crate::descriptor::host::buffer_range(&v)
-                                        .filter(|&(_, len)| len != 0)
-                                        .map(|(address, len)| (address, len.min(1 << 16)))
-                                }
-                                _ => None,
-                            }
-                        });
-                        let Some(found) = found else {
-                            TABLE_CBV_STATS[6].fetch_add(1, Ordering::Relaxed);
-                            once!(slot, "table constants: a program reads a view as a root constant buffer where its table has none");
-                            if let Some(zeros) = crate::shadow::zeros() {
-                                // SAFETY: open list; zeros buffer lives for the run.
-                                unsafe { self.sent.set(list, compute, param, Arg::Cbv, zeros) };
-                            }
-                            continue;
-                        };
-                        TABLE_CBV_STATS[0].fetch_add(1, Ordering::Relaxed);
-                        found
+                    let found = if last_records != 0 {
+                        crate::descriptor::cbv_range_at(last_records + u64::from(entry) * 32, last_private)
                     } else {
-                        let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                            once!(slot, "root view: a shader reads one the title did not set");
-                            // A root view left unset is undefined: zeros.
-                            if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                                return false;
-                            }
-                            continue;
-                        };
-                        (address, size)
+                        None
                     };
-                    if srv {
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::clear();
-                        // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                            return false;
+                    let Some((address, size)) = found else {
+                        TABLE_CBV_STATS[6].fetch_add(1, Ordering::Relaxed);
+                        once!(slot, "table constants: a program reads a view as a root constant buffer where its table has none");
+                        if let Some(zeros) = crate::shadow::zeros() {
+                            // SAFETY: open list; zeros buffer lives for the run.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, zeros) };
                         }
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
                         continue;
-                    }
-                    // Fast lock-free path for promoted table CBVs in the fed heap
-                    // (Velox `430ecc1`): resolves aligned GPU VA directly without
-                    // `memo.find` or `shadow.refresh`.
-                    if promoted
-                        && self.upload_blocks.is_empty()
+                    };
+                    note_table_cbv_stat(0);
+                    if no_uploads
                         && !crate::shadow::in_null_page(address)
-                        && let Some((fed_start, fed_len, fed_gpu)) = crate::heapfeed::range_and_gpu()
+                        && let Some((fed_start, fed_len, fed_gpu)) = fed
                     {
                         let off = address.wrapping_sub(fed_start);
                         if off < fed_len && ((fed_gpu + off) & 255) == 0 {
-                            if self.fed_held_list != list.id() {
-                                if let Some(fed) = crate::heapfeed::copy_holding(address, 1) {
-                                    list.hold_copy(fed);
-                                    self.fed_held_list = list.id();
+                            if self.fed_held_list != list_id {
+                                if let Some(fed_copy) = crate::heapfeed::copy_holding(address, 1) {
+                                    list.hold_copy(fed_copy);
+                                    self.fed_held_list = list_id;
                                 }
                             }
-                            TABLE_CBV_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            note_table_cbv_stat(1);
                             // SAFETY: open list; fed heap buffer is held on `list`.
                             unsafe { self.sent.set(list, compute, param, Arg::Cbv, fed_gpu + off) };
                             continue;
                         }
                     }
-                    // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
+                    let block = if no_uploads {
+                        None
+                    } else {
+                        self.upload_view(list, address)
+                            .map(|(_, _, gpu, _)| gpu)
+                            .filter(|gpu| gpu % 256 == 0)
+                    };
                     let Some(gpu) = block.or_else(|| {
+                        let epoch = *rv_epoch_cache.get_or_insert_with(|| {
+                            (
+                                list.refresh_key(),
+                                crate::descriptor::stage::seq(),
+                                crate::frame::current(),
+                                crate::bufobj::opened(),
+                            )
+                        });
                         root_view(
                             list,
                             &mut self.memo,
                             &mut self.root_fills,
                             &mut self.root_view_cache,
+                            epoch,
                             address,
                             size,
-                            promoted,
+                            true,
                         )
                     }) else {
                         continue;
@@ -3620,6 +3640,82 @@ impl State {
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
+            }
+            // 3. Root SRVs (layer-owned tables/structures + console root SRVs).
+            for &(slot, param) in &stage.root_srvs {
+                if slot == larp_shader::emit::SLOT_MEMORY {
+                    // Ours: the directory of title memory by address.
+                    if let Some(m) = &memory {
+                        // SAFETY: an open list; the directory lives as
+                        // long as the process and the list holds it.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
+                    }
+                    continue;
+                }
+                if larp_shader::emit::sites::is_rtas_slot(slot) {
+                    // Ours: the host top level of the structure view the shader's
+                    // query traces (`crate::rt`).
+                    let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
+                    let title = plan.structure_user[k as usize]
+                        .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                    let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                        return false;
+                    };
+                    // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
+                    arrays[k as usize] = Some(array);
+                    // SAFETY: an open list; the structure lives while the list holds it.
+                    unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_TABLES {
+                    // Ours: the stage's table lists, a one-view table of
+                    // the scratch chunk that holds them.
+                    if let Some(handle) = list_view {
+                        // SAFETY: an open list; the slot is in the bound
+                        // view heap and the list holds the chunk.
+                        unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                    }
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_STRIDES {
+                    // Ours, not the title's: the shader picks buffers
+                    // from the view heap by an index it computes.
+                    match self.heap_buffers(list) {
+                        // SAFETY: an open list; the table lives as long
+                        // as the heap the list holds.
+                        Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                        None => once!("view heap: a shader picks buffers from one that is not set"),
+                    }
+                    continue;
+                }
+                if slot == larp_shader::emit::SLOT_SHIFTS {
+                    // Ours, not the title's: the bytes each raw buffer
+                    // view of the bound view heap begins before the
+                    // title's view, which the shader adds to its offsets.
+                    match self.view_shifts(list) {
+                        // SAFETY: an open list; the list holds the table.
+                        Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                        None => once!("view heap: a shader reads buffers through one that is not set"),
+                    }
+                    continue;
+                }
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    once!(slot, "root view: a shader reads one the title did not set");
+                    // A root view left unset is undefined: zeros.
+                    if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        return false;
+                    }
+                    continue;
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::nullviews::clear();
+                // The shader adds the bytes a raw view begins early by.
+                let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                    return false;
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {

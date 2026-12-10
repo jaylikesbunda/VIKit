@@ -350,12 +350,13 @@ pub(crate) fn direct_enabled() -> bool {
     enabled
 }
 
-/// `LARP_HEAPFEED_FENCE_EACH=1`: issue a full fence after every direct ReBAR
-/// announcement instead of batching WC buffer drains with
-/// `FlushProcessWriteBuffers()` before `ExecuteCommandLists`.
+/// `LARP_HEAPFEED_FENCE_EACH=0`: defer write-combining drains to
+/// `FlushProcessWriteBuffers()` before `ExecuteCommandLists` instead of
+/// issuing a local fence per direct ReBAR announcement. Default is per-write
+/// fencing (`true`), which avoids kernel cross-core IPIs on 6C/12T hosts.
 fn fence_each() -> bool {
     static EACH: OnceLock<bool> = OnceLock::new();
-    *EACH.get_or_init(|| std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "1"))
+    *EACH.get_or_init(|| !std::env::var_os("LARP_HEAPFEED_FENCE_EACH").is_some_and(|v| v == "0"))
 }
 
 #[cfg(windows)]

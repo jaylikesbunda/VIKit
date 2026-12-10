@@ -364,6 +364,13 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Pre-split subset of [`Self::root_cbvs`] with `slot < 0x80` (console root
+    /// CBVs; empty for compute shaders that only use promoted table CBVs).
+    pub(crate) console_cbvs: Box<[(u8, u32)]>,
+    /// Pre-resolved subset of [`Self::root_cbvs`] with `slot >= 0x80`:
+    /// `(slot, table_slot, entry, param)` resolved once from `table_cbvs` so
+    /// `State::bind` avoids per-CBV linear `.find()` scans (Velox `430ecc1`).
+    pub(crate) bound_table_cbvs: Box<[(u8, u8, u32, u32)]>,
     /// Of [`Self::root_cbvs`], registers `>= 0x80` that read a table's
     /// constant or buffer view: `(register, table_slot, entry)`.
     pub(crate) table_cbvs: Vec<(u8, u8, u32)>,
@@ -863,6 +870,8 @@ impl HostPipeline {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
+                console_cbvs: Box::new([]),
+                bound_table_cbvs: Box::new([]),
                 table_cbvs: t.table_cbvs.clone(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -981,6 +990,19 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            let mut console_cbvs = Vec::new();
+            let mut bound_table_cbvs = Vec::new();
+            for &(slot, param) in &stage.root_cbvs {
+                if slot >= 0x80 {
+                    if let Some(&(_, table_slot, entry)) = stage.table_cbvs.iter().find(|t| t.0 == slot) {
+                        bound_table_cbvs.push((slot, table_slot, entry, param));
+                    }
+                } else {
+                    console_cbvs.push((slot, param));
+                }
+            }
+            stage.console_cbvs = console_cbvs.into_boxed_slice();
+            stage.bound_table_cbvs = bound_table_cbvs.into_boxed_slice();
             bound.push(stage);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {

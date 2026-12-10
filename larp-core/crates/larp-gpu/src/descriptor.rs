@@ -1719,6 +1719,61 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Fast-path extraction of `(address, size)` for a promoted table CBV /
+/// buffer-view CBV slot (`State::bind` `bound_table_cbvs`, ported from Velox
+/// `430ecc1`).
+///
+/// When `private_copy` is true, `handle` points into a lane's private arena
+/// snapshot of the table's 32-byte records (`SlotTable::records`), so the
+/// 32-byte record is read directly without `read_record`'s seqlock/Acquire
+/// fence, and both `View::Constant` and carried fed-bytes `View::Placed`
+/// records are decoded without materializing a 120-byte [`View`] or locking
+/// `VIEWS`/`SHAPES`.
+#[inline]
+pub(crate) fn cbv_range_at(handle: u64, private_copy: bool) -> Option<(u64, u64)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation, a, b, c, d, e] = if private_copy {
+        // SAFETY: `private_copy` is true only for a lane's private arena copy
+        // of the 32-byte descriptor records (valid for the call's duration).
+        unsafe { (handle as *const [u32; 8]).read_unaligned() }
+    } else {
+        read_record::<8>(handle)
+    };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    match generation >> KIND_SHIFT {
+        CONSTANT => match constant_of(i, generation) {
+            View::Constant(address, size) => Some((address, u64::from(size))),
+            _ => None,
+        },
+        PLACED => {
+            if let Some((at, len)) = stage::carried_bytes(&Record {
+                i,
+                generation,
+                carried: [a, b, c, d, e],
+            }) {
+                return (len != 0).then_some((at, u64::from(len).min(1 << 16)));
+            }
+            match view_at(i, generation)? {
+                v @ View::Placed(false, ..) => host::buffer_range(&v)
+                    .filter(|&(_, len)| len != 0)
+                    .map(|(address, len)| (address, len.min(1 << 16))),
+                _ => None,
+            }
+        }
+        _ => match view_at(i, generation)? {
+            View::Constant(address, size) => Some((address, u64::from(size))),
+            v @ (View::Shader(_, Some(_)) | View::Placed(false, ..)) => host::buffer_range(&v)
+                .filter(|&(_, len)| len != 0)
+                .map(|(address, len)| (address, len.min(1 << 16))),
+            _ => None,
+        },
+    }
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
