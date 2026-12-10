@@ -442,6 +442,13 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    /// What vertex/index buffer views are currently set on the host list
+    /// (`host_ia_list == list.id()`): skips redundant `IASetVertexBuffers` /
+    /// `IASetIndexBuffer` COM calls when the resolved host views match.
+    host_ia_list: u64,
+    host_vb: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    host_vb_count: usize,
+    host_ib: Option<D3D12_INDEX_BUFFER_VIEW>,
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -776,6 +783,9 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.host_ia_list = 0;
+        self.host_vb_count = 0;
+        self.host_ib = None;
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -898,6 +908,9 @@ struct Built {
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
     bytes: Vec<u32>,
+    /// Bitset mirror of `bytes`, indexed by table slot for O(1) membership
+    /// tests during retakes.
+    bytes_bits: Vec<u64>,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -2107,6 +2120,10 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            host_ia_list,
+            host_vb: _,
+            host_vb_count,
+            host_ib,
             input_copies,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -2171,6 +2188,9 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
+        *host_ia_list = 0;
+        *host_vb_count = 0;
+        *host_ib = None;
         input_copies.clear();
     }
 
@@ -2662,6 +2682,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_ia_list = 0;
+        self.host_vb_count = 0;
+        self.host_ib = None;
         // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): a compute-type
         // list takes no render targets and no fixed-function state. Under
         // the gate nothing below is recorded (the title's shadow is kept;
@@ -2952,10 +2975,22 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+            if count > 0 {
+                let list_id = list.id();
+                if self.host_ia_list != list_id {
+                    self.host_ia_list = list_id;
+                    self.host_vb_count = 0;
+                    self.host_ib = None;
+                }
+                let same = count <= self.host_vb_count
+                    && (0..count).all(|i| (slots & (1 << i)) == 0 || self.host_vb[i] == views[i]);
+                if !same {
+                    // SAFETY: an open list; the views name live host buffers.
+                    unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+                    self.host_vb[..count].copy_from_slice(&views[..count]);
+                    if count > self.host_vb_count {
+                        self.host_vb_count = count;
+                    }
                 }
             }
             if whole {
@@ -2975,8 +3010,17 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            let list_id = list.id();
+            if self.host_ia_list != list_id {
+                self.host_ia_list = list_id;
+                self.host_vb_count = 0;
+                self.host_ib = None;
+            }
+            if self.host_ib != Some(view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_ib = Some(view);
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -5193,9 +5237,14 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                kinds.extend(twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))));
+                kinds.extend(twins.iter().map(|(k, ..)| {
+                    built
+                        .at
+                        .get(*k as usize)
+                        .and_then(|&idx| usize::from(idx).checked_sub(1))
+                        .and_then(|i| built.entries.get(i))
+                        .map(|&e| entry_kind(e))
+                }));
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
@@ -5386,7 +5435,9 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
+            built.bytes_bits.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
+            built.bytes_bits.resize(count.max(1).div_ceil(64) as usize, 0);
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
             let from_before = from_before
                 && count == built.count
@@ -5441,6 +5492,7 @@ impl State {
                         };
                         if was_bytes {
                             built.bytes.push(k);
+                            built.bytes_bits[(k / 64) as usize] |= 1u64 << (k % 64);
                         }
                         carried += 1;
                         continue;
@@ -5457,6 +5509,7 @@ impl State {
                 let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
                         built.bytes.push(k);
+                        built.bytes_bits[(k / 64) as usize] |= 1u64 << (k % 64);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
@@ -5498,7 +5551,7 @@ impl State {
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&k) {
+                if built.bytes_bits.get((k / 64) as usize).is_some_and(|w| w & (1u64 << (k % 64)) != 0) {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -6225,6 +6278,9 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.host_ia_list = 0;
+            self.host_vb_count = 0;
+            self.host_ib = None;
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.

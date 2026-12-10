@@ -435,12 +435,28 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::env::var("LARP_STORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(64)).inspect(|n| tracing::info!(workers = n, "dstorage: LARP_STORAGE_WORKERS sets the pool")).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let workers = std::env::var("LARP_STORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(64))
+            .inspect(|n| tracing::info!(workers = n, "dstorage: LARP_STORAGE_WORKERS sets the pool"))
+            .unwrap_or_else(|| {
+                let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+                (cores / 2).clamp(2, 6)
+            });
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // Keep streaming decode workers below normal so they do not
+                        // preempt frame recording/render/pool threads on saturated CPUs.
+                        let get_thread = super::files::host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void);
+                        let set_prio = super::files::host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+                        let _ = set_prio(get_thread(), -1); // THREAD_PRIORITY_BELOW_NORMAL
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();

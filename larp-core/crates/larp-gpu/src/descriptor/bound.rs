@@ -679,6 +679,7 @@ fn line(exit: bool) {
         differ += &format!(" {name} {},", d(self::differ(k)));
     }
     let guard = guard();
+    let changed_per_frame = super::stage::take_changed_calls() as f64 / frames;
     tracing::info!(
         "heap bound (LARP_HEAP_BOUND){}, minute {:.1}, frame {frame} (+{frames:.0}): SHAPES {shapes} of {cap} ({:.1} %, \
          {} MiB), +{new_shapes} = {rate:.0} a frame, cap {to_cap} | NEW SHAPES: {words}; differing from the thread's \
@@ -690,7 +691,7 @@ fn line(exit: bool) {
          found {:.0}; MADE in the table {:.1} (placed views {:.1}), told entries {:.1}, own or by address {:.1}; single \
          slot {:.1}, refused {:.1}, gone {:.1}, list's own {:.0}; ms a frame in binds {:.2}, in binds that made a view \
          {:.2} (table entries' placed views {:.2}) | STAGE: table pages {table_pages}, told-entry pages {placed_pages}, \
-         ended waiting {waiting}, live lists {live}, sets alive {sets} | GUARD {guard:?}: carried slot {:.1}, bytes \
+         ended waiting {waiting}, live lists {live}, sets alive {sets}, changed {changed_per_frame:.1}/f | GUARD {guard:?}: carried slot {:.1}, bytes \
          {:.1} (would {:.1}), served {:.1}, checked {:.1}, VIEWS DIFFERING {} (must be 0); bound ended {} (kept for use \
          {}), BINDS OF ENDED ENTRIES NOT RECOVERED {} (must be 0), reads elsewhere not recovered {}, recovered from the \
          grave {} (would {}), grave holds {grave} (let go {} this minute), pinned {pinned}, kept for good \

@@ -587,7 +587,59 @@ impl Global {
     }
 }
 
+fn sync_expand(sync: u32) -> u32 {
+    let mut s = sync;
+    if s & SYNC_ALL != 0 {
+        return SYNC_IMAGE & !0x8000_0000;
+    }
+    const SYNC_DRAW: u32 = 0x2;
+    const SYNC_INDEX_INPUT: u32 = 0x4;
+    const SYNC_VERTEX_SHADING: u32 = 0x8;
+    const SYNC_PIXEL_SHADING: u32 = 0x10;
+    const SYNC_DEPTH_STENCIL: u32 = 0x20;
+    const SYNC_RENDER_TARGET: u32 = 0x40;
+    const SYNC_RAYTRACING: u32 = 0x100;
+    const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+    if s & SYNC_DRAW != 0 {
+        s |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        s |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_NON_PIXEL_SHADING;
+    }
+    if s & SYNC_NON_PIXEL_SHADING != 0 {
+        s |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    s
+}
+
+fn sync_covers(big: u32, small: u32) -> bool {
+    const SYNC_SPLIT: u32 = 0x8000_0000;
+    if (big | small) & SYNC_SPLIT != 0 {
+        return big == small;
+    }
+    let big_e = sync_expand(big);
+    let small_e = sync_expand(small);
+    (big_e & small_e) == small_e
+}
+
+fn access_covers(big: u32, small: u32) -> bool {
+    if big == ACCESS_NO_ACCESS || small == ACCESS_NO_ACCESS {
+        return big == small;
+    }
+    big == ACCESS_COMMON || (small != ACCESS_COMMON && (big & small) == small)
+}
+
+fn global_subsumes(big: Global, small: Global) -> bool {
+    sync_covers(big.sync[0], small.sync[0])
+        && sync_covers(big.sync[1], small.sync[1])
+        && access_covers(big.access[0], small.access[0])
+        && access_covers(big.access[1], small.access[1])
+}
+
 fn coalesce_globals(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
     if kept.contains(&FULL) {
         kept.clear();
         kept.push(FULL);
@@ -595,7 +647,7 @@ fn coalesce_globals(kept: &mut Vec<Global>) {
     }
     let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
     for g in kept.drain(..) {
-        if merged.contains(&g) {
+        if merged.iter().any(|&prev| global_subsumes(prev, g)) {
             continue;
         }
         let mut combined = false;
@@ -619,10 +671,20 @@ fn coalesce_globals(kept: &mut Vec<Global>) {
             }
         }
         if !combined {
+            merged.retain(|&prev| !global_subsumes(g, prev));
             merged.push(g);
         }
     }
-    *kept = merged;
+    // Second pass: a combined entry may now subsume an earlier entry.
+    let mut final_kept: Vec<Global> = Vec::with_capacity(merged.len());
+    for g in merged {
+        if final_kept.iter().any(|&prev| global_subsumes(prev, g)) {
+            continue;
+        }
+        final_kept.retain(|&prev| !global_subsumes(g, prev));
+        final_kept.push(g);
+    }
+    *kept = final_kept;
 }
 
 #[cfg(feature = "diagnostics")]
@@ -998,7 +1060,9 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        if !self.kept.contains(&g) {
+            self.kept.push(g);
+        }
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -2059,5 +2123,42 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn subsumes_wider_sync_and_common_access() {
+        let wide = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+        };
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut kept = vec![narrow, wide];
+        coalesce_globals(&mut kept);
+        assert_eq!(kept, vec![wide]);
+
+        let common = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let mut kept = vec![narrow, common];
+        coalesce_globals(&mut kept);
+        assert_eq!(kept, vec![common]);
+
+        // Disjoint syncs stay separate.
+        let copy = Global {
+            sync: [SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        };
+        let mut kept = vec![narrow, copy];
+        coalesce_globals(&mut kept);
+        assert_eq!(kept, vec![narrow, copy]);
     }
 }

@@ -110,6 +110,24 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// Small thread-local direct-mapped cache of decoded layout entry lists.
+/// Validates the 8-byte header (`count` + run counts at bytes 10..16) on every
+/// lookup so a reused layout address with changed counts never serves stale data.
+const LAYOUT_CACHE_SLOTS: usize = 32;
+
+struct CachedLayout {
+    layout: u64,
+    persistent: bool,
+    count: u16,
+    hdr: [u8; 6],
+    entries: Box<[u32]>,
+}
+
+thread_local! {
+    static LAYOUT_CACHE: std::cell::RefCell<[Option<CachedLayout>; LAYOUT_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; LAYOUT_CACHE_SLOTS]) };
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
@@ -123,19 +141,41 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    // SAFETY: a layout the title's fill or table object names, title
+    // data that lives as long as the program or the object using it.
+    let count_u16 = unsafe { ((layout + 8) as *const u16).read_unaligned() };
+    let hdr = unsafe { ((layout + 10) as *const [u8; 6]).read_unaligned() };
+    let slot_idx = ((layout >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize ^ usize::from(persistent))
+        & (LAYOUT_CACHE_SLOTS - 1);
+    let hit = LAYOUT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        if let Some(c) = &cache[slot_idx]
+            && c.layout == layout
+            && c.persistent == persistent
+            && c.count == count_u16
+            && c.hdr == hdr
+        {
+            out.extend_from_slice(&c.entries);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        return Some(u32::from(count_u16));
+    }
+    let count = u32::from(count_u16);
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+        [
+            (SRV, u32::from(hdr[0]) + u32::from(hdr[1])),
+            (UAV, u32::from(hdr[2]) + u32::from(hdr[3])),
+            (CBV, u32::from(hdr[5])),
+        ]
     } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+        [(SRV, u32::from(hdr[1])), (UAV, u32::from(hdr[3])), (CBV, u32::from(hdr[5]))]
     };
+    let start_len = out.len();
     let mut at = layout + 24;
     out.reserve(runs.iter().map(|r| r.1 as usize).sum());
     for (class, n) in runs {
@@ -159,6 +199,16 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let decoded: Box<[u32]> = out[start_len..].into();
+    LAYOUT_CACHE.with(|cache| {
+        cache.borrow_mut()[slot_idx] = Some(CachedLayout {
+            layout,
+            persistent,
+            count: count_u16,
+            hdr,
+            entries: decoded,
+        });
+    });
     Some(count)
 }
 

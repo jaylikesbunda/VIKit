@@ -125,7 +125,7 @@ fn idle_mb() -> u64 {
 
 /// A range seen again after this long is handed over again (its copy may
 /// have been let go, or the memory given to another buffer).
-const REHAND_MS: u64 = 2_000;
+const REHAND_MS: u64 = 30_000;
 /// Ranges noted at most (the note is cleared when over: counted).
 const MOST_NOTED: usize = 32_768;
 /// Hand-overs queued at most (more are dropped: counted).

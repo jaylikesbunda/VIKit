@@ -244,6 +244,10 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// Title byte ranges currently being copied into reserved staging pieces
+    /// outside the `FEED` mutex (`written()`). `send()` and `cards_own()` wait
+    /// until this is empty, and concurrent overlapping writes serialize on it.
+    in_flight: Vec<(usize, usize)>,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -264,6 +268,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new_gpu("upload memory of the fed graphics heap", uploads_made),
+    in_flight: Vec::new(),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -272,6 +277,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
 });
+
+static FEED_DONE: std::sync::Condvar = std::sync::Condvar::new();
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -644,27 +651,60 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
+        let (from, to) = (at.max(heap.start), end.min(heap.end));
+        // Serialize only if an active unlocked copy overlaps `[from, to)`.
+        while from < to && feed.in_flight.iter().any(|&(a, b)| a < to && from < b) {
+            feed = FEED_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
+        }
+        // Re-read heap bounds after any condvar wait.
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            drop(made);
+            count(DROPPED, 1);
+            count(DROPPED + 1, len as u64);
+            return;
+        };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        #[cfg(feature = "diagnostics")]
+        let has_model = feed.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let has_model = false;
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut reserved: Vec<(usize, usize, Piece)> = Vec::new();
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made, event as u8) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+            if has_model {
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made, event as u8) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
                         }
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                }
+            } else {
+                for (a, b) in pieces {
+                    match feed.staging.cut_from((b - a) as u64, &mut made) {
+                        Ok(piece) => {
+                            kept += b - a;
+                            feed.in_flight.push((a, b));
+                            reserved.push((a, b, piece));
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -680,6 +720,26 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if !reserved.is_empty() {
+            for &(a, b, ref piece) in &reserved {
+                take(a, piece.data, b - a);
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
+            let mut feed = self::feed();
+            for (a, b, piece) in reserved {
+                if let Some(pos) = feed.in_flight.iter().position(|&r| r == (a, b)) {
+                    feed.in_flight.swap_remove(pos);
+                }
+                let len = (b - a) as u64;
+                feed.push_queued(piece.buffer, piece.offset, piece.arena, (a - start) as u64, len, event as u8);
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, len);
+            }
+            FEED_DONE.notify_all();
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -720,7 +780,11 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut f = feed();
+    while !f.in_flight.is_empty() {
+        f = FEED_DONE.wait(f).unwrap_or_else(|e| e.into_inner());
+    }
+    f.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1759,6 +1823,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, queue: usize, submitte
     let (queued, buffer) = {
         let asked = phases.then(std::time::Instant::now);
         let mut feed = feed();
+        while !feed.in_flight.is_empty() {
+            feed = FEED_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
+        }
         if let Some(t) = asked {
             crate::submitphases::feed_locked(t.elapsed().as_nanos() as u64);
         }
