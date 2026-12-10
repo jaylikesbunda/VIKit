@@ -3327,6 +3327,43 @@ enum Step {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+/// Immutable snapshot of `only_held` host copies owned by `draw::Picks`
+/// (ported from Velox Wave 6B.4 `fad3878`, GPL-3.0-or-later). Sharing one
+/// `Arc<HeldSnapshot>` across every `HostList` using `SLOT_STRIDES` replaces
+/// thousands of per-list `Arc<Shadow>` clones, `deferred` locks, `Touch::of`
+/// hash insertions, and reaper drops with a single `Arc::clone()`.
+pub(crate) struct HeldSnapshot {
+    shadows: Box<[std::sync::Arc<crate::shadow::Shadow>]>,
+    keys: FastSet<usize>,
+}
+
+impl HeldSnapshot {
+    pub(crate) fn from_shadows(shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) -> Self {
+        let mut keys = FastSet::with_capacity_and_hasher(shadows.len(), Default::default());
+        for s in &shadows {
+            keys.insert(std::sync::Arc::as_ptr(s) as usize);
+        }
+        Self { shadows: shadows.into_boxed_slice(), keys }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        self.keys.contains(&key)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shadows.is_empty()
+    }
+}
+
+/// Non-held work items submitted by `draw::State::heap_buffers` under one
+/// `deferred` lock ([`HostList::defer_heap_views`]).
+pub(crate) enum HeapViewItem<'a> {
+    Refresh(&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64, Ask),
+    OpenLock(&'a std::sync::Arc<crate::shadow::Shadow>, u64, u64, Ask),
+}
+
 #[derive(Default)]
 struct Deferred {
     /// Destination, source, bytes.
@@ -3344,6 +3381,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Shared immutable snapshots of `only_held` heap-view copies
+    /// ([`HostList::defer_heap_views`]).
+    held_snapshots: Vec<std::sync::Arc<HeldSnapshot>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3517,6 +3557,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_snapshots,
             held,
             refreshed,
             textures,
@@ -3545,6 +3586,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_snapshots.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -4144,6 +4186,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// Shared snapshots of `only_held` heap-view copies.
+    held_snapshots: Vec<std::sync::Arc<HeldSnapshot>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -4185,6 +4229,11 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                for snap in &deferred.held_snapshots {
+                    if !t.held_snapshots.iter().any(|existing| Arc::ptr_eq(existing, snap)) {
+                        t.held_snapshots.push(snap.clone());
+                    }
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -4214,6 +4263,7 @@ impl Touch {
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_snapshots.iter().any(|snap| snap.contains(shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
@@ -4302,7 +4352,12 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         s.order = true;
         s.compares = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a.held_snapshots.iter().any(|sa| {
+        !sa.is_empty() && b.held_snapshots.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb))
+    }) || a.held.iter().any(|k| b.names(*k))
+        || b.held.iter().any(|k| a.names(*k))
+        || a.held_snapshots.iter().any(|sa| sa.keys.iter().any(|k| b.names(*k)))
+        || b.held_snapshots.iter().any(|sb| sb.keys.iter().any(|k| a.names(*k)));
     s
 }
 
@@ -10812,6 +10867,7 @@ impl HostList {
             retired.upload_bytes = std::mem::take(&mut deferred.upload_bytes);
             retired.kept = std::mem::take(&mut deferred.kept);
             retired.copies_held = std::mem::take(&mut deferred.copies_held);
+            retired.held_snapshots = std::mem::take(&mut deferred.held_snapshots);
             retired.held = std::mem::take(&mut deferred.held);
             retired.backs = std::mem::take(&mut deferred.backs);
             retired.wrote = std::mem::take(&mut deferred.wrote);
@@ -11334,6 +11390,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_snapshots.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -12127,7 +12184,47 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&key)
+            || deferred.held_snapshots.iter().any(|snap| snap.contains(key))
+    }
+
+    /// Records the heap-buffer views pass in a single `deferred` lock: retains
+    /// the shared `only_held` snapshot with one `Arc` push and defers only the
+    /// remaining non-held refreshes / open-lock buffer-object notes.
+    pub(crate) fn defer_heap_views<'a>(
+        &self,
+        held_snap: Option<std::sync::Arc<HeldSnapshot>>,
+        items: impl Iterator<Item = HeapViewItem<'a>>,
+    ) {
+        let mut deferred = self.deferred();
+        if let Some(snap) = held_snap
+            && !deferred.held_snapshots.iter().any(|s| std::sync::Arc::ptr_eq(s, &snap))
+        {
+            deferred.held_snapshots.push(snap);
+        }
+        for item in items {
+            match item {
+                HeapViewItem::Refresh(shadow, from, len, ask) => {
+                    let (_, copy_len) = shadow.span();
+                    let start = shadow.span().0;
+                    let len = len.min(start + copy_len - from) as usize;
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, from as usize, len);
+                    if deferred.refreshed.insert(key) {
+                        deferred.copies.push(Step::Refresh(shadow.clone(), from as usize, len, ask));
+                    }
+                }
+                HeapViewItem::OpenLock(shadow, _from, _len, _ask) => {
+                    if let Some(object) = shadow.uploaded_object()
+                        && object.lock_open()
+                        && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+                    {
+                        deferred.open_uses.push(object.clone());
+                    }
+                }
+            }
+        }
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -13643,7 +13740,7 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         crate::draw::table_cbvs_line(frames);
-        crate::draw::bind_cache_line(frames);
+        crate::draw::raw_cache_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::lane::line(frames);

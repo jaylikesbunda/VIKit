@@ -461,9 +461,10 @@ pub(crate) fn with_recording<R>(
 pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Vec<u8>>,
-    /// The recording's draw state; none with an earlier part of a list cut
-    /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    /// Compact retained lifetimes from the recording's draw state (`dynamic`,
+    /// `held`, `live`; <= 64 bytes), keeping `draw::State` resident on `List`
+    /// (ported from Velox Wave 6B.2 `fad3878`, GPL-3.0-or-later).
+    _state: Option<crate::draw::RetainedState>,
 }
 
 impl Detached {
@@ -501,17 +502,6 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
-
-/// Draw states of lists that have run, cleared (`State::clear`), for the
-/// title's lists whose state goes with their submission ([`detach`]): a
-/// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
-
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
-}
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept,
 /// on an allocator of `kind` (`crate::allocators`).
@@ -571,19 +561,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
     let count = lists.len();
     // (`report`: pool-lock takes made, and what one take per pool needs.)
-    let (mut takes, mut states, mut idled) = (0u64, false, false);
+    let (mut takes, mut idled) = (0u64, false);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named
-        // (the state cleared as dropping it did, and kept for another).
-        if let Some(mut state) = _state {
-            state.clear();
-            takes += 1;
-            states = true;
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
-        }
+        // Release the recording's retained dynamic slots, held resources, and
+        // live serial without bouncing `draw::State` through a global pool.
+        drop(_state);
         drop(_uploads);
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
@@ -612,7 +594,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
     }
     if reuse == 1 {
-        crate::renderfast::list_recycled(count, takes, u64::from(states) + u64::from(ran.iter().any(|&i| i < count)) + u64::from(idled));
+        crate::renderfast::list_recycled(count, takes, u64::from(ran.iter().any(|&i| i < count)) + u64::from(idled));
     }
 }
 
@@ -631,7 +613,6 @@ fn recycle_batched_inner(lists: Vec<Detached>, ran: &[usize]) {
     for &i in ran {
         if let Some(ran) = ran_mask.get_mut(i) { *ran = true; }
     }
-    let mut states = Vec::with_capacity(count);
     let mut to_idle = Vec::with_capacity(count);
     let mut takes = 0u64;
     let mut projected = if ran.iter().any(|&i| i < count) {
@@ -641,10 +622,7 @@ fn recycle_batched_inner(lists: Vec<Detached>, ran: &[usize]) {
         0
     };
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        if let Some(mut state) = _state {
-            state.clear();
-            states.push(state);
-        }
+        drop(_state);
         drop(_uploads);
         if !ran_mask[i] {
             #[cfg(feature = "diagnostics")]
@@ -663,15 +641,6 @@ fn recycle_batched_inner(lists: Vec<Detached>, ran: &[usize]) {
         to_idle.push((host, bytes));
         projected += 1;
     }
-    if !states.is_empty() {
-        takes += 1;
-        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        let room = IDLE_MOST.0.saturating_sub(spare.len());
-        let kept = room.min(states.len());
-        spare.extend(states.drain(..kept));
-    }
-    // (States over the cap are dropped here, outside the lock.)
-    drop(states);
     if !to_idle.is_empty() {
         takes += 1;
         let mut over = Vec::new();
@@ -940,8 +909,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner()).detach();
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -1036,8 +1004,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner()).detach();
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());

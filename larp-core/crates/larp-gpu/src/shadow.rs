@@ -1752,8 +1752,22 @@ impl Shadow {
     /// owns, a buffer of pieces, and unlike [`Shadow::owned`] also a buffer
     /// object's copy and the fed heap): what a list needs of it is only
     /// that the list holds it ([`Shadow::owned_use`]).
+    #[inline]
     pub(crate) fn only_held(&self) -> bool {
         self.owned
+    }
+
+    /// Whether this copy is backed by a buffer object that currently has an
+    /// open write lock (`bufobj::Object::lock_open`).
+    #[inline]
+    pub(crate) fn has_open_lock(&self) -> bool {
+        self.uploaded.as_ref().is_some_and(|o| o.lock_open())
+    }
+
+    /// The buffer object backing this copy, if any.
+    #[inline]
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
     }
 
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy

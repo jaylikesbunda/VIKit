@@ -1111,6 +1111,145 @@ pub(crate) struct Quick {
     pub(crate) texture: bool,
     /// The slot was carried in the record (else the table answered).
     pub(crate) carried: bool,
+    /// Direct pointer to the `'static Entry` that answered (null when `carried`).
+    #[cfg(not(feature = "diagnostics"))]
+    entry: *const Entry,
+    /// Generation matched on `entry` (0 when `carried`).
+    #[cfg(not(feature = "diagnostics"))]
+    generation: u32,
+    /// 0-based staging slot (`numbered(index)`).
+    #[cfg(not(feature = "diagnostics"))]
+    slot: u32,
+}
+
+/// Compact cross-list cache entry pointing directly at a `'static Entry` or
+/// framed staging slot so `draw::RawCache` can re-acquire a [`Taken`] on a new
+/// `HostList` without re-walking `TABLE`/`PLACED_TABLE` or verifying carried
+/// hashes (ported from Velox `descriptor/stage.rs`, GPL-3.0-or-later).
+#[cfg(not(feature = "diagnostics"))]
+const CACHED_VALID: u8 = 1;
+#[cfg(not(feature = "diagnostics"))]
+const CACHED_CARRIED: u8 = 2;
+#[cfg(not(feature = "diagnostics"))]
+const CACHED_TEXTURE: u8 = 4;
+
+#[cfg(not(feature = "diagnostics"))]
+#[derive(Clone, Copy)]
+pub(crate) struct CachedSlot {
+    entry: *const Entry,
+    extra: u64,
+    slot: u32,
+    generation: u32,
+    flags: u8,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl CachedSlot {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self { entry: std::ptr::null(), extra: 0, slot: 0, generation: 0, flags: 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn is_valid(self) -> bool {
+        self.flags & CACHED_VALID != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_texture(self) -> bool {
+        self.flags & CACHED_TEXTURE != 0
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn cached_from_quick(r: &Record, q: Quick) -> CachedSlot {
+    if q.carried {
+        let serial = u64::from(r.carried[1]) | u64::from(r.carried[2]) << 32;
+        CachedSlot {
+            entry: std::ptr::null(),
+            extra: serial,
+            slot: q.slot,
+            generation: 0,
+            flags: CACHED_VALID | CACHED_CARRIED,
+        }
+    } else if !q.entry.is_null() {
+        let words = if r.generation >> KIND_SHIFT == 0 {
+            0
+        } else {
+            u64::from(r.generation) << 32 | u64::from(r.i)
+        };
+        let mut flags = CACHED_VALID;
+        if q.texture {
+            flags |= CACHED_TEXTURE;
+        }
+        CachedSlot {
+            entry: q.entry,
+            extra: words,
+            slot: q.slot,
+            generation: q.generation,
+            flags,
+        }
+    } else {
+        CachedSlot::empty()
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn cached_from_taken(r: &Record, taken: &Taken) -> CachedSlot {
+    if let Some(q) = quick(r) {
+        return cached_from_quick(r, q);
+    }
+    if let Shows::Framed(f) = taken.shows
+        && let Some(h) = heap()
+    {
+        let f = live_ref(f);
+        let owner = h.owner.get(f.slot as usize).map_or(0, |a| a.load(Acquire));
+        if owner != 0 {
+            return CachedSlot {
+                entry: std::ptr::null(),
+                extra: owner,
+                slot: f.slot,
+                generation: 0,
+                flags: CACHED_VALID | CACHED_CARRIED,
+            };
+        }
+    }
+    CachedSlot::empty()
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn taken_from_cached(c: CachedSlot, live: &Live) -> Option<Taken> {
+    debug_assert!(live.serial() != 0);
+    if c.flags & CACHED_VALID == 0 {
+        return None;
+    }
+    if c.flags & CACHED_CARRIED != 0 {
+        if c.extra == 0 {
+            return None;
+        }
+        let heap = heap()?;
+        let slot = c.slot as usize;
+        if heap.owner.get(slot)?.load(Acquire) != c.extra {
+            return None;
+        }
+        let framed = heap.framed.get(slot)?.load(Acquire).cast_const();
+        return (!framed.is_null() && live_ref(framed).slot == c.slot)
+            .then(|| Taken::framed(framed, Found::Carried, false));
+    }
+    if c.entry.is_null() {
+        return None;
+    }
+    // SAFETY: non-null `c.entry` points into a `'static` `OnceLock<Box<[Entry]>>`
+    // page in `TABLE` or `PLACED_TABLE` that is never moved or freed.
+    let e = unsafe { &*c.entry };
+    let key = e.key.load(Acquire);
+    let words = (c.extra != 0).then_some(c.extra);
+    let kept = kept_answering(e, key, c.generation, words)?;
+    touch(&e.used, now());
+    Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
@@ -1131,29 +1270,69 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             if guard == super::bound::Guard::On
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick {
+                    index: c.index,
+                    texture: false,
+                    carried: true,
+                    #[cfg(not(feature = "diagnostics"))]
+                    entry: std::ptr::null(),
+                    #[cfg(not(feature = "diagnostics"))]
+                    generation: 0,
+                    #[cfg(not(feature = "diagnostics"))]
+                    slot: c.slot,
+                });
             }
-            let key = entry_made(r.i)?.key.load(Acquire);
+            let e = entry_made(r.i)?;
+            let key = e.key.load(Acquire);
             let flags = (key >> 32) as u32;
+            let index = key as u32;
+            #[cfg(not(feature = "diagnostics"))]
+            let slot = heap().and_then(|h| index.checked_sub(h.base)).unwrap_or(0);
             answers(key, r.generation).then_some(Quick {
-                index: key as u32,
+                index,
                 texture: flags & TEXTURE != 0,
                 carried: false,
+                #[cfg(not(feature = "diagnostics"))]
+                entry: std::ptr::from_ref(e),
+                #[cfg(not(feature = "diagnostics"))]
+                generation: r.generation,
+                #[cfg(not(feature = "diagnostics"))]
+                slot,
             })
         }
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick {
+                    index: c.index,
+                    texture: false,
+                    carried: true,
+                    #[cfg(not(feature = "diagnostics"))]
+                    entry: std::ptr::null(),
+                    #[cfg(not(feature = "diagnostics"))]
+                    generation: 0,
+                    #[cfg(not(feature = "diagnostics"))]
+                    slot: c.slot,
+                });
             }
             let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
+            let e = PLACED_TABLE.made(i)?;
+            let key = e.key.load(Acquire);
             let flags = (key >> 32) as u32;
+            let index = key as u32;
+            #[cfg(not(feature = "diagnostics"))]
+            let slot = heap().and_then(|h| index.checked_sub(h.base)).unwrap_or(0);
             answers(key, generation).then_some(Quick {
-                index: key as u32,
+                index,
                 texture: flags & TEXTURE != 0,
                 carried: false,
+                #[cfg(not(feature = "diagnostics"))]
+                entry: std::ptr::from_ref(e),
+                #[cfg(not(feature = "diagnostics"))]
+                generation,
+                #[cfg(not(feature = "diagnostics"))]
+                slot,
             })
         }
         _ => None,

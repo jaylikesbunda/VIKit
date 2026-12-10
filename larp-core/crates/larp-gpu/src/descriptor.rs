@@ -1803,16 +1803,6 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
-/// Monotonic generation bumped whenever a sampler descriptor is created or
-/// copied into a sampler heap; lets `draw::StageCache` / `BindCache` keep
-/// stages with sampler tables cacheable safely.
-static SAMPLER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[inline]
-pub(crate) fn sampler_gen() -> u64 {
-    SAMPLER_GEN.load(std::sync::atomic::Ordering::Acquire)
-}
-
 /// Decoded contents of a 32-byte view-heap descriptor slot read once.
 pub(crate) enum DecodedRecord {
     Empty,
@@ -2024,7 +2014,6 @@ fn placed_record(handle: u64, view: View) {
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
-        SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2032,7 +2021,6 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
-        SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2058,8 +2046,6 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
-        } else if kind == SAMPLERS {
-            SAMPLER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
