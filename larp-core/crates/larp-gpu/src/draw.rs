@@ -5977,14 +5977,14 @@ impl State {
             built.owe();
             let cur_shifts_gen = crate::descriptor::host::shifts_gen();
             if changed
-                || built.shifts_gen != cur_shifts_gen
-                || packed_shifts_stale(host, &built.words, &built.packed_shifts)
+                || (built.shifts_gen != cur_shifts_gen
+                    && packed_shifts_stale(host, &built.words, &built.packed_shifts))
             {
                 let (chunk, offset, has_packed) = self.put_packed(list, heap_key, host, &built.words, true)?;
                 (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
                 record_packed_shifts(host, &built.words, &mut built.packed_shifts);
-                built.shifts_gen = cur_shifts_gen;
             }
+            built.shifts_gen = cur_shifts_gen;
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
@@ -6031,8 +6031,8 @@ impl State {
             built.owe();
             let cur_shifts_gen = crate::descriptor::host::shifts_gen();
             if changed
-                || built.shifts_gen != cur_shifts_gen
-                || packed_shifts_stale(host, &built.words, &built.packed_shifts)
+                || (built.shifts_gen != cur_shifts_gen
+                    && packed_shifts_stale(host, &built.words, &built.packed_shifts))
             {
                 let Some((chunk, offset, has_packed)) = self.put_packed(list, heap_key, host, &built.words, true) else {
                     built.made = false;
@@ -6040,23 +6040,24 @@ impl State {
                 };
                 (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
                 record_packed_shifts(host, &built.words, &mut built.packed_shifts);
-                built.shifts_gen = cur_shifts_gen;
             }
+            built.shifts_gen = cur_shifts_gen;
             built.counts = now;
             return Some(());
         }
-        let cur_shifts_gen = crate::descriptor::host::shifts_gen();
-        if stands
-            && (built.shifts_gen != cur_shifts_gen
-                || packed_shifts_stale(host, &built.words, &built.packed_shifts))
-        {
-            let Some((chunk, offset, has_packed)) = self.put_packed(list, heap_key, host, &built.words, true) else {
-                built.made = false;
-                return None;
-            };
-            (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
-            record_packed_shifts(host, &built.words, &mut built.packed_shifts);
-            built.shifts_gen = cur_shifts_gen;
+        if stands {
+            let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+            if built.shifts_gen != cur_shifts_gen {
+                if packed_shifts_stale(host, &built.words, &built.packed_shifts) {
+                    let Some((chunk, offset, has_packed)) = self.put_packed(list, heap_key, host, &built.words, true) else {
+                        built.made = false;
+                        return None;
+                    };
+                    (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
+                    record_packed_shifts(host, &built.words, &mut built.packed_shifts);
+                }
+                built.shifts_gen = cur_shifts_gen;
+            }
         }
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
