@@ -1883,8 +1883,41 @@ pub(crate) fn tex_bloom_mask(idx: u8) -> u64 {
     if idx == 0 { u64::MAX } else { 1u64 << ((idx - 1) & 63) }
 }
 
-/// Places of a list's `held_lately`.
+/// Places of a list's `held_lately` / `kept_lately`.
 const HELD_LATELY: usize = 8;
+
+/// Generation-tagged lock-free slot for `HostList::hold_copy` and
+/// `HostList::keep` (ported from Velox `fad3878` 6B.4, GPL-3.0-or-later).
+struct LatelySlot {
+    ptr: std::sync::atomic::AtomicUsize,
+    epoch: std::sync::atomic::AtomicU32,
+}
+
+impl LatelySlot {
+    const fn new() -> Self {
+        Self {
+            ptr: std::sync::atomic::AtomicUsize::new(0),
+            epoch: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, key: usize, epoch: u32) -> bool {
+        self.epoch.load(Ordering::Acquire) == epoch && self.ptr.load(Ordering::Relaxed) == key
+    }
+
+    #[inline]
+    fn store(&self, key: usize, epoch: u32) {
+        self.ptr.store(key, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::Release);
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.epoch.store(0, Ordering::Relaxed);
+        self.ptr.store(0, Ordering::Relaxed);
+    }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -1902,11 +1935,15 @@ pub(crate) struct HostList {
     alloc_kind: usize,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Generation counter for `held_lately` and `kept_lately`: bumped in
+    /// `HostList::clear()` so reset is O(1) instead of clearing every slot.
+    lately_gen: std::sync::atomic::AtomicU32,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
-    /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
-    /// them returns with no lock. Written with `deferred` locked, and
-    /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// its address falls on: [`HostList::hold_copy`] hits take no lock.
+    held_lately: [LatelySlot; HELD_LATELY],
+    /// COM objects the list holds (`Deferred::kept_ids`), each at the place
+    /// its raw pointer falls on: [`HostList::keep`] repeats take no lock.
+    kept_lately: [LatelySlot; HELD_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3620,7 +3657,7 @@ impl Deferred {
 /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
-pub(crate) const KEEP_BYTES: usize = 256 << 10;
+pub(crate) const KEEP_BYTES: usize = 32 << 10;
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -6558,7 +6595,9 @@ impl Host {
                 list9,
                 alloc_kind,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                lately_gen: std::sync::atomic::AtomicU32::new(1),
+                held_lately: [const { LatelySlot::new() }; HELD_LATELY],
+                kept_lately: [const { LatelySlot::new() }; HELD_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10877,8 +10916,17 @@ impl HostList {
             retired.open_uses = std::mem::take(&mut deferred.open_uses);
             retired.rt_boundary = std::mem::take(&mut deferred.rt_boundary);
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+            let prev = self.lately_gen.load(Ordering::Relaxed);
+            if prev == u32::MAX {
+                for slot in &self.held_lately {
+                    slot.reset();
+                }
+                for slot in &self.kept_lately {
+                    slot.reset();
+                }
+                self.lately_gen.store(1, Ordering::Release);
+            } else {
+                self.lately_gen.store(prev + 1, Ordering::Release);
             }
             retired
         };
@@ -12157,9 +12205,10 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let epoch = self.lately_gen.load(Ordering::Acquire);
         // (A copy is its own line of memory at least: the bits above 6.)
         let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let first = if lately.matches(copy, epoch) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -12170,7 +12219,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            lately.store(copy, self.lately_gen.load(Ordering::Relaxed));
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -12229,14 +12278,21 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw() as usize;
+        let epoch = self.lately_gen.load(Ordering::Acquire);
+        let lately = &self.kept_lately[(raw >> 4) % HELD_LATELY];
+        if lately.matches(raw, epoch) {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        lately.store(raw, self.lately_gen.load(Ordering::Relaxed));
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the

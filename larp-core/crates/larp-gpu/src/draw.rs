@@ -466,6 +466,9 @@ pub(crate) struct State {
     last_list_view: (usize, usize, u32),
     /// Per-list 2-way LRU cache of PSOs already kept on the current host list.
     kept_psos: KeptPsos,
+    /// True immediately after `detach()` cleared `State`, so the subsequent
+    /// `reset()` does not run `clear_inner()` a second time on an already-clean state.
+    detached_clean: bool,
 }
 
 /// Compact retained lifetimes detached from a recording's `draw::State` at
@@ -2994,8 +2997,16 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    #[inline]
+    pub(crate) fn mark_dirty(&mut self) {
+        self.detached_clean = false;
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if !self.detached_clean {
+            self.clear();
+        }
+        self.detached_clean = false;
         self.pipeline = pipeline as usize;
     }
 
@@ -3014,7 +3025,10 @@ impl State {
             _held: std::mem::take(&mut self.held),
             _live: std::mem::take(&mut self.live),
         };
-        self.clear_inner();
+        if !self.detached_clean {
+            self.clear_inner();
+            self.detached_clean = true;
+        }
         retained
     }
 
@@ -3097,6 +3111,7 @@ impl State {
             vertex_set_mask,
             last_list_view,
             kept_psos,
+            detached_clean,
         } = self;
         *pipeline = 0;
         scratch_twins.clear();
@@ -3172,6 +3187,7 @@ impl State {
         input_copies.clear();
         *last_list_view = (0, 0, 0);
         kept_psos.clear();
+        *detached_clean = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,

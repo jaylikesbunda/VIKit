@@ -180,6 +180,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.mark_dirty();
     // `LARP_RT_BUILD_QUEUE` (`crate::rt::buildq`): the program set reads host structures
     // the compute queue may build: the list is cut here, the part after behind a wait.
     if crate::rt::buildq::watching()
@@ -501,7 +502,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// 128: 45 host lists made a frame, 250 allocations a second, the card
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
-const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+const IDLE_MOST: (usize, u64) = (384, 128 << 20);
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept,
 /// on an allocator of `kind` (`crate::allocators`).

@@ -42,7 +42,289 @@
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
+    // AVX2 fast copy (ported from Velox `fad3878` 6B.3, GPL-3.0-or-later):
+    // - <= 64 B: legacy SSE/GPRs (avoids YMM dirtying, vzeroupper, and Zen 2 rep movsb startup)
+    // - 65 B..256 KiB: 64 B src-aligned 128 B/iter AVX2 with software prefetch
+    // - >= 256 KiB: 64 B dst-aligned 128 B/iter non-temporal streaming stores (`vmovntdq`) + `sfence`
     ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl larp_fast_copy_avx2",
+    ".def larp_fast_copy_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_fast_copy_avx2",
+    "larp_fast_copy_avx2:",
+    ".seh_endprologue",
+    ".globl larp_fast_copy_at",
+    "larp_fast_copy_at:",
+    "cmp r8, 64",
+    "ja 10f",
+    "cmp r8, 32",
+    "jb 30f",
+    "cmp r8, 64",
+    "jne 36f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "xor eax, eax",
+    "ret",
+    "36:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "30:",
+    "cmp r8, 16",
+    "jb 31f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "31:",
+    "cmp r8, 8",
+    "jb 32f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "32:",
+    "cmp r8, 4",
+    "jb 33f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "33:",
+    "cmp r8, 2",
+    "jb 34f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "sub r8, 2",
+    "34:",
+    "test r8, 1",
+    "jz 35f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "35:",
+    "xor eax, eax",
+    "ret",
+    "10:",
+    "cmp r8, 128",
+    "jb 21f",
+    "cmp r8, 262144",
+    "jae 40f",
+    "mov r9d, edx",
+    "neg r9d",
+    "and r9d, 63",
+    "jz 18f",
+    "sub r8, r9",
+    "test r9d, 1",
+    "jz 11f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "11:",
+    "test r9d, 2",
+    "jz 12f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "12:",
+    "test r9d, 4",
+    "jz 13f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "13:",
+    "test r9d, 8",
+    "jz 14f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "14:",
+    "test r9d, 16",
+    "jz 15f",
+    "vmovdqa xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "15:",
+    "test r9d, 32",
+    "jz 17f",
+    "vmovdqa ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "17:",
+    "cmp r8, 128",
+    "jb 21f",
+    ".p2align 4",
+    "18:",
+    "prefetcht0 byte ptr [rdx + 384]",
+    "prefetcht0 byte ptr [rdx + 448]",
+    "vmovdqa ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqa ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqa ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 18b",
+    "jmp 21f",
+    "40:",
+    "mov r9d, ecx",
+    "neg r9d",
+    "and r9d, 63",
+    "jz 48f",
+    "sub r8, r9",
+    "test r9d, 1",
+    "jz 41f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "41:",
+    "test r9d, 2",
+    "jz 42f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "42:",
+    "test r9d, 4",
+    "jz 43f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "43:",
+    "test r9d, 8",
+    "jz 44f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "44:",
+    "test r9d, 16",
+    "jz 45f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "45:",
+    "test r9d, 32",
+    "jz 48f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    ".p2align 4",
+    "48:",
+    "prefetcht0 byte ptr [rdx + 384]",
+    "prefetcht0 byte ptr [rdx + 448]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 48b",
+    "sfence",
+    "21:",
+    "cmp r8, 64",
+    "jb 22f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "22:",
+    "cmp r8, 32",
+    "jb 23f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "23:",
+    "cmp r8, 16",
+    "jb 24f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "24:",
+    "cmp r8, 8",
+    "jb 25f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "25:",
+    "cmp r8, 4",
+    "jb 26f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "26:",
+    "cmp r8, 2",
+    "jb 27f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "sub r8, 2",
+    "27:",
+    "test r8, 1",
+    "jz 28f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "28:",
+    ".globl larp_fast_copy_after_avx",
+    "larp_fast_copy_after_avx:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_fast_copy_fault",
+    "larp_fast_copy_fault:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    // Fallback SSE/rep-movsb path for CPUs without AVX2.
     ".p2align 4",
     ".globl larp_read_in_place",
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
@@ -59,6 +341,8 @@ std::arch::global_asm!(
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
     "rep movsb",
+    ".globl larp_read_in_place_after",
+    "larp_read_in_place_after:",
     "xor eax, eax",
     "pop rsi",
     "pop rdi",
@@ -74,12 +358,35 @@ std::arch::global_asm!(
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
+    /// AVX2 copy of `len` bytes from `src` to `dst`; 0 if done, 1 if faulted.
+    fn larp_fast_copy_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    static larp_fast_copy_at: u8;
+    static larp_fast_copy_after_avx: u8;
+    static larp_fast_copy_fault: u8;
+    /// Fallback copy of `len` bytes from `src` to `dst`; 0 if done, 1 if faulted.
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
+    static larp_read_in_place_after: u8;
     static larp_read_in_place_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static USE_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let mode = match USE_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let detected = if std::is_x86_feature_detected!("avx2") { 2 } else { 1 };
+            USE_AVX2.store(detected, std::sync::atomic::Ordering::Relaxed);
+            detected
+        }
+        v => v,
+    };
+    if mode == 2 {
+        unsafe { larp_fast_copy_avx2(dst, src, len) == 0 }
+    } else {
+        unsafe { larp_read_in_place(dst, src, len) == 0 }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,18 +405,25 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            let avx_from = std::ptr::addr_of!(larp_fast_copy_at) as usize;
+            let avx_to = std::ptr::addr_of!(larp_fast_copy_after_avx) as usize;
+            if (avx_from..avx_to).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(larp_fast_copy_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            let fb_from = std::ptr::addr_of!(larp_read_in_place_at) as usize;
+            let fb_to = std::ptr::addr_of!(larp_read_in_place_after) as usize;
+            if (fb_from..fb_to).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
+    // faulted inside our copy routines to their failure returns.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_fault));
     });
@@ -273,10 +587,13 @@ pub(crate) fn steps_line(frames: f64) {
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
+        if len == 0 {
+            return true;
+        }
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        unsafe { copy_in_place(dst, src, len) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +638,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                || unsafe { copy_in_place(dst, src, len) },
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +671,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || unsafe { copy_in_place(dst, src, len) },
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -364,5 +681,38 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_copy_matches_all_sizes_and_alignments() {
+        let mut src = vec![0u8; 300_000];
+        let mut dst = vec![0u8; 300_000];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8;
+        }
+        let sizes = [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 511, 512, 4096, 262_144, 262_200, 299_900];
+        for &sa in &[0usize, 1, 3, 7, 16, 31, 63] {
+            for &da in &[0usize, 1, 5, 16, 32, 63] {
+                for &len in &sizes {
+                    dst[da..da + len].fill(0xAA);
+                    let ok = unsafe { copy_known(src.as_ptr().add(sa), dst.as_mut_ptr().add(da), len) };
+                    assert!(ok, "copy_known failed for sa={sa} da={da} len={len}");
+                    assert_eq!(&dst[da..da + len], &src[sa..sa + len], "mismatch sa={sa} da={da} len={len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_copy_catches_null_page_fault() {
+        let mut dst = vec![0u8; 256];
+        for &len in &[4usize, 32, 64, 192] {
+            assert!(!copy_known(std::ptr::without_provenance(0x10), dst.as_mut_ptr(), len));
+        }
     }
 }
