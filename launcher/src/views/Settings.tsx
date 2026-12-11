@@ -6,7 +6,7 @@ import { EnvEditor } from '../components/EnvEditor';
 import { Icon, type IconName } from '../components/Icon';
 import { Button, Toggle, inputClass, selectClass } from '../components/ui';
 import { UpscalerAlert } from '../components/UpscalerAlert';
-import type { CacheStats, DlssPreset, GlobalSettings, HardwareInfo, RuntimeProfile, RuntimeStatusEntry, TitlePackStatus, VictoryStatus } from '../types';
+import type { CacheStats, DlssPreset, DlssgSm86Status, GlobalSettings, HardwareInfo, RuntimeProfile, RuntimeStatusEntry, TitlePackStatus, VictoryStatus } from '../types';
 import { clsx, formatBytes, isLarpActive, renderScalePreview, titleScaleForPercent } from '../utils';
 
 interface Props {
@@ -38,6 +38,8 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
   const [streamlineStatus, setStreamlineStatus] = useState<{ error: boolean; message: string } | null>(null);
   const [installingFsr, setInstallingFsr] = useState(false);
   const [fsrStatus, setFsrStatus] = useState<{ error: boolean; message: string } | null>(null);
+  const [installingDlssgSm86, setInstallingDlssgSm86] = useState(false);
+  const [dlssgSm86Status, setDlssgSm86Status] = useState<DlssgSm86Status | null>(null);
   const [editingRuntime, setEditingRuntime] = useState<RuntimeProfile | null>(null);
   const [showAdvancedRuntime, setShowAdvancedRuntime] = useState(false);
   const [detected, setDetected] = useState(hardware);
@@ -95,6 +97,25 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
       setFsrStatus({ error: true, message: errorText(error) });
     } finally {
       setInstallingFsr(false);
+    }
+  };
+  const refreshDlssgSm86 = async () => {
+    try {
+      setDlssgSm86Status(await api.getDlssgSm86Status());
+    } catch {
+      setDlssgSm86Status(null);
+    }
+  };
+  useEffect(() => { void refreshDlssgSm86(); }, [detected]);
+  const installDlssgSm86 = async () => {
+    setInstallingDlssgSm86(true);
+    try {
+      await api.installDlssgSm86();
+      await refreshDlssgSm86();
+    } catch (error) {
+      actions.notify(errorText(error), 'error');
+    } finally {
+      setInstallingDlssgSm86(false);
     }
   };
   const save = async () => {
@@ -337,6 +358,9 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
               installingStreamline={installingStreamline}
               streamlineStatus={streamlineStatus}
               onInstallStreamline={installStreamline}
+              installingDlssgSm86={installingDlssgSm86}
+              dlssgSm86Status={dlssgSm86Status}
+              onInstallDlssgSm86={installDlssgSm86}
             />
           ) : (
             <div className="space-y-8">
@@ -368,8 +392,8 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                         onChange={(e) => {
                           const upscaler = e.target.value as GlobalSettings['upscaler'];
                           const nextMode = upscaler === 'off' ? 'off' : draft.dlssMode === 'off' ? 'quality' : draft.dlssMode;
-                          const nextFgMode = upscaler === 'fsr' && draft.frameGenMode === 'dlss' ? 'fsr' : draft.frameGenMode;
-                          set({ upscaler, dlssMode: nextMode, frameGenMode: nextFgMode, frameGen: nextFgMode === 'dlss' });
+                          const nextFgMode = upscaler === 'fsr' && (draft.frameGenMode === 'dlss' || draft.frameGenMode === 'dlss-sm86') ? 'fsr' : draft.frameGenMode;
+                          set({ upscaler, dlssMode: nextMode, frameGenMode: nextFgMode, frameGen: nextFgMode === 'dlss' || nextFgMode === 'dlss-sm86' });
                         }}
                         className={selectClass}
                       >
@@ -433,7 +457,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                         value={draft.frameGenMode !== 'off' ? draft.frameGenMode : draft.frameGen ? 'dlss' : 'off'}
                         onChange={(e) => {
                           const frameGenMode = e.target.value as GlobalSettings['frameGenMode'];
-                          set({ frameGenMode, frameGen: frameGenMode === 'dlss' });
+                          set({ frameGenMode, frameGen: frameGenMode === 'dlss' || frameGenMode === 'dlss-sm86' });
                         }}
                         className={selectClass}
                       >
@@ -817,6 +841,9 @@ function LarpGraphics({
   installingStreamline,
   streamlineStatus,
   onInstallStreamline,
+  installingDlssgSm86,
+  dlssgSm86Status,
+  onInstallDlssgSm86,
 }: {
   draft: GlobalSettings;
   set: (patch: Partial<GlobalSettings>) => void;
@@ -827,6 +854,9 @@ function LarpGraphics({
   installingStreamline: boolean;
   streamlineStatus: { error: boolean; message: string } | null;
   onInstallStreamline: () => void;
+  installingDlssgSm86: boolean;
+  dlssgSm86Status: DlssgSm86Status | null;
+  onInstallDlssgSm86: () => void;
 }) {
   const nvidia = hardware?.gpuVendor === 'nvidia';
   const upscalerOn = draft.upscaler !== 'off';
@@ -837,12 +867,15 @@ function LarpGraphics({
   const pct = upscalerOn ? rawPct : Math.round(snapped.factor * 100);
   const preview = renderScalePreview(draft.resolution, draft.renderScale, presetFactor[draft.dlssMode], upscalerOn);
   const autoBudget = hardware?.vramBytes ? Math.max(2048, Math.floor(hardware.vramBytes / 1024 ** 2) - 2048) : null;
-  const dlssFgUnsupported = Boolean(
-    draft.frameGenMode === 'dlss' &&
-      nvidia &&
+  const nativeDlssFg = Boolean(
+    nvidia &&
       hardware &&
-      !/(rtx 40|rtx 50|4\d{3}|5\d{3})/i.test(hardware.gpuNames.join(' ')),
+      /(rtx 40|rtx 50|4\d{3}|5\d{3})/i.test(hardware.gpuNames.join(' ')),
   );
+  const sm86Available = dlssgSm86Status?.available ?? false;
+  const rtx20or30 = Boolean(nvidia && hardware && /(rtx 20|rtx 30|2\d{3}|3\d{3})/i.test(hardware.gpuNames.join(' ')));
+  const dlssFgUnsupported = Boolean(draft.frameGenMode === 'dlss' && nvidia && hardware && !nativeDlssFg);
+  const maxMultiplier = draft.frameGenMode === 'dlss-sm86' ? 6 : draft.frameGenMode === 'fsr' ? 2 : 4;
   return (
     <div className="space-y-8">
       <Section title="Display & Scaling" description="The console the title sees and the display mode it reports.">
@@ -878,7 +911,7 @@ function LarpGraphics({
                   set({
                     upscaler,
                     dlssMode: upscaler === 'off' ? 'off' : draft.dlssMode === 'off' ? 'quality' : draft.dlssMode,
-                    frameGenMode: upscaler === 'fsr' && draft.frameGenMode === 'dlss' ? 'fsr' : draft.frameGenMode,
+                    frameGenMode: upscaler === 'fsr' && (draft.frameGenMode === 'dlss' || draft.frameGenMode === 'dlss-sm86') ? 'fsr' : draft.frameGenMode,
                   });
                 }}
                 className={selectClass}
@@ -959,32 +992,59 @@ function LarpGraphics({
 
       <Section title="Frame Generation & Latency" description="Generated pictures and input latency. Frame generation needs an upscaler.">
         <Group>
-          <Row label="Frame generation" description={draft.frameGenMode === 'dlss' ? 'NVIDIA DLSS FG needs an RTX 40-series or newer card.' : 'AMD FSR 3.1 FG inserts one picture (2x) and works on all DX12 GPUs.'}>
+          <Row label="Frame generation" description={draft.frameGenMode === 'fsr' ? 'AMD FSR 3.1 FG inserts one picture (2x) and works on all DX12 GPUs.' : 'NVIDIA DLSS FG uses the card’s native path on RTX 40/50, or the RTX 20/30 backend when offered.'}>
             <div className="flex w-80 gap-1.5">
               <select value={draft.frameGenMode} onChange={(e) => {
                 const frameGenMode = e.target.value as GlobalSettings['frameGenMode'];
-                set({ frameGenMode, frameGen: frameGenMode === 'dlss', frameGenMultiplier: frameGenMode === 'fsr' ? 2 : draft.frameGenMultiplier });
+                const nextMax = frameGenMode === 'dlss-sm86' ? 6 : frameGenMode === 'fsr' ? 2 : 4;
+                set({ frameGenMode, frameGen: frameGenMode === 'dlss' || frameGenMode === 'dlss-sm86', frameGenMultiplier: frameGenMode === 'fsr' ? 2 : Math.min(draft.frameGenMultiplier, nextMax) });
               }} className={selectClass}>
                 <option value="off">Off</option>
-                <option value="dlss">NVIDIA DLSS FG</option>
+                {(nativeDlssFg || draft.frameGenMode === 'dlss') && <option value="dlss" disabled={!nativeDlssFg}>NVIDIA DLSS FG (RTX 40/50)</option>}
+                {(sm86Available || draft.frameGenMode === 'dlss-sm86') && <option value="dlss-sm86" disabled={!sm86Available}>NVIDIA DLSS FG (RTX 20/30)</option>}
                 <option value="fsr">AMD FSR 3.1 FG</option>
               </select>
-              <select value={draft.frameGenMultiplier} disabled={draft.frameGenMode === 'off' || draft.frameGenMode === 'fsr'} onChange={(e) => set({ frameGenMultiplier: Number(e.target.value) })} className={selectClass}>
-                <option value={2}>2x</option>
-                <option value={3}>3x</option>
-                <option value={4}>4x</option>
+              <select value={Math.min(draft.frameGenMultiplier, maxMultiplier)} disabled={draft.frameGenMode === 'off' || draft.frameGenMode === 'fsr' || (draft.frameGenMode === 'dlss-sm86' && !sm86Available)} onChange={(e) => set({ frameGenMultiplier: Number(e.target.value) })} className={selectClass}>
+                {Array.from({ length: maxMultiplier - 1 }, (_, i) => i + 2).map((n) => <option key={n} value={n}>{n}x</option>)}
               </select>
             </div>
           </Row>
           {draft.frameGenMode === 'dlss' && !nvidia && (
-            <div className="rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">DLSS Frame Generation needs an NVIDIA RTX 40-series card. Choose <button type="button" className="underline" onClick={() => set({ frameGenMode: 'fsr', frameGenMultiplier: 2 })}>AMD FSR 3.1 Frame Generation (2x)</button> instead.</div>
+            <div className="rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">DLSS Frame Generation needs an NVIDIA RTX card. Choose <button type="button" className="underline" onClick={() => set({ frameGenMode: 'fsr', frameGenMultiplier: 2 })}>AMD FSR 3.1 Frame Generation (2x)</button> instead.</div>
           )}
           {dlssFgUnsupported && (
-            <div className="rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">This looks like an RTX 30-series card: DLSS FG needs RTX 40+. Choose <button type="button" className="underline" onClick={() => set({ frameGenMode: 'fsr', frameGenMultiplier: 2 })}>AMD FSR 3.1 Frame Generation (2x)</button> — it works with DLSS upscaling.</div>
+            <div className="rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">
+              This card does not use the native RTX 40/50 DLSS FG path. Choose{' '}
+              {sm86Available && <><button type="button" className="underline" onClick={() => set({ frameGenMode: 'dlss-sm86', frameGenMultiplier: Math.min(draft.frameGenMultiplier, 6) })}>NVIDIA DLSS FG (RTX 20/30)</button> or </>}
+              <button type="button" className="underline" onClick={() => set({ frameGenMode: 'fsr', frameGenMultiplier: 2 })}>AMD FSR 3.1 Frame Generation (2x)</button>.
+            </div>
+          )}
+          {draft.frameGenMode === 'dlss-sm86' && !sm86Available && (
+            <div className="rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">
+              NVIDIA DLSS FG (RTX 20/30) is not available: {dlssgSm86Status?.reason ?? 'detection has not finished.'}
+            </div>
+          )}
+          {rtx20or30 && !sm86Available && draft.frameGenMode !== 'dlss-sm86' && (
+            <div className="rounded-md bg-white/[0.03] px-3 py-2 text-xs text-mist-400">
+              NVIDIA DLSS FG (RTX 20/30) is not offered: {dlssgSm86Status?.reason ?? 'detection has not finished.'}
+            </div>
           )}
           {draft.frameGenMode === 'dlss' && nvidia && !dlssFgUnsupported && (
             <div className="space-y-2 rounded-md bg-white/[0.03] px-3 py-2.5">
               <p className="text-xs leading-5 text-mist-400">DLSS FG uses <span className="font-mono text-[11px]">nvngx_dlssg.dll</span> from the NVIDIA DLSS package above (downloaded automatically on Play if missing).</p>
+            </div>
+          )}
+          {draft.frameGenMode === 'dlss-sm86' && sm86Available && (
+            <div className="space-y-2 rounded-md bg-white/[0.03] px-3 py-2.5">
+              <p className="text-xs leading-5 text-mist-400">Uses <span className="font-mono text-[11px]">nvngx_dlssg.dll</span> 310.9.16 from the pinned DLSSG for SM86 package. The DLSS Super Resolution model folder above is left unchanged.</p>
+              {dlssgSm86Status?.installedDir ? (
+                <p className="break-all text-xs text-emerald-300">Installed at {dlssgSm86Status.installedDir}</p>
+              ) : (
+                <>
+                  <pre className="max-h-44 overflow-auto whitespace-pre-wrap rounded bg-black/30 p-2 text-[10px] leading-4 text-mist-400">{dlssgSm86Status?.notice}</pre>
+                  <Button size="sm" icon="downloads" disabled={installingDlssgSm86} onClick={onInstallDlssgSm86}>{installingDlssgSm86 ? 'Downloading and verifying…' : 'Download DLSSG for SM86'}</Button>
+                </>
+              )}
             </div>
           )}
           <Row label="NVIDIA Reflex" description="Low-latency tick pacing. Boost also holds the card at its highest clock.">

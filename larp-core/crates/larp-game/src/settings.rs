@@ -42,7 +42,7 @@ pub enum Target {
     /// to 1.
     Sharpening,
     /// The pictures frame generation makes to each of the title's frames
-    /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
+    /// (`larp_gpu::dlssfg`): 0 none, 1 to 5 (5 only in the RTX 20/30 mode).
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
@@ -311,9 +311,16 @@ pub const HARDCODED_SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five (2x to 6x; above 4x only with the RTX 20/30 backend, FSR makes one). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[
+            c("off", 0.0),
+            c("2x", 1.0),
+            c("3x", 2.0),
+            c("4x", 3.0),
+            c("5x", 4.0),
+            c("6x", 5.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },

@@ -249,6 +249,9 @@ pub enum FrameGenMode {
     #[default]
     Off,
     Dlss,
+    /// DLSS frame generation through the RTX 20/30 backend.
+    #[serde(rename = "dlss-sm86")]
+    DlssSm86,
     Fsr,
 }
 
@@ -878,8 +881,8 @@ fn validate_larp_tuning(
     if !display_refresh_is_valid(refresh) {
         return Err("display refresh must be 0, 60 or between 61 and 240 Hz".into());
     }
-    if !(2..=4).contains(&multiplier) {
-        return Err("frame generation must insert 2, 3 or 4 pictures".into());
+    if !(2..=6).contains(&multiplier) {
+        return Err("frame generation must insert 2 to 6 pictures".into());
     }
     if dstorage_gb == 0 || dstorage_gb > 4096 {
         return Err("DirectStorage cache cap must be between 1 and 4096 GB".into());
@@ -1380,6 +1383,11 @@ mod tests {
         assert!(validate_settings(&settings).is_err());
         let settings = GlobalSettings {
             frame_gen_multiplier: 4,
+            ..GlobalSettings::default()
+        };
+        assert!(validate_settings(&settings).is_ok());
+        let settings = GlobalSettings {
+            frame_gen_multiplier: 6,
             ..GlobalSettings::default()
         };
         assert!(validate_settings(&settings).is_ok());

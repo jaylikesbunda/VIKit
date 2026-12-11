@@ -3,6 +3,7 @@
 mod catalog;
 mod checkpoint;
 mod config;
+mod dlssg_sm86_setup;
 mod dump;
 mod env;
 mod ffx_setup;
@@ -563,6 +564,53 @@ async fn install_nvidia_streamline(state: State<'_, AppState>) -> Result<PathBuf
         cfg.settings.dlss_dir = Some(saved);
     });
     Ok(installed)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DlssgSm86Status {
+    available: bool,
+    reason: Option<String>,
+    installed_dir: Option<PathBuf>,
+    driver_version: Option<String>,
+    hags_enabled: bool,
+    notice: &'static str,
+}
+
+#[tauri::command]
+fn get_dlssg_sm86_status(state: State<'_, AppState>) -> Result<DlssgSm86Status, String> {
+    let dir = config_dir(&state)?;
+    let hardware = hardware::detect_hardware();
+    let status = hardware.dlss_sm86_status();
+    Ok(DlssgSm86Status {
+        available: status.is_ok(),
+        reason: status.err(),
+        installed_dir: dlssg_sm86_setup::managed_dir_if_complete(&dir),
+        driver_version: hardware.driver_version.clone(),
+        hags_enabled: hardware.hags_enabled,
+        notice: dlssg_sm86_setup::notice_text(),
+    })
+}
+
+#[tauri::command]
+async fn install_dlssg_sm86(state: State<'_, AppState>) -> Result<PathBuf, String> {
+    let dir = config_dir(&state)?;
+    let generated = u32::from(
+        state
+            .config
+            .get()
+            .settings
+            .frame_gen_multiplier
+            .saturating_sub(1)
+            .clamp(1, 5),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let installed = dlssg_sm86_setup::install(&dir)?;
+        dlssg_sm86_setup::write_ini(&installed, generated)?;
+        Ok::<PathBuf, String>(installed)
+    })
+    .await
+    .map_err(|e| format!("DLSSG SM86 install failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1178,7 +1226,9 @@ fn main() {
             get_game_mods,
             check_mod_preflight,
             get_upscaler_status,
+            get_dlssg_sm86_status,
             install_nvidia_streamline,
+            install_dlssg_sm86,
             install_amd_fidelityfx,
             toggle_mod,
             reorder_mods,

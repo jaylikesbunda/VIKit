@@ -592,6 +592,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
+    // The optional RTX 20/30 DLSS-G proxy goes in before NGX starts. With
+    // the switch unset this is None and nothing is loaded.
+    let sm86 = crate::dlssg_sm86::load_from_env();
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     for (upscaler, name, prepared) in [
@@ -627,6 +630,48 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
+        }
+        if let Some(load) = &sm86 {
+            let support = larp_hle::dlssfg::offered();
+            let mut fallback = None;
+            if support.is_err() || matches!(load, Err(_)) {
+                let why = support
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_else(|| "the proxy was not loaded".to_owned());
+                // An explicit DLSS request would otherwise stand even when
+                // the backend refused; ask for FSR so it can take over.
+                larp_hle::dlssfg::ask_generator(Some(2));
+                let fsr = larp_hle::dlssfg::offered();
+                fallback = Some(format!(
+                    "DLSS path not usable ({why}); after asking for FSR: {}",
+                    match fsr {
+                        Ok((generator, most)) =>
+                            format!("{} at most {most} generated ({}x)", generator.name(), most + 1),
+                        Err(why) => format!("not offered either ({why})"),
+                    }
+                ));
+            }
+            let support_text = match &support {
+                Ok((generator, most)) => format!(
+                    "{} offers at most {most} generated frames ({}x)",
+                    generator.name(),
+                    most + 1
+                ),
+                Err(why) => format!("not offered: {why}"),
+            };
+            match load {
+                Ok(loaded) => tracing::info!(
+                    "DLSSG SM86 startup: {}; NGX support: {support_text}; fallback: {}",
+                    loaded.details(),
+                    fallback.as_deref().unwrap_or("none")
+                ),
+                Err(why) => tracing::warn!(
+                    "DLSSG SM86 startup: mode=on but the proxy was not used: {why}; NGX support: {support_text}; fallback: {}",
+                    fallback.as_deref().unwrap_or("none")
+                ),
+            }
         }
     }
     Ok(())

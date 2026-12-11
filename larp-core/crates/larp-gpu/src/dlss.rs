@@ -823,7 +823,19 @@ pub fn prepare() -> Result<String, String> {
     let (preset, source) = preset(&host);
     let (vendor_id, device_id, adapter) =
         host.adapter_info().unwrap_or((0, 0, "unknown".to_owned()));
-    tracing::info!(%adapter, vendor_id, device_id, preset = %preset_name(preset), source, "DLSS preset selected");
+    // The preset reads the DXGI adapter (vendor, device id, description),
+    // never NVAPI: the RTX 20/30 backend's architecture rewrite cannot
+    // change this choice.
+    tracing::info!(
+        %adapter,
+        vendor_id,
+        device_id,
+        preset = %preset_name(preset),
+        source,
+        model = model.as_deref().unwrap_or("none"),
+        sm86_mode = crate::dlssfg::sm86_mode(),
+        "DLSS preset selected"
+    );
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         capability: get_capability,

@@ -6,6 +6,7 @@ import type {
   CacheStats,
   CatalogFetchResult,
   CatalogMod,
+  DlssgSm86Status,
   GameEntry,
   GameModsSnapshot,
   HardwareInfo,
@@ -65,7 +66,9 @@ const realApi = {
   toggleMod: (gameId: string, modId: string, enabled: boolean) =>
     invoke<GameModsSnapshot>('toggle_mod', { gameId, modId, enabled }),
   getUpscalerStatus: () => invoke<UpscalerStatus>('get_upscaler_status'),
+  getDlssgSm86Status: () => invoke<DlssgSm86Status>('get_dlssg_sm86_status'),
   installNvidiaStreamline: () => invoke<string>('install_nvidia_streamline'),
+  installDlssgSm86: () => invoke<string>('install_dlssg_sm86'),
   installAmdFidelityFx: () => invoke<string>('install_amd_fidelityfx'),
   checkModPreflight: (gameId: string, action: ModPreflightAction) =>
     invoke<ModPreflight>('check_mod_preflight', { gameId, action }),
@@ -244,6 +247,8 @@ const browserApi: typeof realApi = {
     vramBytes: 16 * 1024 ** 3,
     gpuNames: ['Browser preview GPU'],
     gpuVendor: 'unknown',
+    driverVersion: null,
+    hagsEnabled: false,
     cpuName: 'Browser preview CPU',
     cpuCores: 6,
     cpuThreads: 12,
@@ -265,7 +270,9 @@ const browserApi: typeof realApi = {
   removeRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, runtimes: browserConfig.settings.runtimes.filter((r) => r.id !== runtimeId) } }),
   setActiveRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, activeRuntimeId: runtimeId } }),
   getUpscalerStatus: async () => ({ fsrReady: false, fsrDir: null, dlssReady: false, dlssDir: null, isNvidia: false }),
+  getDlssgSm86Status: async () => ({ available: false, reason: 'Detection requires the desktop app.', installedDir: null, driverVersion: null, hagsEnabled: false, notice: '' }),
   installNvidiaStreamline: async () => { throw new Error('Installing Streamline requires the Windows desktop app.'); },
+  installDlssgSm86: async () => { throw new Error('Installing DLSSG for SM86 requires the Windows desktop app.'); },
   installAmdFidelityFx: async () => { throw new Error('Installing AMD FidelityFX SDK requires the Windows desktop app.'); },
   checkModPreflight: async () => { throw new Error('Mod preflight requires the desktop app to read local game files.'); },
   getGameMods: async (gameId) => ({

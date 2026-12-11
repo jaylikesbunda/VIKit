@@ -7,6 +7,7 @@ mod agility;
 mod census;
 mod copyback;
 mod defaults;
+mod dlssg_sm86;
 mod heap_events;
 mod hook_sites;
 mod hooks;
