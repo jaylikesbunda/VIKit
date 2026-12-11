@@ -321,7 +321,13 @@ static OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec:
 /// 64 KiB block stripe locks serialize concurrent announcements to the same
 /// direct-mapped bytes without taking the global feed mutex.
 const BLOCK: usize = 1 << 16;
-static STRIPES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+
+/// One stripe lock, padded to its own cache line so neighbouring stripes do
+/// not false-share.
+#[repr(align(64))]
+struct Stripe(Mutex<()>);
+
+static STRIPES: [Stripe; 256] = [const { Stripe(Mutex::new(())) }; 256];
 
 #[repr(align(64))]
 struct AlignedAtomicU64(AtomicU64);
@@ -374,16 +380,31 @@ unsafe extern "system" {
     fn FlushProcessWriteBuffers();
 }
 
+/// Whether [`direct`] must issue its one fence after `pieces` copied pieces.
+/// Only the per-announcement fence mode needs it, and only when something was
+/// copied.
+fn direct_fence_due(pieces: usize, each: bool) -> bool {
+    each && pieces > 0
+}
+
+/// Drains this core's WC buffers so every store made so far is visible to the
+/// device before a consumer is told about it.
+#[inline]
+fn fence_written() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SFENCE flushes this core's WC fill buffers to PCIe/VRAM.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Records a deferred-fence write (`LARP_HEAPFEED_FENCE_EACH=0`). In the
+/// default mode [`direct`] fences once after all its pieces instead.
 #[inline]
 fn mark_rebar_written() {
     if fence_each() {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: SFENCE flushes this core's WC fill buffers to PCIe/VRAM.
-        unsafe {
-            std::arch::x86_64::_mm_sfence();
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        std::sync::atomic::fence(Ordering::SeqCst);
         return;
     }
     REBAR_LOCAL_DIRTY.set(true);
@@ -457,7 +478,7 @@ fn place(mapped: usize, start: usize, mut a: usize, b: usize) {
     while a < b {
         let block = (a - start) / BLOCK;
         let end = b.min(start + (block + 1) * BLOCK);
-        let _held = STRIPES[block % STRIPES.len()].lock().unwrap_or_else(|e| e.into_inner());
+        let _held = STRIPES[block % STRIPES.len()].0.lock().unwrap_or_else(|e| e.into_inner());
         take(a, (mapped + (a - start)) as *mut u8, end - a);
         a = end;
     }
@@ -469,14 +490,21 @@ fn direct(mapped: usize, start: usize, from: usize, to: usize, event: Event) {
         return;
     }
     let mut kept = 0;
+    let mut pieces = 0;
     {
         let own = OWN.read().unwrap_or_else(|e| e.into_inner());
         for (a, b) in outside(from, to, &own) {
             place(mapped, start, a, b);
             kept += b - a;
+            pieces += 1;
             count(2 * event as usize, 1);
             count(2 * event as usize + 1, (b - a) as u64);
         }
+    }
+    // One fence after every piece is copied, before the caller announces the
+    // range. No stripe lock is held here.
+    if direct_fence_due(pieces, fence_each()) {
+        fence_written();
     }
     if kept < to - from {
         count(REFUSED, 1);
@@ -2197,5 +2225,26 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, queue: usize, submitte
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stripes_are_cache_line_padded() {
+        assert_eq!(std::mem::align_of::<Stripe>(), 64);
+        assert_eq!(std::mem::size_of::<Stripe>() % 64, 0);
+        assert_eq!(STRIPES.len(), 256);
+    }
+
+    #[test]
+    fn direct_fences_once_per_call_and_only_when_copied() {
+        assert!(!direct_fence_due(0, true));
+        assert!(direct_fence_due(1, true));
+        assert!(direct_fence_due(7, true));
+        assert!(!direct_fence_due(1, false));
+        assert!(!direct_fence_due(7, false));
     }
 }
