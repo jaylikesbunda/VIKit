@@ -549,16 +549,76 @@ fn wake(lane: &Lane) {
     }
 }
 
+/// Times a title thread found its lane's ring full, and the microseconds it
+/// then waited, since the last line.
+static FULL_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static FULL_US: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_LANE_FULL_WAIT=spin`: a thread that finds the ring full yields in a
+/// loop, as before (for an A/B run). Read once.
+fn full_spin_only() -> bool {
+    static SPIN: OnceLock<bool> = OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let spin = std::env::var("LARP_LANE_FULL_WAIT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("spin"));
+        if spin {
+            tracing::warn!("LARP_LANE_FULL_WAIT=spin: a title thread with a full ring yields in a loop until a slot is free");
+        }
+        spin
+    })
+}
+
+/// Slots a waiting thread wants free before it goes on (a thread that goes
+/// on at one slot is back here at its next call).
+const ROOM: usize = SLOTS / 64;
+
+/// Looks of a thread that found the ring full before it yields, and yields before it sleeps.
+const FULL_LOOKS: u32 = 200;
+const FULL_YIELDS: u32 = 4;
+
 #[cold]
 fn full(lane: &Lane, tail: usize) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         tracing::warn!("lanes: a title thread is {SLOTS} calls ahead of its lane and waits (said once)");
     }
-    while tail.wrapping_sub(lane.head.0.load(Ordering::Acquire)) >= SLOTS {
+    let began = std::time::Instant::now();
+    FULL_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    let held = || tail.wrapping_sub(lane.head.0.load(Ordering::Acquire));
+    if full_spin_only() {
+        while held() >= SLOTS {
+            maybe_wake(lane);
+            std::thread::yield_now();
+        }
+    } else {
+        // The lane's thread is what this waits for: it runs at the lift's
+        // priority while we do (never lowered), it is woken if it sleeps,
+        // we look a little, give up the core a few times, then sleep on
+        // the head's address (the lane's thread does not wake it: the
+        // timeout is the wake, 1 ms, and a changed head ends the wait at once).
+        let _lifted = lift().map(|to| {
+            lane.lift(to, true);
+            Lifted(lane, to)
+        });
         maybe_wake(lane);
-        std::thread::yield_now();
+        let mut looks = 0u32;
+        while held() >= SLOTS - ROOM {
+            if looks < FULL_LOOKS {
+                looks += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            maybe_wake(lane);
+            if looks < FULL_LOOKS + FULL_YIELDS {
+                looks += 1;
+                std::thread::yield_now();
+                continue;
+            }
+            let seen = lane.head.0.load(Ordering::Acquire);
+            // SAFETY: sleeps while the eight bytes of the head are `seen`, at most 1 ms.
+            let _ = unsafe { WaitOnAddress(lane.head.0.as_ptr().cast(), (&raw const seen).cast(), 8, Some(1)) };
+        }
     }
+    FULL_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Who waits for a list's calls ([`settle`]), for the report ([`line`]).
@@ -1058,6 +1118,25 @@ mod tests {
             lane.lift(2, false);
             assert_eq!(now(), made, "put back to {made}");
         }
+    }
+
+    #[test]
+    fn a_producer_that_fills_the_ring_of_a_slow_lane_waits_and_finishes() {
+        let side = Side::default();
+        let list = 0xB000 as This;
+        let entries = FULL_ENTRIES.load(Ordering::Relaxed);
+        let before = std::time::Instant::now();
+        // Each call takes about 2 us: the ring (SLOTS calls) takes the lane over 60 ms to
+        // empty, the producer queues it in a few ms and finds it full.
+        let n = SLOTS as u64 + SLOTS as u64 / 2;
+        for _ in 0..n {
+            queue(&side, Run::Plain, burn as *const (), list, [2000, 0, 0, 0, 0, 0, 0]);
+        }
+        settle(&side, Why::Submit);
+        assert_eq!(side.ran.0.load(Ordering::Acquire), n);
+        assert!(before.elapsed().as_millis() < 20_000);
+        assert!(FULL_ENTRIES.load(Ordering::Relaxed) > entries, "the producer found the ring full and counted it");
+        assert!(FULL_US.load(Ordering::Relaxed) > 0);
     }
 
     #[test]
