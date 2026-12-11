@@ -106,13 +106,18 @@ pub(crate) fn parse_line(line: &str) -> Option<[u64; 5]> {
 }
 
 fn at_exit() {
-    let line = format_line(
-        MADE.load(Relaxed),
-        COMPILED.load(Relaxed),
-        FROM_BLOB.load(Relaxed),
-        WAIT_US.load(Relaxed) / 1000,
-        DROPPED.load(Relaxed),
-    );
+    let line = if !super::warm::tracks_play() {
+        // No phases without the later makes' thread: nothing was counted.
+        "pipelines      in play: not tracked (LARP_WARM is not used)".to_owned()
+    } else {
+        format_line(
+            MADE.load(Relaxed),
+            COMPILED.load(Relaxed),
+            FROM_BLOB.load(Relaxed),
+            WAIT_US.load(Relaxed) / 1000,
+            DROPPED.load(Relaxed),
+        )
+    };
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();

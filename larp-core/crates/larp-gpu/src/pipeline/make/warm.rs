@@ -210,6 +210,12 @@ pub(in crate::pipeline) fn in_play() -> bool {
     phase() == Phase::Play
 }
 
+/// Whether the phases are tracked at all: only `LARP_WARM=used` runs the
+/// thread that samples the world.
+pub(in crate::pipeline) fn tracks_play() -> bool {
+    mode() == Mode::Used
+}
+
 fn phase() -> Phase {
     if super::HOLD.load(Relaxed) {
         Phase::Start
