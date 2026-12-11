@@ -284,14 +284,24 @@ pub(crate) fn count_scope(i: usize, n: u64) {
 /// makes. A drain (one global barrier) is the unit; a call that keeps several
 /// entries counts each. Every count is one relaxed atomic add on a path that
 /// records a barrier anyway (no branch and no switch of its own).
-static GLOBAL_CAUSES: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static GLOBAL_CAUSES: [std::sync::atomic::AtomicU64; 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 pub(crate) const GC_TITLE_SYNC: usize = 0;
 pub(crate) const GC_BUFFER_ENTRY: usize = 1;
 pub(crate) const GC_DEPTH_TWIN: usize = 2;
 pub(crate) const GC_ALIAS_COPY: usize = 3;
 pub(crate) const GC_CLAMP: usize = 4;
+/// What is left: the diagnostics dump's wait (a build with `diagnostics`).
 pub(crate) const GC_OTHER: usize = 5;
+/// The copy-owned waits (`Wait::CopyBefore`, `CopyBetween`, `CopyAfter`) of
+/// `crate::list`'s copies of memory the GPU owns.
+pub(crate) const GC_COPY_BEFORE: usize = 6;
+pub(crate) const GC_COPY_BETWEEN: usize = 7;
+pub(crate) const GC_COPY_AFTER: usize = 8;
+/// The FULL globals of the alias pool's work (`record_layer`, `crate::poolheap::bytes`).
+pub(crate) const GC_POOL_LAYER: usize = 9;
+/// A title barrier call whose groups the layer cannot read: kept as a full barrier.
+pub(crate) const GC_UNREAD_GROUP: usize = 10;
 
 #[inline]
 fn count_global(cause: usize) {
@@ -340,12 +350,18 @@ pub(crate) fn periodic_scope() {
     );
     let c = |i: usize| GLOBAL_CAUSES[i].load(Relaxed);
     tracing::info!(
-        "barriers: global causes: title sync {}, buffer entry {}, depth twin {}, alias copy {}, clamp {}, other {}",
+        "barriers: global causes: title sync {}, buffer entry {}, depth twin {}, alias copy {}, clamp {}, copy before {}, copy between {}, \
+         copy after {}, pool layer {}, unread group {}, other {}",
         c(GC_TITLE_SYNC),
         c(GC_BUFFER_ENTRY),
         c(GC_DEPTH_TWIN),
         c(GC_ALIAS_COPY),
         c(GC_CLAMP),
+        c(GC_COPY_BEFORE),
+        c(GC_COPY_BETWEEN),
+        c(GC_COPY_AFTER),
+        c(GC_POOL_LAYER),
+        c(GC_UNREAD_GROUP),
         c(GC_OTHER),
     );
 }
@@ -862,7 +878,7 @@ pub(crate) fn record_layer(list: &ID3D12GraphicsCommandList, globals: &[Global],
     if globals.is_empty() && textures.is_empty() {
         return;
     }
-    count_globals(GC_OTHER, globals.len());
+    count_globals(GC_POOL_LAYER, globals.len());
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, globals, textures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
@@ -1281,7 +1297,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         #[cfg(feature = "diagnostics")]
         stats::add(stats::UNKNOWN_GROUPS, 1);
         read.keep(FULL);
-                count_global(GC_OTHER);
+        count_global(GC_UNREAD_GROUP);
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
@@ -1298,7 +1314,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::UNKNOWN_GROUPS, 1);
                 read.keep(FULL);
-                count_global(GC_OTHER);
+                count_global(GC_UNREAD_GROUP);
                 continue;
             }
             match group.kind {
@@ -1382,7 +1398,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::UNKNOWN_GROUPS, 1);
                     read.keep(FULL);
-                count_global(GC_OTHER);
+                    count_global(GC_UNREAD_GROUP);
                 }
             }
         }
@@ -1732,7 +1748,11 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     match wait {
         Wait::AliasCopy => count_global(GC_ALIAS_COPY),
         Wait::ClampAfter => count_global(GC_CLAMP),
-        _ => count_global(GC_OTHER),
+        Wait::CopyBefore => count_global(GC_COPY_BEFORE),
+        Wait::CopyBetween => count_global(GC_COPY_BETWEEN),
+        Wait::CopyAfter => count_global(GC_COPY_AFTER),
+        #[cfg(feature = "diagnostics")]
+        Wait::Dump => count_global(GC_OTHER),
     }
     #[cfg(feature = "diagnostics")]
     {
