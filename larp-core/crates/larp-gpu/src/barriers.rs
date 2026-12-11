@@ -254,7 +254,7 @@ fn lazy_setting(value: Option<&str>) -> bool {
 
 /// Counters of what the narrowing and the deferral did, reported with the
 /// depth twins' line ([`periodic_scope`]).
-pub(crate) static SCOPE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) static SCOPE: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 pub(crate) const SC_NARROWED: usize = 0;
 pub(crate) const SC_LAZY_HELD: usize = 1;
 pub(crate) const SC_FLUSH_OVERLAP: usize = 2;
@@ -272,6 +272,12 @@ pub(crate) const SC_DIRTY_BOTH: usize = 10;
 /// Buffer barriers a compute-only UAV narrowing would have taken, but a
 /// graphics pipeline that stores to buffers exists.
 pub(crate) const SC_UAV_LATCHED: usize = 11;
+/// `LARP_UAV_LIST_SCOPE`: buffer barriers narrowed to compute by the list's own
+/// state (a graphics pipeline that stores to buffers exists, but this list
+/// recorded none since the barrier that ordered the buffer), and the ones
+/// that stayed full by reason ([`Fallback`]).
+pub(crate) const SC_UAV_LIST_NARROWED: usize = 12;
+pub(crate) const SC_UAV_LIST_FALLBACK: usize = 13;
 
 pub(crate) fn count_scope(i: usize, n: u64) {
     if n != 0 {
@@ -334,7 +340,8 @@ pub(crate) fn periodic_scope() {
     let v = |i: usize| SCOPE[i].load(Relaxed);
     tracing::info!(
         "barriers: narrowed {}, uav narrowed {}, lazy held {}, lazy flushed-overlap {}, lazy flushed-other {}, calls saved {}, \
-         srv copy omitted {}, twin globals omitted {}, clamp own {}, dirty one stage {}, dirty both {}, uav latched {}",
+         srv copy omitted {}, twin globals omitted {}, clamp own {}, dirty one stage {}, dirty both {}, uav latched {}, \
+         uav list narrowed {}, uav list full: first {}, graphics store {}, unknown stage {}, after scope {}, table full {}",
         v(SC_NARROWED),
         v(SC_UAV_NARROWED),
         v(SC_LAZY_HELD),
@@ -347,6 +354,12 @@ pub(crate) fn periodic_scope() {
         v(SC_DIRTY_ONE),
         v(SC_DIRTY_BOTH),
         v(SC_UAV_LATCHED),
+        v(SC_UAV_LIST_NARROWED),
+        v(SC_UAV_LIST_FALLBACK),
+        v(SC_UAV_LIST_FALLBACK + 1),
+        v(SC_UAV_LIST_FALLBACK + 2),
+        v(SC_UAV_LIST_FALLBACK + 3),
+        v(SC_UAV_LIST_FALLBACK + 4),
     );
     let c = |i: usize| GLOBAL_CAUSES[i].load(Relaxed);
     tracing::info!(
@@ -533,6 +546,214 @@ fn narrow_compute_uav(guard: bool, buffers: &mut [Buffer]) -> u64 {
             let s = narrow_before_sync(b.sync[0], b.access[0], STAGE_COMPUTE);
             n += u64::from(s != b.sync[0]);
             b.sync[0] = s;
+        }
+    }
+    n
+}
+
+/// `LARP_UAV_LIST_SCOPE=1|on` (default off): with a graphics pipeline that
+/// stores to buffers in the process (which leaves [`narrow_compute_uav`]
+/// inert for good), a buffer barrier of compute-written memory is still
+/// narrowed to compute where the list itself shows it safe ([`UavScope`]).
+pub(crate) fn uav_list_scope_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lazy_setting(std::env::var("LARP_UAV_LIST_SCOPE").ok().as_deref()))
+}
+
+const SYNC_SPLIT: u32 = 0x8000_0000;
+/// The shading stages a store to buffer memory can come from.
+const SHADING_STAGES: u32 = SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+
+/// Why a barrier [`UavScope`] looked at stayed full (the index from
+/// `SC_UAV_LIST_FALLBACK`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fallback {
+    /// No barrier of the list has ordered this buffer yet: writes of earlier
+    /// lists are unknown (list start, a cut, a reset).
+    First = 0,
+    /// A graphics pipeline that stores to buffers was bound after the barrier
+    /// that ordered the buffer.
+    GraphicsStore = 1,
+    /// Shading work of no known stage (a vendor pass, a build, a trace) was
+    /// recorded after it.
+    UnknownStage = 2,
+    /// The barrier's readers (sync or access after) are not all ones the
+    /// earlier barrier ordered the writes before.
+    AfterScope = 3,
+    /// More buffers than the table holds.
+    TableFull = 4,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UavDecision {
+    Narrow,
+    Full(Fallback),
+}
+
+/// One thing a barrier ordered writes before: the sync scope and the accesses
+/// that follow it (sets of bits; `u32::MAX` is every one).
+type After = (u32, u32);
+
+const MOST_ENTRIES: usize = 48;
+const PAIRS: usize = 2;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    /// The host buffer; 0 for a global barrier (every buffer).
+    resource: usize,
+    /// [`UavScope::epoch`] when it was recorded.
+    epoch: u32,
+    pairs: [After; PAIRS],
+    next: u8,
+}
+
+/// What one host list knows of the stages that wrote buffers before its
+/// barriers, to narrow a UAV buffer barrier's SyncBefore to compute without
+/// the process-wide latch ([`any_gfx_buffer_store_pso`]).
+///
+/// A barrier's buffer is `X`. Its writes by earlier lists are not known, so
+/// the first barrier of the list that orders `X` stays as the title made it
+/// (and one that names every shading stage before it, UAV access, orders all
+/// writes of `X` made before it, by any stage, before the commands its sync
+/// after and access after name). A later barrier on `X` drops the graphics
+/// stages only while (a) no graphics pipeline that stores to buffers was
+/// bound and no work of no known stage was recorded since that earlier
+/// barrier (`epoch`), and (b) its sync after and access after are within
+/// what the earlier barrier ordered. Then every write the barrier must cover
+/// is either compute (kept) or was ordered before the barrier's readers
+/// already. Bundles do not exist for the layer (nothing is recorded behind a
+/// list's back); anything a list cannot say (cut, reset, reopened) starts it
+/// empty, which is the full barrier.
+#[derive(Default)]
+pub(crate) struct UavScope {
+    epoch: u32,
+    cause: Option<Fallback>,
+    entries: Vec<Entry>,
+}
+
+/// A sync after as the set it names (`u32::MAX` for ALL); `None` for a split
+/// barrier's, which is never narrowed against.
+fn after_sync(sync: u32) -> Option<u32> {
+    if sync & SYNC_SPLIT != 0 || sync == SYNC_NONE {
+        None
+    } else if sync & SYNC_ALL != 0 {
+        Some(u32::MAX)
+    } else {
+        Some(sync_expand(sync))
+    }
+}
+
+fn after_access(access: u32) -> u32 {
+    if access == ACCESS_COMMON {
+        u32::MAX
+    } else if access == ACCESS_NO_ACCESS {
+        0
+    } else {
+        access
+    }
+}
+
+impl UavScope {
+    /// The list opens, resets, is reopened or cut.
+    pub(crate) fn reset(&mut self) {
+        self.epoch = 0;
+        self.cause = None;
+        self.entries.clear();
+    }
+
+    /// A graphics pipeline that stores to buffers was bound.
+    pub(crate) fn graphics_store(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cause = Some(Fallback::GraphicsStore);
+    }
+
+    /// Shading work of no known stage was recorded.
+    pub(crate) fn unknown_stage(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cause = Some(Fallback::UnknownStage);
+    }
+
+    /// Whether the SyncBefore of a UAV buffer barrier on `resource` with sync
+    /// after `sync_after` and access after `access_after` may drop the
+    /// graphics stages.
+    pub(crate) fn decide(&self, resource: usize, sync_after: u32, access_after: u32) -> UavDecision {
+        let Some(want_sync) = after_sync(sync_after) else {
+            return UavDecision::Full(Fallback::AfterScope);
+        };
+        let want_access = after_access(access_after);
+        let mut seen = None;
+        for e in self.entries.iter().filter(|e| e.resource == resource || e.resource == 0) {
+            if e.epoch != self.epoch {
+                seen.get_or_insert(self.cause.unwrap_or(Fallback::GraphicsStore));
+                continue;
+            }
+            if e.pairs.iter().any(|&(s, a)| want_sync & !s == 0 && want_access & !a == 0) {
+                return UavDecision::Narrow;
+            }
+            seen = Some(Fallback::AfterScope);
+        }
+        UavDecision::Full(seen.unwrap_or(Fallback::First))
+    }
+
+    /// A barrier with `sync` and `access` (before, after) on `resource` (0:
+    /// a global barrier) was recorded as given. Only one whose sync before
+    /// names every shading stage and whose access before flushes UAV writes
+    /// orders what is before it.
+    pub(crate) fn recorded(&mut self, resource: usize, sync: [u32; 2], access: [u32; 2]) {
+        if sync[0] & SYNC_SPLIT != 0 || sync[0] == SYNC_NONE {
+            return;
+        }
+        let before = if sync[0] & SYNC_ALL != 0 { u32::MAX } else { sync_expand(sync[0]) };
+        if before & SHADING_STAGES != SHADING_STAGES {
+            return;
+        }
+        if access[0] != ACCESS_COMMON && access[0] & ACCESS_UNORDERED_ACCESS == 0 {
+            return;
+        }
+        let Some(s) = after_sync(sync[1]) else { return };
+        let pair = (s, after_access(access[1]));
+        if let Some(e) = self.entries.iter_mut().find(|e| e.resource == resource) {
+            if e.epoch == self.epoch {
+                if !e.pairs.contains(&pair) {
+                    e.pairs[usize::from(e.next) % PAIRS] = pair;
+                    e.next = e.next.wrapping_add(1);
+                }
+            } else {
+                *e = Entry { resource, epoch: self.epoch, pairs: [pair; PAIRS], next: 1 };
+            }
+        } else if self.entries.len() < MOST_ENTRIES {
+            self.entries.push(Entry { resource, epoch: self.epoch, pairs: [pair; PAIRS], next: 1 });
+        }
+    }
+
+    /// Whether `resource` has no room in the table.
+    fn full_for(&self, resource: usize) -> bool {
+        self.entries.len() >= MOST_ENTRIES && !self.entries.iter().any(|e| e.resource == resource)
+    }
+}
+
+/// [`narrow_compute_uav`] with the list's own state in place of the latch
+/// (`LARP_UAV_LIST_SCOPE`): counts what narrowed and what stayed full, by
+/// reason. Returns how many changed.
+fn narrow_uav_by_list(scope: &UavScope, buffers: &mut [Buffer]) -> u64 {
+    let mut n = 0;
+    for b in buffers.iter_mut().filter(|b| !rtas_access(b.access)) {
+        if b.access[0] != ACCESS_UNORDERED_ACCESS || b.sync[0] & SYNC_ALL != 0 {
+            continue;
+        }
+        match scope.decide(b.resource(), b.sync[1], b.access[1]) {
+            UavDecision::Narrow => {
+                let s = narrow_before_sync(b.sync[0], b.access[0], STAGE_COMPUTE);
+                if s != b.sync[0] {
+                    n += 1;
+                    b.sync[0] = s;
+                    count_scope(SC_UAV_LIST_NARROWED, 1);
+                }
+            }
+            UavDecision::Full(why) => {
+                let why = if why == Fallback::First && scope.full_for(b.resource()) { Fallback::TableFull } else { why };
+                count_scope(SC_UAV_LIST_FALLBACK + why as usize, 1);
+            }
         }
     }
     n
@@ -1843,10 +2064,27 @@ fn record_for_list(list: &HostList, globals: &mut [Global], buffers: &mut [Buffe
             buffers.iter().filter(|b| b.access[0] == ACCESS_UNORDERED_ACCESS && b.sync[0] & SYNC_ALL == 0).count() as u64,
         );
     }
-    let u = narrow_compute_uav(latched, buffers);
+    let mut u = narrow_compute_uav(latched, buffers);
+    let scoped = uav_list_scope_on();
+    if scoped {
+        if latched {
+            u += list.with_uav_scope(|scope| narrow_uav_by_list(scope, buffers));
+        }
+        // (Not-latched barriers narrowed above need nothing of the list.)
+    }
     count_scope(SC_NARROWED, n);
     count_scope(SC_UAV_NARROWED, u);
     record_with_buffers(&list.list7, globals, buffers, textures);
+    if scoped {
+        list.with_uav_scope(|scope| {
+            for g in globals.iter() {
+                scope.recorded(0, g.sync, g.access);
+            }
+            for b in buffers.iter() {
+                scope.recorded(b.resource(), b.sync, b.access);
+            }
+        });
+    }
     let drained = drained_stages(globals);
     if drained != 0 {
         list.clear_drained_stages(drained);
@@ -2661,6 +2899,101 @@ mod tests {
             let mut b = [all_shading_buffer()];
             assert_eq!(narrow_for_stages(dirty, &mut [], &mut b), 0);
         }
+    }
+
+    fn uav_buffer(id: usize, after_sync: u32, after_access: u32) -> Buffer {
+        Buffer::test(id, [SYNC_ALL_SHADING, after_sync], [ACCESS_UNORDERED_ACCESS, after_access])
+    }
+
+    /// Records `b` into `scope` as the list would: narrowed by the scope, then noted as recorded.
+    fn list_barrier(scope: &mut UavScope, b: Buffer) -> Buffer {
+        let mut bufs = [b];
+        narrow_uav_by_list(scope, &mut bufs);
+        scope.recorded(bufs[0].resource(), bufs[0].sync, bufs[0].access);
+        bufs[0]
+    }
+
+    const COMPUTE_SCOPE: u32 = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+
+    #[test]
+    fn uav_list_scope_compute_only_list_narrows_after_its_first_barrier() {
+        let mut scope = UavScope::default();
+        // The first barrier of the buffer stays as the title made it: earlier lists' writes are unknown.
+        let first = list_barrier(&mut scope, uav_buffer(1, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(first.sync[0], SYNC_ALL_SHADING);
+        assert_eq!(scope.decide(2, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::First));
+        // Dispatches only since: the next barrier on it is compute.
+        let second = list_barrier(&mut scope, uav_buffer(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(second.sync[0], COMPUTE_SCOPE);
+        assert_eq!(second.sync[1], SYNC_COMPUTE_SHADING);
+        // Another buffer's first barrier is full again.
+        assert_eq!(list_barrier(&mut scope, uav_buffer(2, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE)).sync[0], SYNC_ALL_SHADING);
+    }
+
+    #[test]
+    fn uav_list_scope_graphics_store_keeps_the_graphics_stages_until_the_buffer_is_ordered_again() {
+        let mut scope = UavScope::default();
+        list_barrier(&mut scope, uav_buffer(1, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        scope.graphics_store();
+        let b = list_barrier(&mut scope, uav_buffer(1, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(b.sync[0], SYNC_ALL_SHADING);
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Narrow);
+        // The full barrier ordered the store's writes: the next one is compute.
+        assert_eq!(list_barrier(&mut scope, uav_buffer(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE)).sync[0], COMPUTE_SCOPE);
+        // A store after a barrier on another buffer leaves that one stale too.
+        list_barrier(&mut scope, uav_buffer(2, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        scope.graphics_store();
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::GraphicsStore));
+        assert_eq!(scope.decide(2, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::GraphicsStore));
+        // The graphics stages are in the barrier recorded for it.
+        let g = list_barrier(&mut scope, uav_buffer(2, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert!(g.sync[0] & SYNC_VERTEX_SHADING == 0 && g.sync[0] == SYNC_ALL_SHADING);
+    }
+
+    #[test]
+    fn uav_list_scope_unknown_state_is_full() {
+        let mut scope = UavScope::default();
+        list_barrier(&mut scope, uav_buffer(1, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        // Work of no known stage.
+        scope.unknown_stage();
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::UnknownStage));
+        // A reader the earlier barrier did not order the writes before.
+        let mut scope = UavScope::default();
+        list_barrier(&mut scope, uav_buffer(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Narrow);
+        assert_eq!(scope.decide(1, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::AfterScope));
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS), UavDecision::Full(Fallback::AfterScope));
+        assert_eq!(scope.decide(1, SYNC_COPY, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::AfterScope));
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING | SYNC_SPLIT, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::AfterScope));
+        // A barrier that does not name every shading stage before, or does not flush UAV writes, orders nothing.
+        let mut scope = UavScope::default();
+        scope.recorded(1, [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        scope.recorded(2, [SYNC_ALL, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON]);
+        assert_eq!(scope.decide(1, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::First));
+        assert_eq!(scope.decide(2, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::First));
+        // Only compute-written, plain UAV barriers are touched: a mixed access stays.
+        let mut mixed = [Buffer::test(3, [SYNC_ALL_SHADING; 2], [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE])];
+        assert_eq!(narrow_uav_by_list(&scope, &mut mixed), 0);
+    }
+
+    #[test]
+    fn uav_list_scope_a_global_orders_every_buffer_and_a_reset_forgets_all() {
+        let mut scope = UavScope::default();
+        scope.recorded(0, [SYNC_ALL; 2], [ACCESS_COMMON; 2]);
+        assert_eq!(scope.decide(7, SYNC_ALL, ACCESS_COMMON), UavDecision::Narrow);
+        assert_eq!(scope.decide(7, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Narrow);
+        scope.graphics_store();
+        assert_eq!(scope.decide(7, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::GraphicsStore));
+        scope.recorded(0, [SYNC_ALL; 2], [ACCESS_COMMON; 2]);
+        assert_eq!(scope.decide(7, SYNC_ALL, ACCESS_COMMON), UavDecision::Narrow);
+        scope.reset();
+        assert_eq!(scope.decide(7, SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), UavDecision::Full(Fallback::First));
+        // The table is bounded: a buffer past it is full.
+        for id in 1..=MOST_ENTRIES + 1 {
+            list_barrier(&mut scope, uav_buffer(id, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        }
+        assert!(scope.full_for(MOST_ENTRIES + 1));
+        assert!(!scope.full_for(1));
     }
 
     #[test]

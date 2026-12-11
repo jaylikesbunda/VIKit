@@ -620,7 +620,6 @@ pub(crate) struct HostPipeline {
     /// Some shader of a graphics or mesh pipeline can store to buffer memory
     /// (`barriers::note_gfx_buffer_store_pso` is called when it is made; always
     /// false for compute).
-    #[allow(dead_code)]
     pub(crate) has_buffer_stores: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.

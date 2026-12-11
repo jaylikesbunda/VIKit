@@ -1969,6 +1969,10 @@ pub(crate) struct HostList {
     /// `STAGE_*`): ALL when the list opens, resets or is reopened, so the first
     /// barrier of any host list orders all earlier work.
     dirty_stages: std::sync::atomic::AtomicU8,
+    /// What the list shows of the stages that wrote buffers before its UAV
+    /// barriers (`LARP_UAV_LIST_SCOPE`, `crate::barriers::UavScope`); empty
+    /// when the list opens, resets or is reopened.
+    uav_scope: Mutex<crate::barriers::UavScope>,
     /// Title buffer barriers held past compute dispatches (`crate::barrierhold`).
     held: Mutex<crate::barrierhold::Held>,
     has_held: std::sync::atomic::AtomicBool,
@@ -6613,6 +6617,7 @@ impl Host {
                 away: Mutex::default(),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 dirty_stages: std::sync::atomic::AtomicU8::new(crate::barriers::STAGE_ALL),
+                uav_scope: Mutex::default(),
                 held: Mutex::new(Default::default()),
                 has_held: std::sync::atomic::AtomicBool::new(false),
                 title: false,
@@ -10798,6 +10803,7 @@ impl HostList {
     /// it held before.
     pub(crate) fn open(&self) {
         self.dirty_stages.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
+        self.uav_scope.lock().unwrap_or_else(|e| e.into_inner()).reset();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -10962,6 +10968,7 @@ impl HostList {
         *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.has_held.store(false, Ordering::Relaxed);
         self.dirty_stages.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
+        self.uav_scope.lock().unwrap_or_else(|e| e.into_inner()).reset();
         let twins = std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner()));
         drop_list_objects(ListDrops { deferred: retired, named, entries, away, twins });
         self.pass_state.store(false, Ordering::Relaxed);
@@ -11454,6 +11461,23 @@ impl HostList {
     #[inline]
     pub(crate) fn note_stage(&self, stage: u8) {
         self.dirty_stages.fetch_or(stage, Ordering::Relaxed);
+        // (Only work of no known stage notes both: a draw or a dispatch notes its own.)
+        if stage == crate::barriers::STAGE_ALL && crate::barriers::uav_list_scope_on() {
+            self.uav_scope.lock().unwrap_or_else(|e| e.into_inner()).unknown_stage();
+        }
+    }
+
+    /// A graphics or mesh pipeline whose shaders can store to buffers was bound
+    /// (`crate::barriers::UavScope`).
+    #[inline]
+    pub(crate) fn note_graphics_store(&self) {
+        if crate::barriers::uav_list_scope_on() {
+            self.uav_scope.lock().unwrap_or_else(|e| e.into_inner()).graphics_store();
+        }
+    }
+
+    pub(crate) fn with_uav_scope<R>(&self, f: impl FnOnce(&mut crate::barriers::UavScope) -> R) -> R {
+        f(&mut self.uav_scope.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     #[inline]

@@ -4283,6 +4283,9 @@ impl State {
         // Every draw, mesh dispatch, dispatch and indirect execution binds first:
         // the stage it runs is noted for the list's barriers (`HostList::dirty_stages`).
         list.note_stage(crate::barriers::bind_stage(compute));
+        if !compute && p.has_buffer_stores {
+            list.note_graphics_store();
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
