@@ -860,6 +860,7 @@ impl ProcessManager {
                 record.needs_dlssg_sm86_download = false;
                 record.snapshot.status = JobStatus::Running;
                 record.snapshot.phase = "Downloading DLSSG for SM86…".into();
+                record.push_log(crate::dlssg_sm86_setup::notice_text().into());
                 record.push_log(
                     "DLSS FG (RTX 20/30) enabled: downloading and verifying the official DLSSG for SM86 0.4.3-bugfix2 package..."
                         .into(),

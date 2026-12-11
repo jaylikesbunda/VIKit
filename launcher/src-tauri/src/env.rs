@@ -760,6 +760,8 @@ fn build_larp_environment(
         .unwrap_or(settings.frame_gen_mode)
     {
         FrameGenMode::Off if legacy_fg => FrameGenMode::Dlss,
+        // A stale per-game choice on an RTX 40/50 card stays on the native path.
+        FrameGenMode::DlssSm86 if hardware.supports_dlss_frame_generation() => FrameGenMode::Dlss,
         other => other,
     };
     let preset = if dlss_mode == DlssMode::Off && upscaler != UpscalerBackend::Off {
