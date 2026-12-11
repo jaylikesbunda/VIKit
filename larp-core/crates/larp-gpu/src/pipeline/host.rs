@@ -617,6 +617,11 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// Some shader of a graphics or mesh pipeline can store to buffer memory
+    /// (`barriers::note_gfx_buffer_store_pso` is called when it is made; always
+    /// false for compute).
+    #[allow(dead_code)]
+    pub(crate) has_buffer_stores: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -631,6 +636,17 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
         tracing::warn!(?shaders, "host pipeline: none for this pipeline, {reason}");
     }
     None
+}
+
+/// Whether a stage of a graphics or mesh pipeline can store to buffers; if
+/// so the process-wide latch the narrowing of compute UAV barriers reads is
+/// set now, before the pipeline can be bound by any list.
+fn gfx_buffer_stores(stages: &[Stage]) -> bool {
+    let stores = stages.iter().any(|s| s.translated().stores);
+    if stores {
+        crate::barriers::note_gfx_buffer_store_pso();
+    }
+    stores
 }
 
 fn root_key(root: &[u8], places: &[u8]) -> Vec<u8> {
@@ -1059,6 +1075,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 depth_bias: None,
+                has_buffer_stores: false,
                 _shared_shadow: None,
                 compute: true,
                 mesh: false,
@@ -1132,8 +1149,10 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let has_buffer_stores = gfx_buffer_stores(&bound);
             return Some(HostPipeline {
                 depth_bias,
+                has_buffer_stores,
                 _shared_shadow: shared,
                 compute: false,
                 mesh: true,
@@ -1267,8 +1286,10 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let has_buffer_stores = gfx_buffer_stores(&bound);
         Some(HostPipeline {
             depth_bias,
+            has_buffer_stores,
             _shared_shadow: shared,
             compute: false,
             mesh: false,

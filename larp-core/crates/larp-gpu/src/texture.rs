@@ -166,6 +166,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && !written {
         return true;
     }
+    // The source is marked first, so every SRV barrier recorded from here on
+    // carries the copy scope; those recorded before did not, in this list or
+    // another, so the list's first alias copy orders itself
+    // (`crate::barriers::record_alias_copy_before`: SYNC_ALL / any access
+    // before, the copy after, enough for the copy to read what every earlier
+    // command of the queue wrote, whichever barriers the title recorded).
+    if let Some((copy, _)) = crate::resource::host_side(source) {
+        copy.mark_alias_source();
+    }
+    // Once per list and source texture: a barrier of the list for another
+    // source, recorded after the list's first copy, is as narrow as any.
+    if list.first_use((source as usize) ^ (usize::MAX / 3)) {
+        crate::barriers::record_alias_copy_before(list);
+    }
     crate::list::uses(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.

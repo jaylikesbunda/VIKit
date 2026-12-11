@@ -1157,6 +1157,11 @@ pub(crate) struct HostTexture {
     /// A view in one of [`HostTexture::casts`] was made of it
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
+    /// A copy of the alias path (`crate::texture::alias`) read it: set for good
+    /// at the first one. SRV barriers recorded from then on carry the copy
+    /// scope (`crate::barriers::srv_copy_scope`); the first copy of each list
+    /// orders itself (`crate::barriers::record_alias_copy_before`).
+    alias_source: std::sync::atomic::AtomicBool,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -2038,6 +2043,7 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            alias_source: std::sync::atomic::AtomicBool::new(false),
             rest: None,
         }
     }
@@ -2118,6 +2124,16 @@ impl HostTexture {
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
+    }
+
+    /// Marks it a source of alias copies (for good).
+    pub(crate) fn mark_alias_source(&self) {
+        self.alias_source.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether an alias copy has read it (`HostTexture::alias_source`).
+    pub(crate) fn is_alias_source(&self) -> bool {
+        self.alias_source.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The formats outside its family it was made castable to

@@ -173,14 +173,24 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_as(this, true, f);
+    with_state_as(this, true, true, f);
+}
+
+/// [`with_state`] for a compute dispatch: the barriers the list holds
+/// (`crate::barrierhold`) are not recorded first; the dispatch records them
+/// itself where it touches them (`crate::draw::State::dispatch`).
+pub(crate) fn with_state_lazy(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_as(this, true, false, f);
 }
 
 /// [`with_state`]; `settle`: a state a submission detached is cleared first
 /// ([`crate::draw::State::settle_detached`]). The list's reset passes false:
 /// it clears the state itself, once.
-fn with_state_as(this: This, settle: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(mut list) = host_list(this) else { return };
+fn with_state_as(this: This, settle: bool, flush: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let Some(mut list) = host_list_raw(this) else { return };
+    if flush {
+        list.flush_held(crate::barrierhold::Flush::Other);
+    }
     let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::State); // `LARP_SUBMIT_SPLIT`
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -202,6 +212,9 @@ fn with_state_as(this: This, settle: bool, f: impl FnOnce(&crate::host::HostList
         }
         let Some(after) = host_list(this) else { return };
         list = after;
+        if flush {
+            list.flush_held(crate::barrierhold::Flush::Other);
+        }
         guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if settle {
             guard.settle_detached();
@@ -219,7 +232,11 @@ fn with_state_as(this: This, settle: bool, f: impl FnOnce(&crate::host::HostList
 #[inline]
 pub(crate) fn with_state_settled(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     settle(this, crate::lane::Why::Upscaler);
-    with_state(this, f);
+    // The vendor passes recorded here are shading work of no known stage.
+    with_state(this, |list, state| {
+        f(list, state);
+        list.note_stage(crate::barriers::STAGE_ALL);
+    });
 }
 
 /// `LARP_RT_BUILD_QUEUE=compute` (`crate::rt::buildq`): the title list `this` is cut where it
@@ -247,6 +264,8 @@ pub(crate) fn rt_boundary<R>(
     }
     let after = list.host.as_ref()?;
     let before = list.earlier.last().map_or(after, |p| &p.host);
+    before.flush_held(crate::barrierhold::Flush::Other);
+    after.flush_held(crate::barrierhold::Flush::Other);
     Some(f(before, after))
 }
 
@@ -272,6 +291,7 @@ pub(crate) fn rt_trace_cut(this: This) -> bool {
         .flat_map(crate::host::HostList::rt_launches)
         .collect();
     let Some(after) = list.host.as_ref() else { return false };
+    after.flush_held(crate::barrierhold::Flush::Other);
     after.rt_wait_before(own);
     crate::rt::buildq::trace_cut();
     true
@@ -422,6 +442,14 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_raw(this)?;
+    // Whatever the caller records goes after the barriers the list holds.
+    list.flush_held(crate::barrierhold::Flush::Other);
+    Some(list)
+}
+
+/// [`host_list`] without recording the held barriers.
+fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -462,10 +490,14 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.flush_held(crate::barrierhold::Flush::Other);
     let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Rt); // `LARP_SUBMIT_SPLIT`
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.settle_detached();
-    Some(f(host, &mut state))
+    let done = f(host, &mut state);
+    // Builds and traces: shading work of no one stage.
+    host.note_stage(crate::barriers::STAGE_ALL);
+    Some(done)
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -1349,7 +1381,7 @@ extern "system" fn reset_rest(this: This, _allocator: This, pipeline: This) {
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
         list.shading_rate = None;
     }
-    with_state_as(this, false, |host, state| {
+    with_state_as(this, false, false, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -2422,7 +2454,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state_lazy(this, |_, state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2494,7 +2526,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         // The block is the title's at once; the state is told in the calls' order.
         thunks::upload_block(this, at as u64, size);
     } else {
-        with_state(this, |_, s| s.upload_block(at as u64, size));
+        with_state_lazy(this, |_, s| s.upload_block(at as u64, size));
     }
     at
 }
@@ -2716,7 +2748,7 @@ mod vrs_tests {
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_lazy};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2758,21 +2790,21 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        with_state_lazy(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state_lazy(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_state_lazy(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state_lazy(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state_lazy(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2780,7 +2812,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state_lazy(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2790,7 +2822,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        with_state_lazy(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -2802,7 +2834,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        with_state_lazy(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
@@ -2811,13 +2843,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        with_state_lazy(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        with_state_lazy(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2840,27 +2872,27 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state_lazy(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state_lazy(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state_lazy(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state_lazy(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state_lazy(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2869,7 +2901,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
+        with_state_lazy(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -2943,13 +2975,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         crate::queues::title_dispatch(super::title_kind(this));
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_lazy(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
         crate::queues::title_dispatch(super::title_kind(this));
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_lazy(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -3521,7 +3553,7 @@ fn in_lanes(this: This) -> bool {
 mod thunks {
     use super::{
         Barrier, CopyLocation, E_INVALIDARG, HRESULT, LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS, Rect, S_OK, This,
-        lane_side, with_state,
+        lane_side, with_state_lazy,
     };
     use crate::draw::{IndexView, VertexView};
     use crate::lane::{Run, Side, queue, queue_boxed, queues};
@@ -3619,7 +3651,7 @@ mod thunks {
 
     pub(super) fn upload_block(this: This, at: u64, size: u64) {
         extern "system" fn behind(this: This, at: u64, size: u64) {
-            with_state(this, |_, s| s.upload_block(at, size));
+            with_state_lazy(this, |_, s| s.upload_block(at, size));
         }
         let Some(side) = lane_side(this) else { return };
         if !queues(side) {
@@ -3692,7 +3724,7 @@ mod thunks {
     /// into the recording arena before the title can reuse its transient page.
     fn table(this: This, compute: bool, slot: u32, handle: u64) {
         extern "system" fn behind(this: This, compute: u64, slot: u64, handle: u64, layout: u64, records: u64) {
-            with_state(this, |_, s| s.set_table_noted(compute != 0, slot as u32, handle, Some(layout), records));
+            with_state_lazy(this, |_, s| s.set_table_noted(compute != 0, slot as u32, handle, Some(layout), records));
         }
         let Some(side) = lane_side(this) else { return };
         if !queues(side) {
@@ -3752,7 +3784,7 @@ mod thunks {
 
     fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
         extern "system" fn behind(this: This, compute: u64, slot: u64, address: u64, size: u64) {
-            with_state(this, |_, s| s.set_view(compute != 0, slot as u32, address, size));
+            with_state_lazy(this, |_, s| s.set_view(compute != 0, slot as u32, address, size));
         }
         let Some(side) = lane_side(this) else { return };
         let size = super::state::root_size(compute, uav, slot, address);

@@ -1965,6 +1965,13 @@ pub(crate) struct HostList {
     /// ([`HostList::own_use`]): back there before the list closes.
     away: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>>,
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Shading stages recorded since a barrier drained them (`crate::barriers`
+    /// `STAGE_*`): ALL when the list opens, resets or is reopened, so the first
+    /// barrier of any host list orders all earlier work.
+    dirty_stages: std::sync::atomic::AtomicU8,
+    /// Title buffer barriers held past compute dispatches (`crate::barrierhold`).
+    held: Mutex<crate::barrierhold::Held>,
+    has_held: std::sync::atomic::AtomicBool,
     title: bool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
@@ -6603,6 +6610,9 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                dirty_stages: std::sync::atomic::AtomicU8::new(crate::barriers::STAGE_ALL),
+                held: Mutex::new(Default::default()),
+                has_held: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -10712,6 +10722,8 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // Before anything else is recorded: the held barriers go first.
+        self.flush_held(crate::barrierhold::Flush::Other);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -10780,6 +10792,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.dirty_stages.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -10940,6 +10953,10 @@ impl HostList {
         crate::poolheap::list_cleared(old_id);
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
         self.has_barrier.store(false, Ordering::Relaxed);
+        // (A reset discards what the list recorded, held barriers with it.)
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        self.has_held.store(false, Ordering::Relaxed);
+        self.dirty_stages.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
         let twins = std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner()));
         drop_list_objects(ListDrops { deferred: retired, named, entries, away, twins });
         self.pass_state.store(false, Ordering::Relaxed);
@@ -11243,6 +11260,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
+            self.note_stage(crate::barriers::STAGE_DRAW);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
@@ -11425,6 +11443,72 @@ impl HostList {
 
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
+    /// A shading command of `stage` was recorded (`crate::barriers::STAGE_*`).
+    #[inline]
+    pub(crate) fn note_stage(&self, stage: u8) {
+        self.dirty_stages.fetch_or(stage, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn dirty_stages(&self) -> u8 {
+        self.dirty_stages.load(Ordering::Relaxed)
+    }
+
+    /// A barrier recorded drained `mask` (`crate::barriers::drained_stages`).
+    pub(crate) fn clear_drained_stages(&self, mask: u8) {
+        self.dirty_stages.fetch_and(!mask, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn has_held(&self) -> bool {
+        self.has_held.load(Ordering::Relaxed)
+    }
+
+    /// Holds the title buffer barriers `buffers` (their copies' title ranges
+    /// `ranges`) past compute dispatches. A call that cannot join the held set
+    /// records it first, and is held alone, or recorded if it cannot be held.
+    pub(crate) fn hold_buffers(&self, buffers: &[crate::barriers::Buffer], ranges: &[Option<(u64, u64)>]) {
+        let add = || self.held.lock().unwrap_or_else(|e| e.into_inner()).add(buffers, ranges);
+        if !add() {
+            self.flush_held(crate::barrierhold::Flush::Other);
+            if !add() {
+                let mut own = buffers.to_vec();
+                crate::barriers::record_held(self, &mut own);
+                return;
+            }
+        }
+        self.has_held.store(true, Ordering::Relaxed);
+        crate::barriers::count_scope(crate::barriers::SC_LAZY_HELD, 1);
+    }
+
+    /// Records the held barriers, whole, as one call (nothing if none).
+    pub(crate) fn flush_held(&self, why: crate::barrierhold::Flush) {
+        if !self.has_held() {
+            return;
+        }
+        let mut taken = {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_held.store(false, Ordering::Relaxed);
+            held.take()
+        };
+        if taken.is_empty() {
+            return;
+        }
+        crate::barriers::count_scope(
+            match why {
+                crate::barrierhold::Flush::Overlap => crate::barriers::SC_FLUSH_OVERLAP,
+                crate::barrierhold::Flush::Other => crate::barriers::SC_FLUSH_OTHER,
+            },
+            1,
+        );
+        crate::barriers::record_held(self, &mut taken);
+    }
+
+    /// Runs `f` on the held set (a dispatch finding whether it touches it).
+    pub(crate) fn with_held<R>(&self, f: impl FnOnce(&mut crate::barrierhold::Held) -> R) -> R {
+        f(&mut self.held.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -13651,6 +13735,7 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         crate::barriers::periodic_depth_twins();
+        crate::barriers::periodic_scope();
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);

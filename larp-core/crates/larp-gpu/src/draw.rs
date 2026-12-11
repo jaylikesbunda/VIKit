@@ -4203,6 +4203,9 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Every draw, mesh dispatch, dispatch and indirect execution binds first:
+        // the stage it runs is noted for the list's barriers (`HostList::dirty_stages`).
+        list.note_stage(if compute { crate::barriers::STAGE_COMPUTE } else { crate::barriers::STAGE_DRAW });
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -5308,6 +5311,88 @@ impl State {
         stores
     }
 
+    /// A compute dispatch of `p` is about to bind: whether the barriers the
+    /// list holds (`crate::barrierhold`) may stay held past it. They stay if
+    /// everything the dispatch can read or write is known and touches no held
+    /// buffer, and the set has not been passed over too often; else the whole
+    /// set is recorded now, before the bind records anything.
+    fn settle_held(&mut self, list: &HostList, p: &HostPipeline) {
+        if !list.has_held() {
+            return;
+        }
+        let Some(ranges) = list.with_held(|h| h.can_pass().then(|| h.ranges().to_vec())) else {
+            list.flush_held(crate::barrierhold::Flush::Other);
+            return;
+        };
+        let mut reach = crate::barrierhold::Reach::default();
+        self.dispatch_reach(p, &ranges, &mut reach);
+        if reach.disjoint() {
+            list.with_held(|h| h.pass());
+        } else {
+            // (A reach that cannot be listed counts as touching.)
+            list.flush_held(crate::barrierhold::Flush::Overlap);
+        }
+    }
+
+    /// Everything a compute dispatch of `p` can touch of title buffers, as far
+    /// as `ranges` (the title ranges of the held buffers' copies) go. Covered:
+    /// the console root CBVs, root SRVs and root UAVs the title set (by the
+    /// whole of the host copy their address lies in; an address in a block of
+    /// the list's own upload memory or the null page touches no copy); and
+    /// sampler tables, which name no buffer. Not listed, so touching
+    /// everything: a stage that reads title memory by address, traces or walks
+    /// structures, reads its view tables through lists (every table of
+    /// views, bindless access by index), a CBV read through a table, any
+    /// root slot of the layer's own (positions, counters, faults, the
+    /// directory, strides, shifts, structure views), a root view the title did
+    /// not set or an address with no host copy.
+    fn dispatch_reach(&self, p: &HostPipeline, ranges: &[(u64, u64)], reach: &mut crate::barrierhold::Reach) {
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            if plan.memory
+                || plan.structures
+                || plan.lists
+                || stage.walks_listed
+                || stage.heap_structures
+                || !stage.bound_table_cbvs.is_empty()
+                || !stage.table_cbvs.is_empty()
+            {
+                reach.unknown();
+                return;
+            }
+            let slots = stage
+                .console_cbvs
+                .iter()
+                .map(|&(slot, _)| slot)
+                .chain(stage.root_srvs.iter().map(|&(slot, _)| slot))
+                .chain(stage.root_uavs.iter().map(|&(slot, _)| slot));
+            for slot in slots {
+                // The title's own root slots are below 0x80; the layer's are not.
+                if slot >= 0x80 {
+                    reach.unknown();
+                    return;
+                }
+                let Some(&Root::View(address, _)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    reach.unknown();
+                    return;
+                };
+                if crate::shadow::in_null_page(address) || self.in_upload_block(address) {
+                    continue;
+                }
+                match crate::shadow::find(address, 1) {
+                    Some(copy) => {
+                        let (start, len) = copy.span();
+                        reach.range(ranges, start, start.saturating_add(len));
+                    }
+                    None => {
+                        reach.unknown();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -5347,6 +5432,8 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // Held barriers stay held only past a dispatch that touches none of them.
+        self.settle_held(list, p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;

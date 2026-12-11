@@ -706,6 +706,8 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
+    crate::barriers::record_clamp_before(list, src, None);
+    list.note_stage(crate::barriers::STAGE_COMPUTE);
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
@@ -737,7 +739,7 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
+/// work (the barrier ahead of it, [`crate::barriers::record_clamp_before`], orders the record it reads), and one
 /// global barrier orders it before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
@@ -750,8 +752,12 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // The clamp reads the record: ordered by its own barrier ahead of it
+    // (`LARP_BARRIERS_NARROW`; off, by the title's barrier, widened).
+    crate::barriers::record_clamp_before(list, src.0, count.map(|(b, _)| b));
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        list.note_stage(crate::barriers::STAGE_COMPUTE);
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
     recorded
