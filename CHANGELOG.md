@@ -20,6 +20,7 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - The `barriers: global causes:` line splits the layer's copy waits (before, between, after), the alias pool's barriers and unreadable title barrier groups out of "other".
 - The frame CSV's `sleep_ms`, `sim_ms` and `between_ms` columns (with `LARP_REFLEX_SLEEP`) are filled from the tick's begin, the driver sleep's return and the tick before's end.
 - The join wake line no longer lists joins before the main thread was learned among its must-be-zero counts: those are loading-screen joins on any thread, not an error.
+- New `LARP_UAV_LIST_SCOPE=1` (off by default): a buffer barrier of compute-written memory keeps only the compute stage before it where the list shows no graphics pipeline that stores to buffers was bound since an earlier barrier of the list ordered that buffer, in place of the process-wide latch that left these barriers full once any such pipeline existed; the `barriers:` line counts those narrowed and the ones left full by reason (first of the buffer, graphics store, unknown stage, after scope, table full).
 
 ### Launcher
 - New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.
