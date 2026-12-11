@@ -579,8 +579,9 @@ pub(crate) fn line(frames: f64) {
             );
         }
     }
+    let late = TIMED_OUT.swap(0, Ordering::Relaxed);
     tracing::info!(
-        "lanes: waits for lists' calls to have run, since the last line:{}",
+        "lanes: waits for lists' calls to have run, since the last line:{} ({late} hit the 2 ms backstop)",
         if text.is_empty() { " none" } else { &text }
     );
 }
@@ -699,7 +700,9 @@ fn wait_for(side: &Side, want: u64) {
         if seen < want {
             // SAFETY: sleeps while the eight bytes of the count are `seen`,
             // until the lane's thread wakes the count's waiters.
-            let _ = unsafe { WaitOnAddress(side.ran.0.as_ptr().cast(), (&raw const seen).cast(), 8, Some(2)) };
+            if unsafe { WaitOnAddress(side.ran.0.as_ptr().cast(), (&raw const seen).cast(), 8, Some(2)) }.is_err() {
+                TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -750,8 +753,14 @@ fn work(lane: &'static Lane) {
             // SAFETY: slots before `tail` were written and are not written
             // again until `head` has passed them.
             let call = unsafe { lane.ring[head & (SLOTS - 1)].get().read() };
-            run(&call);
-            head = head.wrapping_add(1);
+            // A burst of one list's calls publishes its count at the end only
+            // when the next call is the same list's (so it stands until then).
+            let next = head.wrapping_add(1);
+            let same = next != tail
+                // SAFETY: slots before `tail` were written, the next one is unrun.
+                && unsafe { (*lane.ring[next & (SLOTS - 1)].get()).side } == call.side;
+            run(&call, same);
+            head = next;
             lane.head.0.store(head, Ordering::Release);
         }
     }
@@ -761,7 +770,7 @@ type Plain = extern "system" fn(This, u64, u64, u64, u64, u64, u64, u64);
 type Floats = extern "system" fn(This, f32, f32);
 type ClearDepth = extern "system" fn(This, u64, u32, f32, u8, u32, u64);
 
-fn run(call: &Call) {
+fn run(call: &Call, next_same: bool) {
     let a = call.a;
     match call.run {
         Run::Plain => {
@@ -799,11 +808,82 @@ fn run(call: &Call) {
     // run (`queue`'s note).
     let side = unsafe { &*call.side };
     let ran = side.ran.0.load(Ordering::Relaxed) + 1;
-    side.ran.0.store(ran, Ordering::SeqCst);
-    if ran >= side.wanted.load(Ordering::SeqCst) {
+    side.ran.0.store(ran, Ordering::Release);
+    if !next_same {
+        // The last call of a run of one list's calls (side change or ring
+        // drained): the count is published now, as the list may go on.
+        PEND.set((std::ptr::null(), 0));
+        publish(side, ran);
+        return;
+    }
+    // Same list next, so `side` stands (that call is unrun). A waiter that has
+    // already told its target is woken now, with no fence.
+    let n = PEND.get().1 + 1;
+    if n >= BURST || ran >= side.wanted.load(Ordering::Relaxed) {
+        PEND.set((std::ptr::null(), 0));
+        publish(side, ran);
+    } else {
+        PEND.set((side, n));
+    }
+}
+
+/// Calls of one list a lane's thread runs at most before it publishes the
+/// count they reach.
+const BURST: u32 = 16;
+
+thread_local! {
+    /// The list and calls of it run since the lane's thread last published
+    /// its count (null: nothing unpublished).
+    static PEND: Cell<(*const Side, u32)> = const { Cell::new((std::ptr::null(), 0)) };
+}
+
+/// Waits that hit the 2 ms backstop (should stay near 0).
+static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Lane waits that ended by the backstop timeout rather than a wake.
+pub(crate) fn timed_out_waits() -> u64 {
+    TIMED_OUT.load(Ordering::Relaxed)
+}
+
+/// Publishes the count `ran` of `side`: wakes the waiters of it that wait for
+/// that or less.
+///
+/// Why a burst is sound (Dekker). A waiter W does `wanted.fetch_min` (SeqCst),
+/// then `ran.load` (SeqCst), and sleeps only if `ran < want`. The runner R does
+/// `ran.store` (Release) for each call of a burst, then here `fence(SeqCst)`,
+/// then `wanted.load`. The fence and W's SeqCst operations are in one total
+/// order. If W's `fetch_min` precedes R's fence, R's load sees `wanted` and
+/// wakes W (the wake is not lost: the kernel compares the value as it waits).
+/// Otherwise R's fence precedes W's `fetch_min`, so R's stores (before the
+/// fence) are seen by W's `ran.load`: it sees `ran >= want` and does not sleep.
+/// Calls between the store and the fence are at most `BURST - 1`, and none can
+/// block without first calling [`before_block`], so a target in the middle of
+/// a burst is published after a bounded run of non-blocking calls. The 2 ms
+/// timeout of the wait stays as a backstop.
+#[inline]
+fn publish(side: &Side, ran: u64) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if ran >= side.wanted.load(Ordering::Relaxed) {
         side.wanted.store(u64::MAX, Ordering::SeqCst);
         // SAFETY: wakes the threads waiting on the count's address.
         unsafe { WakeByAddressAll(side.ran.0.as_ptr().cast()) };
+    }
+}
+
+/// Called before anything that may block, on any thread: a lane's thread
+/// publishes what it has run so far, so no waiter depends on it behind the
+/// block. Cheap and a no-op elsewhere.
+#[inline]
+pub(crate) fn before_block() {
+    let (side, _) = PEND.get();
+    if !side.is_null() {
+        PEND.set((std::ptr::null(), 0));
+        // SAFETY: a pending list has a call unrun (see `run`), the one now running.
+        let side = unsafe { &*side };
+        publish(side, side.ran.0.load(Ordering::Relaxed));
     }
 }
 
@@ -960,6 +1040,108 @@ mod tests {
         assert_eq!(seen.len(), 5);
         assert!(seen.iter().enumerate().all(|(i, s)| s.0 == i as u64));
     }
+
+    /// A small xorshift for the stress test.
+    fn next(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    #[test]
+    fn many_threads_queueing_and_waiting_across_lists_lose_no_wake() {
+        let lost_before = LOST.load(Ordering::Relaxed);
+        let done = std::sync::Arc::new(AtomicU64::new(0));
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let sides: Vec<std::sync::Arc<Side>> = (0..3).map(|_| std::sync::Arc::new(Side::default())).collect();
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1);
+                    let mut count = 0u64;
+                    for _ in 0..2000 {
+                        for _ in 0..(1 + next(&mut x) % 24) {
+                            let side = &sides[(next(&mut x) % 3) as usize];
+                            let spin = if next(&mut x) % 8 == 0 { next(&mut x) % 400 } else { 0 };
+                            let done = done.clone();
+                            count += 1;
+                            queue_boxed(
+                                side,
+                                0x7000 as This,
+                                Box::new(move || {
+                                    let at = std::time::Instant::now();
+                                    while at.elapsed() < std::time::Duration::from_micros(spin) {
+                                        std::hint::spin_loop();
+                                    }
+                                    done.fetch_add(1, Ordering::Relaxed);
+                                }),
+                            );
+                            if next(&mut x) % 6 == 0 {
+                                settle(&sides[(next(&mut x) % 3) as usize], Why::Submit);
+                            }
+                        }
+                        settle(&sides[(next(&mut x) % 3) as usize], Why::Submit);
+                    }
+                    for s in &sides {
+                        settle(s, Why::Submit);
+                    }
+                    count
+                })
+            })
+            .collect();
+        let total: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert_eq!(done.load(Ordering::Relaxed), total, "every call ran");
+        assert_eq!(LOST.load(Ordering::Relaxed), lost_before, "a wait ended by its timeout with its calls long run");
+    }
+
+    #[test]
+    fn a_waiter_whose_target_is_mid_burst_is_woken_when_the_runner_is_about_to_block() {
+        let side = std::sync::Arc::new(Side::default());
+        let lost_before = LOST.load(Ordering::Relaxed);
+        let waiter_done = std::sync::Arc::new(AtomicBool::new(false));
+        let (s1, d1, d2) = (side.clone(), waiter_done.clone(), waiter_done.clone());
+        // The first call holds the lane until the waiter has told its target (3).
+        let held = side.clone();
+        queue_boxed(
+            &side,
+            0x8000 as This,
+            Box::new(move || {
+                let at = std::time::Instant::now();
+                while held.wanted.load(Ordering::SeqCst) == u64::MAX && at.elapsed().as_secs() < 5 {
+                    std::hint::spin_loop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1)); // the waiter is asleep by now
+            }),
+        );
+        for _ in 0..2 {
+            queue_boxed(&side, 0x8000 as This, Box::new(|| {}));
+        }
+        // The next call blocks until the waiter is out: it publishes first.
+        queue_boxed(
+            &side,
+            0x8000 as This,
+            Box::new(move || {
+                before_block();
+                let at = std::time::Instant::now();
+                while !d2.load(Ordering::SeqCst) && at.elapsed().as_millis() < 1500 {
+                    std::hint::spin_loop();
+                }
+            }),
+        );
+        queue_boxed(&side, 0x8000 as This, Box::new(|| {}));
+        let waiter = std::thread::spawn(move || {
+            wait_for(&s1, 3);
+            d1.store(true, Ordering::SeqCst);
+        });
+        let at = std::time::Instant::now();
+        waiter.join().unwrap();
+        assert!(waiter_done.load(Ordering::SeqCst));
+        assert!(at.elapsed().as_millis() < 1000, "the waiter waited for the blocked runner");
+        settle(&side, Why::Submit);
+        assert_eq!(LOST.load(Ordering::Relaxed), lost_before);
+    }
+
 
     #[test]
     fn a_copy_of_nothing_is_null() {

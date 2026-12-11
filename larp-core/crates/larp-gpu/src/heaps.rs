@@ -782,6 +782,7 @@ impl Drop for MakingGuard {
 /// `Some`: make it (no other making of `kind`). `None`: another making of
 /// `kind` ended while this waited (at most a second): take again.
 fn making_turn(kind: Kind) -> Option<MakingGuard> {
+    crate::lane::before_block();
     let k = kind as usize;
     let mut m = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     if !m[k] {

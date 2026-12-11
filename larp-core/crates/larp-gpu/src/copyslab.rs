@@ -1405,6 +1405,7 @@ pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn 
         if mode == 1 {
             add(C::WouldWait, 1);
         } else {
+            crate::lane::before_block();
             // Wait for that making to end, then ask again.
             let began = Instant::now();
             let most = Duration::from_millis(200);

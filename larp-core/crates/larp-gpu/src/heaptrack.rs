@@ -10,7 +10,7 @@
 //! driver call `HeapAlloc` themselves and are not seen here.
 //!
 //! A global allocator for release builds (diagnostics builds have
-//! `crate::copystat`'s `Counting`): every call goes to `System` unchanged.
+//! `crate::copystat`'s `Counting`): every call goes to `INNER` unchanged.
 //! With the switch unset (read once, at the first allocation, by
 //! `GetEnvironmentVariableW`, which does not allocate) the wrapper is one
 //! relaxed load and a branch a call. On:
@@ -42,7 +42,14 @@
 
 #![cfg_attr(feature = "diagnostics", allow(dead_code))]
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+
+/// The allocator under the counting one: mimalloc (feature `mimalloc`, on by
+/// default: per-thread heaps, no global heap lock), else the system's.
+#[cfg(feature = "mimalloc")]
+pub(crate) static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(feature = "mimalloc"))]
+pub(crate) static INNER: std::alloc::System = std::alloc::System;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -294,7 +301,7 @@ fn freed(at: *mut u8, size: usize) {
     }
 }
 
-/// The release build's allocator: `System`, counted when the switch is on.
+/// The release build's allocator: [`INNER`], counted when the switch is on.
 pub(crate) struct Tracked;
 
 /// Diagnostics builds keep `crate::copystat`'s allocator.
@@ -302,12 +309,12 @@ pub(crate) struct Tracked;
 #[global_allocator]
 static TRACKED: Tracked = Tracked;
 
-// SAFETY: every call goes to `System` unchanged; counters are kept beside.
+// SAFETY: every call goes to `INNER` unchanged; counters are kept beside.
 unsafe impl GlobalAlloc for Tracked {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { System.alloc(layout) };
+        let at = unsafe { INNER.alloc(layout) };
         if !at.is_null() && on() {
             made(at, layout.size());
         }
@@ -317,7 +324,7 @@ unsafe impl GlobalAlloc for Tracked {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: as above.
-        let at = unsafe { System.alloc_zeroed(layout) };
+        let at = unsafe { INNER.alloc_zeroed(layout) };
         if !at.is_null() && on() {
             made(at, layout.size());
         }
@@ -330,13 +337,13 @@ unsafe impl GlobalAlloc for Tracked {
             freed(at, layout.size());
         }
         // SAFETY: as above.
-        unsafe { System.dealloc(at, layout) }
+        unsafe { INNER.dealloc(at, layout) }
     }
 
     #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: as above.
-        let new = unsafe { System.realloc(at, layout, new_size) };
+        let new = unsafe { INNER.realloc(at, layout, new_size) };
         if !new.is_null() && on() {
             freed(at, layout.size());
             made(new, new_size);

@@ -196,7 +196,14 @@ fn with_state_as(this: This, settle: bool, flush: bool, f: impl FnOnce(&crate::h
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = match state.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            crate::lane::before_block(); // about to block: a lane publishes what it ran
+            state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
     if settle {
         guard.settle_detached();
     }

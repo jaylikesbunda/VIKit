@@ -54,6 +54,37 @@ const RESULT_EVENT: u32 = 8;
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
 
+thread_local! {
+    /// The decoder's output space, kept between packets.
+    static SCRATCH: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The thread's decoder output space, `len` samples, handed back on drop.
+/// Only the frames a decode reports are read, so it is never cleared, only
+/// grown (zeroed once).
+struct Scratch(Vec<f32>);
+
+impl Scratch {
+    fn new(len: usize) -> Self {
+        let mut v = SCRATCH.take();
+        if v.len() < len { v.resize(len, 0.0); }
+        Self(v)
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] { &self.0 }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [f32] { &mut self.0 }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { SCRATCH.set(std::mem::take(&mut self.0)); }
+}
+
 #[repr(C)]
 pub struct ConnectInput {
     process: u32,
@@ -361,8 +392,8 @@ impl Stream {
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
         let frames: Vec<f32> = match &mut self.decoder {
             Some(decoder) => {
-                let mut pcm = vec![0f32; MAX_FRAMES * channels];
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else { result.error = BAD_PACKET; return };
+                let mut pcm = Scratch::new(MAX_FRAMES * channels);
+                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm[..MAX_FRAMES * channels]) else { result.error = BAD_PACKET; return };
                 let first = (command.first_frame as usize).min(decoded);
                 let count = (decoded - first).min(command.frame_count as usize);
                 pcm[first * channels..(first + count) * channels].to_vec()
@@ -455,8 +486,8 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let mut pcm = Scratch::new(MAX_FRAMES * channels);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..MAX_FRAMES * channels]) {
         Ok(n) => n,
         Err(e) => {
             odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));

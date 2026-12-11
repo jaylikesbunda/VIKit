@@ -896,6 +896,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         }
         let (from, to) = (at.max(heap.start), end.min(heap.end));
+        crate::lane::before_block();
         // Serialize only if an active unlocked copy overlaps `[from, to)`.
         while from < to && feed.in_flight.iter().any(|&(a, b)| a < to && from < b) {
             feed = FEED_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
@@ -1027,6 +1028,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     if *OWN.read().unwrap_or_else(|e| e.into_inner()) != joined {
         *OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     }
+    crate::lane::before_block();
     let mut f = feed();
     while !f.in_flight.is_empty() {
         f = FEED_DONE.wait(f).unwrap_or_else(|e| e.into_inner());
@@ -2066,6 +2068,7 @@ fn merge_counted(plan: &merge::Plan<'_>, plan_ns: u64) {
 /// retain their staging pieces until that submission finishes.
 pub(crate) fn send(host: &crate::host::Host, number: u64, queue: usize, submitted: &mut [u64; 2]) {
     // `LARP_SUBMIT_PHASES=report`: the lock's wait and `copy_send` timed.
+    crate::lane::before_block();
     let phases = crate::submitphases::on();
     let (queued, buffer) = {
         let asked = phases.then(std::time::Instant::now);

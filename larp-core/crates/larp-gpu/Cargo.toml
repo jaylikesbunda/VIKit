@@ -14,6 +14,7 @@ tracing.workspace = true
 larp-tracy.workspace = true
 larp-core.workspace = true
 anyhow.workspace = true
+mimalloc = { workspace = true, optional = true }
 larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader.workspace = true
@@ -36,6 +37,9 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [features]
+# mimalloc under the counting allocator (`heaptrack.rs`).
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

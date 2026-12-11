@@ -68,6 +68,9 @@ Changes since `v0.0.1`. New behaviour is off by default unless a line says other
 - Batch 14: a submission takes the idle host lists it needs under one lock (kind matching and byte accounting unchanged), making any shortfall outside the lock.
 - Batch 14: clearing a draw state forgets its table slots by generation count instead of walking them (ported from Velox Wave 6B.2 `fad3878`, GPL-3.0-or-later), with a full forget on wrap.
 - Batch 14: barrier merging and the compute-list barrier path reuse thread-owned vectors instead of allocating per call; an indirect-draw drop and out-of-range copy warnings no longer format on every occurrence; the texture-event drain looks at its queue with one lock when nothing is queued.
+- Batch 16: a recording lane publishes its run count once per burst of one list's calls (at most 16, at a list change, when the ring drains, and before anything that can block) instead of a locked store per call; a waiter that has told its target is still woken at once. Waits that hit the 2 ms backstop are counted in the lane line.
+- Batch 16: the release build's allocator is mimalloc under the counting wrapper (cargo feature `mimalloc` of `larp-gpu`, on by default).
+- Batch 16: the Opus decoder's output space is kept per thread instead of allocated and cleared per packet.
 
 ### Shader lowering
 - `VICTORY_SHADER_RECORD_INDEX=1` (default off): lowers eligible indexed table-view reads to load a host slot from the copied runtime descriptor record, with a narrow inline constant-record path. `VICTORY_SHADER_RECORD_INDEX_VERIFY=1` compiles/checks the candidate while keeping the legacy translation authoritative. Whole-archive validation passes; host integration remains in progress.

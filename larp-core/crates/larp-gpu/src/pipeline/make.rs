@@ -519,6 +519,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `urgent`: it was handed to the urgent threads (`LARP_FIRST_DRAW=verify`,
 /// [`first`]), and is waited for, never made here.
 fn wait_for(p: &Arc<Pending>, frame: u64, urgent: bool) {
+    crate::lane::before_block();
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {

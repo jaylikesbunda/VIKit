@@ -5673,6 +5673,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
+    crate::lane::before_block();
     if !late() {
         return;
     }
@@ -5771,6 +5772,7 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    crate::lane::before_block();
     let mut line = line();
     if done(&line) {
         return;
@@ -8317,6 +8319,7 @@ impl Host {
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
+                crate::lane::before_block();
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 WaitForSingleObject(event, INFINITE);
                 Ok(())
@@ -8473,6 +8476,7 @@ impl Host {
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
+                crate::lane::before_block();
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 WaitForSingleObject(event, INFINITE);
                 drop(waiting);
@@ -10217,6 +10221,7 @@ impl Host {
             crate::rt::buildq::sync_sent(&self.fences[crate::queues::GRAPHICS], behind, &rt_at);
         }
         for (i, group) in groups.iter().enumerate() {
+            crate::lane::before_block();
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
@@ -13175,6 +13180,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
+    crate::lane::before_block();
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let _timed = crate::stallstacks::card_wait(); // `LARP_STALL_STACKS`: card_wait_*_ms
     #[cfg(feature = "diagnostics")]
