@@ -150,7 +150,14 @@ pub fn freeing(allocator: usize, at: usize) {
     // What the commit counted and this does not give back stays counted
     // with the neighbours that share it: the figure is pages, not bytes
     // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+    // A commit the host refused was never counted (it is tracked in `live`
+    // to protect the range from a neighbour's free), so the subtraction is
+    // saturating: a plain one wrapped the figure to near u64::MAX.
+    COUNTS[0]
+        .fetch_update(Relaxed, Relaxed, |current| {
+            Some(current.saturating_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64))
+        })
+        .ok();
     if from < to {
         let keep = keep_mode();
         // `LARP_WC_KEEP=1`: the pages stay committed, up to the budget
