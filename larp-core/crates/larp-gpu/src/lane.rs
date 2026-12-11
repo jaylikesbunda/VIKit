@@ -242,6 +242,13 @@ impl Set {
 
 #[cold]
 fn make(set: usize) -> &'static Lane {
+    make_at(set, None)
+}
+
+/// A lane for the title thread `set`, its thread at `priority` (`None`: as
+/// `LARP_LANE_PRIORITY` says, else the maker's own).
+#[cold]
+fn make_at(set: usize, priority: Option<i32>) -> &'static Lane {
     let empty = Call {
         run: Run::Plain,
         f: std::ptr::null(),
@@ -262,13 +269,15 @@ fn make(set: usize) -> &'static Lane {
     let n = LANES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: a plain query of the calling thread.
     let inherited = unsafe { GetThreadPriority(GetCurrentThread()) };
-    let priority = match std::env::var("LARP_LANE_PRIORITY")
-        .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok())
-    {
-        Some(asked @ -2..=2) => asked,
-        _ => inherited,
-    };
+    let priority = priority.unwrap_or_else(|| {
+        match std::env::var("LARP_LANE_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            Some(asked @ -2..=2) => asked,
+            _ => inherited,
+        }
+    });
     let spawned = std::thread::Builder::new()
         .name(format!("larp-lane-{n}"))
         .stack_size(8 << 20)
@@ -660,13 +669,16 @@ fn lift() -> Option<i32> {
 }
 
 impl Lane {
-    /// A thread begins (`up`) or ends a wait for calls of this lane.
+    /// A thread begins (`up`) or ends a wait for calls of this lane. A lift
+    /// only raises: a lane that already runs at `to` or above (made at 15, or
+    /// above the lift) is left as it is, and so is its priority when the
+    /// last wait ends. The waiters are counted all the same.
     fn lift(&self, to: i32, up: bool) {
         let Some(&(handle, own)) = self.handle.get() else { return };
         let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let before = *waiters;
         *waiters = if up { before + 1 } else { before.saturating_sub(1) };
-        if (before == 0) == up && (*waiters == 0) != up {
+        if to > own && (before == 0) == up && (*waiters == 0) != up {
             // SAFETY: the handle of a lane's thread, which is never closed.
             let _ = unsafe {
                 SetThreadPriority(
@@ -1024,6 +1036,28 @@ mod tests {
         assert_eq!(now(), own);
         lane.lift(to, false);
         assert_eq!(now(), own);
+        // A lift only raises: a lane made below it goes up and comes back, a
+        // lane made at 15 stays at 15 through the wait and after.
+        for made in [-1, 15] {
+            let lane = make_at(usize::MAX, Some(made));
+            let &(handle, own) = lane.handle.get().expect("a lane has its thread's handle");
+            assert_eq!(own, made);
+            let handle = windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void);
+            // SAFETY: the handle of the lane's thread, never closed.
+            let now = || unsafe { GetThreadPriority(handle) };
+            let began = std::time::Instant::now();
+            while now() != made && began.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            assert_eq!(now(), made);
+            lane.lift(2, true);
+            assert_eq!(now(), made.max(2), "lifted from {made}");
+            lane.lift(2, true);
+            lane.lift(2, false);
+            assert_eq!(now(), made.max(2), "a second waiter is still there");
+            lane.lift(2, false);
+            assert_eq!(now(), made, "put back to {made}");
+        }
     }
 
     #[test]
