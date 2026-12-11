@@ -12,8 +12,8 @@ import { PrimaryButton } from '../components/PrimaryButton';
 import { ProgressBar } from '../components/ProgressBar';
 import { Button, IconButton, Menu, Panel, StatusDot } from '../components/ui';
 import { UpscalerAlert } from '../components/UpscalerAlert';
-import type { ArtworkKind, GameEntry, GameModsSnapshot, GlobalSettings, JobSnapshot, ModEntry, RuntimeStatusEntry } from '../types';
-import { activePrepareJob, cacheStatus, clsx, formatDate, formatDuration, gameIsPrepared, latestJobForGame, runningGameJob } from '../utils';
+import type { ArtworkKind, GameEntry, GameModsSnapshot, GlobalSettings, JobSnapshot, ModEntry, PrepareStatus, RuntimeStatusEntry } from '../types';
+import { activePrepareJob, cacheStatus, clsx, formatDate, formatDuration, gameIsPrepared, latestJobForGame, prepareNotice, runningGameJob } from '../utils';
 
 interface Props {
   games: GameEntry[];
@@ -169,6 +169,13 @@ function GameDetail({ game, jobs, logs, settings, runtimes, actions }: { game: G
   const meta = game.metadata;
   const prep = activePrepareJob(jobs, game.id);
   const job = prep ?? latestJobForGame(jobs, game.id);
+  const [prepStatus, setPrepStatus] = useState<PrepareStatus | null>(null);
+  useEffect(() => {
+    let current = true;
+    api.prepareStatus(game.id).then((status) => { if (current) setPrepStatus(status); }).catch(() => { if (current) setPrepStatus(null); });
+    return () => { current = false; };
+  }, [game.id, game.preparedWarmUsedAt, game.preparedWarmFullAt, game.lastPlayedAt, prep?.id, prep?.status]);
+  const notice = prepareNotice(game, prepStatus, Boolean(prep));
 
   const effectiveRuntime = (game.runtimeOverride
     ? runtimes.find((r) => r.id === game.runtimeOverride)
@@ -286,7 +293,13 @@ function GameDetail({ game, jobs, logs, settings, runtimes, actions }: { game: G
               <Button size="sm" icon="search" onClick={() => setIdentifyOpen(true)}>Identify game</Button>
             </div>
           )}
-          <Panel title="Preparation" action={!prep && <Button size="sm" variant="ghost" icon="layers" onClick={() => actions.prepare(game, true)}>Full warm</Button>}>
+          <Panel title="Preparation" action={!prep && <Button size="sm" variant={notice ? 'primary' : 'ghost'} icon="layers" onClick={() => actions.prepare(game, true)}>Full warm</Button>}>
+            {notice && (
+              <div role="status" className="mb-4 flex items-start gap-3 rounded-lg border border-amber-400/25 bg-amber-500/10 px-3.5 py-2.5 text-[13px] leading-5 text-amber-100">
+                <Icon name="info" width={16} height={16} className="mt-0.5 shrink-0 text-amber-300" />
+                <span>{notice}</span>
+              </div>
+            )}
             {prep && (
               <div className="mb-4 rounded-md bg-white/[0.03] p-3.5">
                 <div className="flex items-center justify-between text-sm">

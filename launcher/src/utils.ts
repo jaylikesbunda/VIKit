@@ -1,4 +1,4 @@
-import type { GameEntry, JobSnapshot, Resolution, RuntimeStatusEntry } from './types';
+import type { GameEntry, JobSnapshot, PrepareStatus, Resolution, RuntimeStatusEntry } from './types';
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null) return '—';
@@ -29,6 +29,29 @@ export function formatEta(seconds: number | null | undefined): string {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ${Math.ceil(seconds % 60)}s`;
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+/** A session that compiled this many shaders in play is worth a warning. */
+export const COMPILED_IN_PLAY_NOTICE = 20;
+
+/**
+ * The amber notice on the game page's Preparation panel, or null when nothing
+ * needs saying (no checkpoint to judge, a preparation under way, or all fine).
+ */
+export function prepareNotice(game: GameEntry, status: PrepareStatus | null, preparing: boolean): string | null {
+  if (!status || !status.supported || preparing) return null;
+  if (status.tier !== 'none' && status.stale) {
+    return 'Shaders were prepared for an older version. Run Full warm to avoid pauses.';
+  }
+  const compiled = game.lastSessionPipelines?.compiled ?? 0;
+  if (compiled >= COMPILED_IN_PLAY_NOTICE) {
+    return `${compiled} shaders compiled during your last session, causing pauses. Run Full warm.`;
+  }
+  if (status.tier === 'none' && !gameIsPrepared(game)) return null;
+  if (status.tier !== 'full' || !status.complete) {
+    return 'Only the essential shaders are prepared. Others compile during play and can cause short pauses.';
+  }
+  return null;
 }
 
 export function gameIsPrepared(game: GameEntry): boolean {
