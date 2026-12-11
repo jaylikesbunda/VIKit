@@ -704,6 +704,9 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     // the derived table has been written.
     // SAFETY: no pipeline worker exists yet.
     unsafe { std::env::set_var("LARP_DEFER_SAMPLER_PRIME", "1") };
+    // A pipeline made with a stub-like blob is made once more from it, so a
+    // key is not done with a blob that makes the run compile again.
+    super::blobs::verify_stubs(true);
     if !crate::host::ensure() {
         return Err("no D3D12 device is available for preparation".into());
     }
@@ -974,6 +977,7 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         }
     }
     flush_checkpoint();
+    super::blobs::say_at_end();
     report.pause_requested = stop_reason() == Some(StopReason::Pause);
     report.cancel_requested = stop_reason() == Some(StopReason::Cancel);
     report.compiled = {

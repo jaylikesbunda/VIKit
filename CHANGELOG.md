@@ -5,6 +5,9 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 ## Unreleased
 
 ### Runtime
+- A pipeline created from its saved blob that takes as long as a compile (50 ms or more) now asks the host for its blob and replaces the entry if it differs; the pipeline-blob counts line, said at info level at the end of a run and of a prepare, counts slow loads and replaced entries.
+- `larp prepare` creates a pipeline whose fresh blob looks like a driver-cache stub (under 8 KB, ending in the driver's section table with id 0x35) a second time from that blob and keeps the blob that gives, instead of leaving a stub that made every later run compile again.
+- The pipeline blobs' key index is tagged without the package version, so a release that changes no translation keeps it.
 - A run now ends with one stdout line, `pipelines      in play: N made at first draw (C compiled, B from saved blobs), waited W ms, D draws dropped`, counting pipelines made at their first draw in the world (counted with `LARP_WARM=used`).
 - `larp run --warm` names the checkpoint fields that differ when a prepare checkpoint does not match, in one `warm           checkpoint: ...` line.
 - `larp prepare` and `larp run --warm` compute the checkpoint's executable digest with one shared function, so a checkpoint made for a title named only by its source path (`--title-source`, `LARP_TITLE_SOURCE_EXE`) matches the run that follows.

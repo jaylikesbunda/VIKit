@@ -41,14 +41,17 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
-pub(crate) fn build_digest() -> &'static [u8; 32] {
-    build()
+/// [`build`] without the package version: what the pipeline blobs'
+/// key index is tagged with (`pipeline::blobs`). A blob's name is a hash of
+/// the translated code, the root signature and the graphics state, none of
+/// which holds the version, so a release that changes no translation must
+/// not drop the index of alias keys to blob names (66,000 keys were
+/// looked up again, and every translation made again, after the 0.1.0 to
+/// 0.2.0 bump). It changes with everything else [`build`] hashes.
+pub(crate) fn translation_digest() -> &'static [u8; 32] {
+    check_f16_sm62_host();
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| digest(false))
 }
 
 fn check_f16_sm62_host() {
@@ -64,10 +67,21 @@ fn check_f16_sm62_host() {
     });
 }
 
+/// What identifies this translator: the BLAKE3 of its sources
+/// (`larp_shader::sources`: the rules by hash are not among them, each
+/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// end of the title's slots there, the clean-up passes, and every
+/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     check_f16_sm62_host();
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+    BUILD.get_or_init(|| digest(true))
+}
+
+/// The translator's digest, with the package version if `version`.
+fn digest(version: bool) -> [u8; 32] {
+    {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -80,7 +94,9 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        if version {
+            hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        }
         if let Some(digest) = larp_shader::emit::title_pack_digest() {
             hash.update(&digest);
         }
@@ -121,7 +137,7 @@ fn build() -> &'static [u8; 32] {
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
-    })
+    }
 }
 
 /// The translation of a console shader container, from the cache when

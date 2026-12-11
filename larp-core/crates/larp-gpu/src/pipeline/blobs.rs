@@ -35,6 +35,14 @@
 //!   `VkPipelineCache` of its own, and its blob holds that cache's data and
 //!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
 //!   ([`prepare_host`]); with its own cache a blob holds no driver data.
+//! - A blob made from a driver cache hit can be a stub: 46,652 of the 66,101
+//!   a full `larp prepare` saved were under 8 KB (median 6.5 KB, a compiled
+//!   pipeline's 50-280 KB), and creating from one succeeds while the driver
+//!   compiles in full (a pipeline at 142 ms of driver time in the prepare,
+//!   against 608 ms for a fresh compile; a menu warm-up at 2-3 pipelines a
+//!   second). So a creation from a blob that takes as long as a compile
+//!   ([`SLOW_LOAD_US`]) asks the new pipeline for its blob, and the entry is
+//!   replaced if that differs ([`judge`]).
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
@@ -426,7 +434,7 @@ fn env_tag() -> &'static str {
     TAG.get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(b"samplers_v1\0");
-        h.update(crate::shader_cache::build_digest());
+        h.update(crate::shader_cache::translation_digest());
         h.update(&crate::shader_replace::digest());
         h.finalize().to_hex()[..16].to_owned()
     })
@@ -698,6 +706,17 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    /// Creations from a blob that took as long as a compile ([`SLOW_LOAD_US`]);
+    /// of them, entries replaced by the blob the new pipeline gave, and
+    /// ones whose blob came back the same.
+    slow_loads: AtomicU64,
+    repaired: AtomicU64,
+    slow_same: AtomicU64,
+    /// Blobs of pipelines made that look like stubs ([`looks_like_stub`]),
+    /// and in a prepare ([`verify_stubs`]) the ones a second creation from
+    /// the blob did not make whole.
+    stub_like: AtomicU64,
+    stub_kept: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -719,6 +738,11 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    slow_loads: AtomicU64::new(0),
+    repaired: AtomicU64::new(0),
+    slow_same: AtomicU64::new(0),
+    stub_like: AtomicU64::new(0),
+    stub_kept: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -838,6 +862,93 @@ pub(crate) fn flush_index() {
     save_index();
 }
 
+/// A creation from a blob that takes this long (µs) was a compile. Healthy
+/// loads take 1-10 ms (up to 23 ms seen under vkd3d-proton) and compiles
+/// 100s of ms (608 ms on average fresh, 142 ms when the driver's own cache
+/// served them); 50 ms is clear of the first and under nearly all of the
+/// second. A load wrongly taken for slow costs one `GetCachedBlob` and a
+/// comparison, and writes nothing when the blob is the same.
+const SLOW_LOAD_US: u64 = 50_000;
+
+/// What [`judge`] decided.
+#[derive(Debug, PartialEq)]
+enum Judged {
+    /// The load was fast: nothing asked of the pipeline.
+    Fast,
+    /// Slow, and the blob the pipeline gave is the one on disk (or none).
+    Same,
+    /// Slow, and the pipeline's blob differs: the entry is replaced by it.
+    Replace(Arc<[u8]>),
+}
+
+/// Whether the entry whose blob `on_disk` created a pipeline in `load_us` is
+/// to be replaced: asks `now` for the new pipeline's blob only if the load
+/// was slow.
+fn judge(load_us: u64, on_disk: &[u8], now: impl FnOnce() -> Option<Arc<[u8]>>) -> Judged {
+    if load_us < SLOW_LOAD_US {
+        return Judged::Fast;
+    }
+    match now() {
+        Some(blob) if !blob.is_empty() && *blob != *on_disk => Judged::Replace(blob),
+        _ => Judged::Same,
+    }
+}
+
+/// The host's blob of `pso`, copied.
+fn host_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
+    // SAFETY: a live pipeline; the blob is copied out before it is let go.
+    unsafe { pso.GetCachedBlob() }.map(|blob| {
+        // SAFETY: the blob's own bytes, alive until it is released.
+        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        Arc::<[u8]>::from(bytes)
+    })
+}
+
+/// Blobs under this are stub-sized: a stub was 1.9-8.2 KB.
+const STUB_MAX: usize = 8192;
+
+/// Whether a blob has the shape of the stubs the NVIDIA driver (635.05)
+/// gave for compiles its own cache served: under [`STUB_MAX`], and ending
+/// in the driver's table of section ids with the id 0x35 in it (the ids are
+/// `0x37b89d30 + n`, one u32 each, last in the blob). Of 46,652 stubs
+/// 97.5% have it; so do 1.6% of 2,538 blobs of real compiles and about 5%
+/// of the small blobs runs wrote, so it is no proof: only a reason for a
+/// second look ([`verify_stubs`]), never to drop a blob.
+fn looks_like_stub(blob: &[u8]) -> bool {
+    if blob.len() >= STUB_MAX {
+        return false;
+    }
+    let mut at = blob.len();
+    while at >= 4 {
+        let word = u32::from_le_bytes(blob[at - 4..at].try_into().unwrap_or_default());
+        if word >> 8 != 0x37b8_9d {
+            break;
+        }
+        if word & 0xff == 0x35 {
+            return true;
+        }
+        at -= 4;
+    }
+    false
+}
+
+/// A prepare asks for a second look at the pipelines it makes with a
+/// stub-like blob ([`verify_stubs`]).
+static VERIFY_STUBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// In a prepare: a pipeline made with a blob that [`looks_like_stub`] is
+/// created once more from that blob. If that takes as long as a compile the
+/// blob lacked the code, and the blob the second pipeline gives replaces it,
+/// as a later run's load would; if it comes back the same, the entry stays
+/// and the next run's load looks again ([`SLOW_LOAD_US`]). The pipeline's
+/// key counts as done either way: a stub the driver gives again cannot be
+/// made whole here, and a prepare that did not finish for it would never
+/// finish. Costs a second creation only for stub-like blobs; a common
+/// fresh compile is not one.
+pub(crate) fn verify_stubs(on: bool) {
+    VERIFY_STUBS.store(on, Relaxed);
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -889,6 +1000,29 @@ pub(crate) fn pipeline(
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     BLOB_BYTES.set(blob.len() as u64);
                     LOADED.fetch_add(1, Relaxed);
+                    if load_us >= SLOW_LOAD_US {
+                        COUNTS.slow_loads.fetch_add(1, Relaxed);
+                    }
+                    match judge(load_us, &blob, || host_blob(&pso).ok()) {
+                        Judged::Fast => {}
+                        Judged::Same => {
+                            COUNTS.slow_same.fetch_add(1, Relaxed);
+                        }
+                        Judged::Replace(new) => {
+                            COUNTS.repaired.fetch_add(1, Relaxed);
+                            crate::host::trail(|| {
+                                format!(
+                                    "pipeline blobs: {} compiled from its blob in {:.1} ms, its entry replaced ({} bytes for {})",
+                                    label_now(),
+                                    load_us as f64 / 1e3,
+                                    new.len(),
+                                    blob.len()
+                                )
+                            });
+                            BLOB_BYTES.set(new.len() as u64);
+                            queue(name, new, true);
+                        }
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -957,11 +1091,7 @@ pub(crate) fn pipeline(
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
-    let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        Arc::<[u8]>::from(bytes)
-    });
+    let mut blob = host_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     let get_blob_us = asked.elapsed().as_micros() as u64;
@@ -970,6 +1100,36 @@ pub(crate) fn pipeline(
         p.bytes = blob.as_ref().map_or(0, |b| b.len() as u64);
         p.empty_blob = p.bytes == 0;
     });
+    if let Ok(first) = &blob {
+        if looks_like_stub(first) {
+            COUNTS.stub_like.fetch_add(1, Relaxed);
+            if VERIFY_STUBS.load(Relaxed) {
+                let created = Instant::now();
+                let again = {
+                    let _permit = DriverPermit::acquire();
+                    PSO_CALLS.fetch_add(1, Relaxed);
+                    let _call = call("load", name);
+                    create(Some(first))
+                };
+                let load_us = created.elapsed().as_micros() as u64;
+                match again {
+                    Ok(second) => match judge(load_us, first, || host_blob(&second).ok()) {
+                        Judged::Replace(new) => {
+                            COUNTS.repaired.fetch_add(1, Relaxed);
+                            blob = Ok(new);
+                        }
+                        Judged::Same => {
+                            COUNTS.stub_kept.fetch_add(1, Relaxed);
+                        }
+                        Judged::Fast => {}
+                    },
+                    Err(_) => {
+                        COUNTS.stub_kept.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+    }
     match blob {
         Ok(blob) if !blob.is_empty() => {
             BLOB_BYTES.set(blob.len() as u64);
@@ -1070,13 +1230,38 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     let Some(dir) = entries() else { return };
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(&dir, name);
-    if !replace && path.is_file() {
+    let began = Instant::now();
+    let written = write_entry(&path, blob, replace);
+    if matches!(written, Ok(false)) {
         if let Some(i) = index() {
             i.write().unwrap_or_else(|e| e.into_inner()).insert_disk(name);
         }
         return;
     }
-    let began = Instant::now();
+    COUNTS.write.add(began.elapsed());
+    match written {
+        Ok(_) => {
+            if let Some(i) = index() {
+                i.write().unwrap_or_else(|e| e.into_inner()).insert_disk(name);
+            }
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+        }
+        Err(e) => {
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
+            }
+        }
+    }
+}
+
+/// Writes the entry at `path`: not if one is there and `replace` is not
+/// set (`Ok(false)`), else to a temporary name beside it, renamed over it
+/// (over the one there, if any) when whole.
+fn write_entry(path: &Path, blob: &[u8], replace: bool) -> std::io::Result<bool> {
+    if !replace && path.is_file() {
+        return Ok(false);
+    }
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), crate::host::thread_id()));
     let written = path
         .parent()
@@ -1087,23 +1272,11 @@ fn write(name: &str, blob: &[u8], replace: bool) {
             file.write_all(&header(blob))?;
             file.write_all(blob)
         })
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
-    match written {
-        Ok(()) => {
-            if let Some(i) = index() {
-                i.write().unwrap_or_else(|e| e.into_inner()).insert_disk(name);
-            }
-            COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
-            }
-        }
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    written.map(|()| true)
 }
 
 /// Called once a second by the host's sweep: at most
@@ -1161,35 +1334,138 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
-        at,
-        loaded_with_blob = loaded,
-        made_without = made,
-        no_entry = COUNTS.absent.load(Relaxed),
-        damaged = COUNTS.damaged.load(Relaxed),
-        refused = %refused,
-        written = COUNTS.written.load(Relaxed),
-        written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
-        write_failed = COUNTS.write_failed.load(Relaxed),
-        no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
-        queue_now = COUNTS.queue.load(Relaxed),
-        queue_peak = COUNTS.queue_peak.load(Relaxed),
-        writes = %COUNTS.write.text(),
-        get_cached_blob = %COUNTS.get_blob.text(),
-        reads = %COUNTS.read.text(),
-        create_with_blob = %by_kind(&COUNTS.with_blob),
-        create_without = %by_kind(&COUNTS.without),
-        blob_mb = %blob_mb,
-        "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
-         on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
-    );
+    macro_rules! counts_line {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+            at,
+            loaded_with_blob = loaded,
+            made_without = made,
+            no_entry = COUNTS.absent.load(Relaxed),
+            damaged = COUNTS.damaged.load(Relaxed),
+            refused = %refused,
+            written = COUNTS.written.load(Relaxed),
+            written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
+            write_failed = COUNTS.write_failed.load(Relaxed),
+            no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+            slow_loads = COUNTS.slow_loads.load(Relaxed),
+            entries_replaced = COUNTS.repaired.load(Relaxed),
+            slow_loads_same_blob = COUNTS.slow_same.load(Relaxed),
+            stub_like_made = COUNTS.stub_like.load(Relaxed),
+            stub_like_kept = COUNTS.stub_kept.load(Relaxed),
+            queue_now = COUNTS.queue.load(Relaxed),
+            queue_peak = COUNTS.queue_peak.load(Relaxed),
+            writes = %COUNTS.write.text(),
+            get_cached_blob = %COUNTS.get_blob.text(),
+            reads = %COUNTS.read.text(),
+            create_with_blob = %by_kind(&COUNTS.with_blob),
+            create_without = %by_kind(&COUNTS.without),
+            blob_mb = %blob_mb,
+            "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
+             on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
+             thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
+             with a blob and without by kind, and the MB of the blobs created with by kind; creations from a blob \
+             that took as long as a compile, the entries replaced after them, the ones whose blob came back the \
+             same, and the blobs of pipelines made that look like stubs (kept: a second creation did not make them whole)"
+        );
+        };
+    }
+    if at == "the end" {
+        counts_line!(tracing::Level::INFO);
+    } else {
+        counts_line!(tracing::Level::DEBUG);
+    }
     super::make::keep::say(at);
+}
+
+/// The counts' line at info level, for a process that does not end a title
+/// (`larp prepare`).
+pub(crate) fn say_at_end() {
+    say("the end");
 }
 
 /// The diagnostics report's line (`copystat`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod stub_tests {
+    use super::*;
+
+    fn blob(n: u8) -> Arc<[u8]> {
+        Arc::from(vec![n; 100])
+    }
+
+    /// A stub-shaped blob: `len` bytes ending in the section ids `ids`.
+    fn shaped(len: usize, ids: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![7u8; len - ids.len() * 4];
+        for id in ids {
+            bytes.extend_from_slice(&(0x37b8_9d00u32 | u32::from(*id)).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn slow_load_with_another_blob_replaces() {
+        let on_disk = [1u8; 100];
+        let now = blob(2);
+        assert_eq!(judge(SLOW_LOAD_US, &on_disk, || Some(now.clone())), Judged::Replace(now));
+        assert_eq!(judge(900_000, &on_disk, || Some(blob(3))), Judged::Replace(blob(3)));
+    }
+
+    #[test]
+    fn fast_load_asks_nothing() {
+        let on_disk = [1u8; 100];
+        let mut asked = false;
+        let judged = judge(SLOW_LOAD_US - 1, &on_disk, || {
+            asked = true;
+            Some(blob(2))
+        });
+        assert_eq!(judged, Judged::Fast);
+        assert!(!asked, "GetCachedBlob is not called for a fast load");
+    }
+
+    #[test]
+    fn slow_load_with_the_same_or_no_blob_keeps_the_entry() {
+        let on_disk = [1u8; 100];
+        assert_eq!(judge(SLOW_LOAD_US, &on_disk, || Some(blob(1))), Judged::Same);
+        assert_eq!(judge(SLOW_LOAD_US, &on_disk, || None), Judged::Same);
+        assert_eq!(judge(SLOW_LOAD_US, &on_disk, || Some(Arc::from(Vec::new()))), Judged::Same);
+    }
+
+    #[test]
+    fn writer_replaces_an_entry_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("larp-blob-replace-{}", std::process::id()));
+        let name = format!("cd{}", "7".repeat(30));
+        let path = path_of(&dir, &name);
+        assert!(write_entry(&path, b"stub", false).unwrap());
+        // Not asked: the entry there stays.
+        assert!(!write_entry(&path, b"whole blob", false).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[HEADER..], b"stub");
+        // Asked: the new blob is under the name, with a header that holds.
+        assert!(write_entry(&path, b"whole blob", true).unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[HEADER..], b"whole blob");
+        assert_eq!(&bytes[..HEADER], &header(b"whole blob")[..]);
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stub_marker_is_small_and_has_section_0x35() {
+        let ids = [0x30, 0x32, 0x33, 0x34, 0x35, 0x37];
+        assert!(looks_like_stub(&shaped(6_500, &ids)));
+        // The section absent, as in the blobs of real compiles.
+        assert!(!looks_like_stub(&shaped(6_500, &[0x30, 0x32, 0x33, 0x34, 0x37])));
+        // Large, with the section.
+        assert!(!looks_like_stub(&shaped(STUB_MAX, &ids)));
+        assert!(looks_like_stub(&shaped(STUB_MAX - 4, &ids)));
+        // No table at the end.
+        assert!(!looks_like_stub(&[0u8; 5_000]));
+        assert!(!looks_like_stub(&[]));
+    }
 }
