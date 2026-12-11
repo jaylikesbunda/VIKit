@@ -13782,6 +13782,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::lane::frame_tick();
         // `LARP_TITLE_WRITES`, `LARP_BUCKET_CANARY`, `LARP_ALIAS_SHARE=report|verify|textures`.
         crate::titlewatch::frame();
         let elapsed = self.since.elapsed();

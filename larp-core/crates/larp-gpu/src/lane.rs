@@ -132,6 +132,11 @@ pub(crate) struct Lane {
     handle: OnceLock<(usize, i32)>,
     /// Threads waiting for calls of this lane right now ([`Lane::lift`]).
     waiters: std::sync::Mutex<u32>,
+    /// The most calls the ring held at a queueing since the last line (the
+    /// queueing thread writes it, the report takes it).
+    high: AtomicUsize,
+    /// The lane's number, from 0 ([`ALL`]).
+    number: usize,
 }
 
 // SAFETY: one thread writes the ring's slots from `tail` on and another reads
@@ -140,6 +145,9 @@ unsafe impl Sync for Lane {}
 unsafe impl Send for Lane {}
 
 static LANES: AtomicUsize = AtomicUsize::new(0);
+/// Lanes by number, for the report (the first [`ALL_MOST`]).
+const ALL_MOST: usize = 64;
+static ALL: [AtomicPtr<Lane>; ALL_MOST] = [const { AtomicPtr::new(std::ptr::null_mut()) }; ALL_MOST];
 static SETS: AtomicUsize = AtomicUsize::new(1);
 
 /// A title thread's lanes.
@@ -265,8 +273,13 @@ fn make_at(set: usize, priority: Option<i32>) -> &'static Lane {
         thread: OnceLock::new(),
         handle: OnceLock::new(),
         waiters: std::sync::Mutex::new(0),
+        high: AtomicUsize::new(0),
+        number: LANES.fetch_add(1, Ordering::Relaxed),
     }));
-    let n = LANES.fetch_add(1, Ordering::Relaxed);
+    let n = lane.number;
+    if let Some(slot) = ALL.get(n) {
+        slot.store(std::ptr::from_ref(lane).cast_mut(), Ordering::Release);
+    }
     // SAFETY: a plain query of the calling thread.
     let inherited = unsafe { GetThreadPriority(GetCurrentThread()) };
     let priority = priority.unwrap_or_else(|| {
@@ -342,6 +355,10 @@ impl Default for Side {
 
 const CHUNK: usize = 64 << 10;
 
+/// Arena chunks since the last line: made new, taken from the spare pool,
+/// and freed (past the pool's bound).
+static CHUNKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 static SPARE: std::sync::Mutex<Vec<Box<[u8]>>> = std::sync::Mutex::new(Vec::new());
 /// Chunks kept for the next recordings (64 MiB max).
 const SPARE_MOST: usize = 1024;
@@ -368,6 +385,7 @@ impl Arena {
         }
         if self.chunks.is_empty() || self.used + len > CHUNK {
             let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            CHUNKS[usize::from(spare.is_some())].fetch_add(1, Ordering::Relaxed);
             self.chunks.push(spare.unwrap_or_else(|| vec![0u8; CHUNK + 16].into_boxed_slice()));
             let start = self.chunks.last().map_or(0, |c| c.as_ptr().align_offset(16));
             self.used = start;
@@ -392,6 +410,8 @@ impl Drop for Arena {
         {
             spare.push(chunk);
         }
+        // What is left does not fit the spare pool and is freed with the arena.
+        CHUNKS[2].fetch_add(self.chunks.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -500,8 +520,14 @@ pub(crate) fn queue(side: &Side, run: Run, f: *const (), this: This, a: [u64; 7]
     // SAFETY: as above.
     let lane = unsafe { &*lane_at };
     let tail = lane.tail.0.load(Ordering::Relaxed);
-    if tail.wrapping_sub(lane.head.0.load(Ordering::Acquire)) >= SLOTS {
+    let depth = tail.wrapping_sub(lane.head.0.load(Ordering::Acquire));
+    if depth >= SLOTS {
         full(lane, tail);
+    }
+    // The ring's high-water mark: a load and a compare on the queueing
+    // thread's own line; a store only at a new mark.
+    if depth >= lane.high.load(Ordering::Relaxed) {
+        lane.high.store(depth + 1, Ordering::Relaxed);
     }
     // SAFETY: the slot at `tail` is the queueing thread's until `tail` moves.
     unsafe { lane.ring[tail & (SLOTS - 1)].get().write(call) };
@@ -678,6 +704,84 @@ pub(crate) fn line(frames: f64) {
         "lanes: waits for lists' calls to have run, since the last line:{} ({} hit the 2 ms backstop: {lost} with the calls already run, {slow} with calls still to run)",
         if text.is_empty() { " none" } else { &text },
         lost + slow
+    );
+    counters_line();
+}
+
+/// Calls queued (all lanes' tails) at the last present, and per present
+/// since the last line: the sum, the presents, the most.
+static TAILS_AT: AtomicU64 = AtomicU64::new(0);
+static FRAME_CALLS: AtomicU64 = AtomicU64::new(0);
+static FRAME_N: AtomicU64 = AtomicU64::new(0);
+static FRAME_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// At each present (`host` meter): the calls queued on all lanes since the
+/// last, for the line's mean and most a frame. A few relaxed loads.
+pub(crate) fn frame_tick() {
+    if !on() {
+        return;
+    }
+    let mut sum = 0u64;
+    for slot in &ALL {
+        let lane = slot.load(Ordering::Acquire);
+        if lane.is_null() {
+            break;
+        }
+        // SAFETY: lanes are leaked.
+        sum = sum.wrapping_add(unsafe { (*lane).tail.0.load(Ordering::Relaxed) } as u64);
+    }
+    let before = TAILS_AT.swap(sum, Ordering::Relaxed);
+    if before == 0 {
+        return;
+    }
+    let calls = sum.wrapping_sub(before);
+    FRAME_CALLS.fetch_add(calls, Ordering::Relaxed);
+    FRAME_N.fetch_add(1, Ordering::Relaxed);
+    FRAME_MOST.fetch_max(calls, Ordering::Relaxed);
+}
+
+/// The lanes' counters since the last line: calls queued a frame, times a
+/// thread found its ring full and how long it waited, each ring's
+/// high-water mark, each lane's priority as made and now, and the arena's
+/// chunks.
+fn counters_line() {
+    use std::fmt::Write;
+    let (calls, n, most) = (
+        FRAME_CALLS.swap(0, Ordering::Relaxed),
+        FRAME_N.swap(0, Ordering::Relaxed),
+        FRAME_MOST.swap(0, Ordering::Relaxed),
+    );
+    let (full_n, full_us) = (FULL_ENTRIES.swap(0, Ordering::Relaxed), FULL_US.swap(0, Ordering::Relaxed));
+    let mut rings = String::new();
+    for slot in &ALL {
+        let lane = slot.load(Ordering::Acquire);
+        if lane.is_null() {
+            break;
+        }
+        // SAFETY: lanes are leaked.
+        let lane = unsafe { &*lane };
+        let high = lane.high.swap(0, Ordering::Relaxed);
+        let (own, now) = lane.handle.get().map_or((None, None), |&(handle, own)| {
+            // SAFETY: the handle of a lane's thread, which is never closed.
+            let now = unsafe { GetThreadPriority(windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void)) };
+            (Some(own), Some(now))
+        });
+        let _ = write!(
+            rings,
+            " lane {} (thread {}) {:.1}% full at most, priority made {} now {};",
+            lane.number,
+            lane.set,
+            100.0 * high as f64 / SLOTS as f64,
+            own.map_or("?".to_owned(), |p| p.to_string()),
+            now.map_or("?".to_owned(), |p| p.to_string()),
+        );
+    }
+    let [fresh, reused, freed] = CHUNKS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "lanes: calls queued a frame {:.0} on average, {most} the most; ring full (a thread waited for room) {full_n} times, {:.2} ms in all; rings:{}; arena chunks: {fresh} new, {reused} reused, {freed} freed",
+        calls as f64 / n.max(1) as f64,
+        full_us as f64 / 1000.0,
+        if rings.is_empty() { " none" } else { &rings },
     );
 }
 
