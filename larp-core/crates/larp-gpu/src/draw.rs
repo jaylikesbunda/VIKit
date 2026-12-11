@@ -466,9 +466,17 @@ pub(crate) struct State {
     last_list_view: (usize, usize, u32),
     /// Per-list 2-way LRU cache of PSOs already kept on the current host list.
     kept_psos: KeptPsos,
-    /// True immediately after `detach()` cleared `State`, so the subsequent
-    /// `reset()` does not run `clear_inner()` a second time on an already-clean state.
-    detached_clean: bool,
+    /// True from `detach()` until the next `clear_inner()`: the submission took
+    /// the compact lifetimes ([`RetainedState`]) and left everything else as it
+    /// was, so the list's next `reset()` (on the recording lanes, in parallel)
+    /// clears it once, and any other use of the state before then clears it
+    /// first ([`State::settle_detached`]).
+    needs_clear: bool,
+    /// How often the state was cleared (wrapping, [`State::clear_inner`]): a
+    /// [`SlotTable`] of another count reads as forgotten, so a clear is not
+    /// a walk of every slot (ported from Velox Wave 6B.2 `fad3878`,
+    /// GPL-3.0-or-later).
+    clear_gen: u32,
 }
 
 /// Compact retained lifetimes detached from a recording's `draw::State` at
@@ -1494,6 +1502,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.settle_detached();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1811,6 +1820,8 @@ impl Reads<'_> {
 /// (a persistent table's is the state's, [`State::persistent`]).
 #[derive(Default)]
 struct SlotTable {
+    /// The [`State::clear_gen`] the slot stands under; another: forgotten.
+    table_gen: u32,
     table: u64,
     /// Where the table's records are read: 0 for at `table` itself, else a
     /// copy taken when the title bound it (`crate::lane`: the bind runs
@@ -1821,6 +1832,16 @@ struct SlotTable {
 }
 
 impl SlotTable {
+    /// A slot of an earlier clear is forgotten now, before it is read or
+    /// written under `clear_gen`.
+    #[inline]
+    fn sync(&mut self, clear_gen: u32) {
+        if self.table_gen != clear_gen {
+            self.forget();
+            self.table_gen = clear_gen;
+        }
+    }
+
     fn forget(&mut self) {
         self.table = 0;
         self.records = 0;
@@ -2997,16 +3018,24 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    /// The state is about to be used by a title call: a state a submission
+    /// detached and nothing has reset is cleared first, as `detach` once did
+    /// at the submission itself.
     #[inline]
-    pub(crate) fn mark_dirty(&mut self) {
-        self.detached_clean = false;
+    pub(crate) fn settle_detached(&mut self) {
+        if self.needs_clear {
+            self.clear_inner();
+        }
     }
 
     pub(crate) fn reset(&mut self, pipeline: This) {
-        if !self.detached_clean {
+        if self.needs_clear {
+            // Detached: the dynamic slots went with the submission
+            // ([`RetainedState`]); what is left is cleared here, once.
+            self.clear_inner();
+        } else {
             self.clear();
         }
-        self.detached_clean = false;
         self.pipeline = pipeline as usize;
     }
 
@@ -3025,10 +3054,11 @@ impl State {
             _held: std::mem::take(&mut self.held),
             _live: std::mem::take(&mut self.live),
         };
-        if !self.detached_clean {
-            self.clear_inner();
-            self.detached_clean = true;
-        }
+        // The Arcs of host copies are given back at the submission as before
+        // (a copy is retired after the submissions that name it have run;
+        // the rest of the clearing is left to the list's reset).
+        self.input_copies.clear();
+        self.needs_clear = true;
         retained
     }
 
@@ -3111,7 +3141,8 @@ impl State {
             vertex_set_mask,
             last_list_view,
             kept_psos,
-            detached_clean,
+            needs_clear,
+            clear_gen,
         } = self;
         *pipeline = 0;
         scratch_twins.clear();
@@ -3166,7 +3197,16 @@ impl State {
         seen.clear();
         root_uav_slots.reuse();
         // (Kept with their vectors' room: a list reset forgets them.)
-        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        // O(1): every slot of an earlier count reads as forgotten
+        // ([`SlotTable::sync`]); on a wrap they are all forgotten once.
+        let (next_gen, wrapped) = clear_gen.overflowing_add(1);
+        if wrapped {
+            for slot in table_slots.iter_mut().flatten() {
+                slot.forget();
+                slot.table_gen = 0;
+            }
+        }
+        *clear_gen = next_gen;
         persistent.iter_mut().for_each(|b| b.made = false);
         singles.0 = 0;
         singles.1.reuse();
@@ -3187,7 +3227,7 @@ impl State {
         input_copies.clear();
         *last_list_view = (0, 0, 0);
         kept_psos.clear();
-        *detached_clean = false;
+        *needs_clear = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3413,12 +3453,14 @@ impl State {
         noted: Option<u64>,
         records: u64,
     ) {
+        let clear_gen = self.clear_gen;
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        at.sync(clear_gen);
         let mut changed = false;
         if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
@@ -3442,9 +3484,10 @@ impl State {
     /// `(records_ptr, is_private_lane_snapshot)`.
     #[inline]
     fn table_records_with_kind(&self, compute: bool, slot: u8, table: u64) -> (u64, bool) {
+        let clear_gen = self.clear_gen;
         self.table_slots[usize::from(compute)]
             .get(usize::from(slot))
-            .filter(|s| s.table == table && s.records != 0)
+            .filter(|s| s.table_gen == clear_gen && s.table == table && s.records != 0)
             .map_or((table, false), |s| (s.records, true))
     }
 
@@ -3711,6 +3754,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.settle_detached();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         list.gate.set_part(self.part as u32);
@@ -6364,9 +6408,10 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
+            let clear_gen = self.clear_gen;
             let (described, records) = self.table_slots[usize::from(compute)]
                 .get(usize::from(slot))
-                .filter(|s| s.table == table)
+                .filter(|s| s.table_gen == clear_gen && s.table == table)
                 .map_or((Described::None, table), |s| {
                     (s.described, if s.records != 0 { s.records } else { table })
                 });
@@ -7329,7 +7374,12 @@ impl State {
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
-            At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let clear_gen = self.clear_gen;
+                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                at.sync(clear_gen);
+                &mut at.built
+            }
             At::Persistent(i) => {
                 let i = i as usize;
                 if self.persistent.len() <= i {
@@ -7343,7 +7393,12 @@ impl State {
     /// The list at `at`, which [`State::built_mut`] has made.
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
-            At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let at = &self.table_slots[usize::from(compute)][usize::from(slot)];
+                // (Made by `built_mut` under this count.)
+                debug_assert_eq!(at.table_gen, self.clear_gen);
+                &at.built
+            }
             At::Persistent(i) => &self.persistent[i as usize],
         }
     }
@@ -8264,6 +8319,8 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            // (Formatted only for the diagnostics that read it.)
+            #[cfg(feature = "diagnostics")]
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
@@ -9179,5 +9236,118 @@ mod lane_table_tests {
         assert_eq!(state.table_records(false, 3, 0x2000), 0x2000);
         // The compute side has its own slots.
         assert!(state.table_slots[1].is_empty());
+    }
+
+    #[test]
+    fn a_clear_forgets_every_slot_by_its_count_and_a_slot_written_after_it_stands() {
+        let mut state = State::default();
+        state.set_table_noted(false, 3, 0x1000, Some(0x77), 0x9000);
+        state.set_table_noted(true, 1, 0x3000, Some(0x78), 0xB000);
+        state.table_slots[0][3].built.made = true;
+        state.clear();
+        // Nothing was walked: the slot still holds its words but reads as forgotten.
+        assert_ne!(state.table_slots[0][3].table_gen, state.clear_gen);
+        assert_eq!(state.table_records(false, 3, 0x1000), 0x1000);
+        assert_eq!(state.table_records(true, 1, 0x3000), 0x3000);
+        // Written again: the slot is forgotten first (its old list is not a prior), then stands.
+        state.set_table_noted(false, 3, 0x1000, None, 0);
+        let at = &state.table_slots[0][3];
+        assert_eq!(at.table_gen, state.clear_gen);
+        assert_eq!((at.table, at.records, at.built.made), (0x1000, 0, false));
+        state.set_table_noted(false, 3, 0x1000, Some(0x79), 0xC000);
+        assert_eq!(state.table_records(false, 3, 0x1000), 0xC000);
+        // The next clear forgets it again.
+        state.clear();
+        assert_eq!(state.table_records(false, 3, 0x1000), 0x1000);
+        assert_eq!(state.built_mut(false, At::Slot(3)).made, false);
+    }
+
+    #[test]
+    fn the_count_wrapping_forgets_every_slot_once() {
+        let mut state = State::default();
+        state.clear_gen = u32::MAX - 1;
+        state.set_table_noted(false, 2, 0x1000, Some(0x77), 0x9000);
+        state.clear(); // MAX
+        assert_eq!(state.clear_gen, u32::MAX);
+        assert_eq!(state.table_records(false, 2, 0x1000), 0x1000);
+        state.set_table_noted(false, 2, 0x1000, Some(0x77), 0xA000);
+        assert_eq!(state.table_records(false, 2, 0x1000), 0xA000);
+        state.clear(); // wraps to 0: walked once, the slot reads as forgotten under 0
+        assert_eq!(state.clear_gen, 0);
+        assert_eq!(state.table_records(false, 2, 0x1000), 0x1000);
+        assert_eq!(state.table_slots[0][2].table, 0);
+        assert_eq!(state.table_slots[0][2].described, Described::None);
+        state.set_table_noted(false, 2, 0x1000, Some(0x77), 0xD000);
+        assert_eq!(state.table_records(false, 2, 0x1000), 0xD000);
+    }
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+
+    fn dirty() -> State {
+        let mut state = State::default();
+        // (A heap no list registered: giving its slots back is a no-op here.)
+        state.dynamic.push((0x10, 0, 4));
+        state.part = 7;
+        state.topology = 4;
+        state.pipeline = 0x55;
+        state
+    }
+
+    #[test]
+    fn detach_takes_the_lifetimes_and_leaves_the_clearing_to_the_reset_which_runs_it_once() {
+        let mut state = dirty();
+        let before = state.clear_gen;
+        let retained = state.detach();
+        assert_eq!(retained.dynamic, vec![(0x10, 0, 4)]);
+        assert!(state.dynamic.is_empty());
+        // Not cleared yet.
+        assert!(state.needs_clear);
+        assert_eq!((state.part, state.topology, state.clear_gen), (7, 4, before));
+        state.reset(0x99 as This);
+        assert!(!state.needs_clear);
+        assert_eq!((state.part, state.topology, state.pipeline), (0, 0, 0x99));
+        // Exactly one clear for the detach (the count moved once).
+        assert_eq!(state.clear_gen, before.wrapping_add(1));
+    }
+
+    #[test]
+    fn a_reset_of_a_state_nothing_detached_clears_it_in_full() {
+        let mut state = dirty();
+        let before = state.clear_gen;
+        state.reset(0x99 as This);
+        assert!(state.dynamic.is_empty());
+        assert_eq!((state.part, state.pipeline), (0, 0x99));
+        assert_eq!(state.clear_gen, before.wrapping_add(1));
+    }
+
+    #[test]
+    fn a_state_used_after_its_detach_is_cleared_first_and_then_reset_in_full() {
+        let mut state = dirty();
+        let before = state.clear_gen;
+        drop(state.detach());
+        state.settle_detached();
+        assert_eq!((state.part, state.clear_gen, state.needs_clear), (0, before.wrapping_add(1), false));
+        state.settle_detached(); // nothing to do
+        assert_eq!(state.clear_gen, before.wrapping_add(1));
+        state.dynamic.push((0x10, 4, 4));
+        state.reset(1 as This);
+        assert!(state.dynamic.is_empty());
+    }
+
+    #[test]
+    fn a_second_detach_without_a_reset_takes_nothing() {
+        let mut state = dirty();
+        let first = state.detach();
+        assert_eq!(first.dynamic.len(), 1);
+        let second = state.detach();
+        assert!(second.dynamic.is_empty());
+        assert!(second._held.is_empty());
+        assert_eq!(second._live.serial(), 0);
+        assert!(state.needs_clear);
+        state.reset(std::ptr::null());
+        assert!(!state.needs_clear);
     }
 }

@@ -3732,10 +3732,18 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
+        // One lock for the common case of a submission with nothing queued:
+        // what comes after this look is the next submission's.
+        let (unread, nothing): (Vec<Arc<Late>>, bool) = with_queue(|q| {
+            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+                return (Vec::new(), true);
+            }
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            (q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect(), false)
         });
+        if nothing {
+            return None;
+        }
         for late in &unread {
             read_late(late, true);
         }

@@ -173,6 +173,13 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_as(this, true, f);
+}
+
+/// [`with_state`]; `settle`: a state a submission detached is cleared first
+/// ([`crate::draw::State::settle_detached`]). The list's reset passes false:
+/// it clears the state itself, once.
+fn with_state_as(this: This, settle: bool, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(mut list) = host_list(this) else { return };
     let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::State); // `LARP_SUBMIT_SPLIT`
     #[cfg(feature = "diagnostics")]
@@ -180,7 +187,9 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    guard.mark_dirty();
+    if settle {
+        guard.settle_detached();
+    }
     // `LARP_RT_BUILD_QUEUE` (`crate::rt::buildq`): the program set reads host structures
     // the compute queue may build: the list is cut here, the part after behind a wait.
     if crate::rt::buildq::watching()
@@ -194,6 +203,9 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
         let Some(after) = host_list(this) else { return };
         list = after;
         guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if settle {
+            guard.settle_detached();
+        }
     }
     f(list, &mut guard);
     drop(guard);
@@ -452,6 +464,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Rt); // `LARP_SUBMIT_SPLIT`
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.settle_detached();
     Some(f(host, &mut state))
 }
 
@@ -539,13 +552,119 @@ fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list(kind: usize) -> Option<crate::host::HostList> {
-    let idle = idle_list(kind);
+    make_spare(kind, idle_list(kind))
+}
+
+/// `idle` (taken from [`IDLE`]) as a spare list of `kind`, or a new closed
+/// one if there was none.
+fn make_spare(kind: usize, idle: Option<crate::host::HostList>) -> Option<crate::host::HostList> {
     crate::renderfast::list_taken(idle.is_some()); // `LARP_OPT_LIST_REUSE` (counts)
     idle.or_else(|| crate::host::host().and_then(|h| {
         let mut list = h.new_closed_list_of(kind).ok()?;
         list.mark_title();
         Some(list)
     }))
+}
+
+/// Takes from `items` (an idle pool with the bytes it keeps in `bytes`) one
+/// entry for each of `kinds`, in order: the last one of that kind, as
+/// [`idle_list`] picks, its bytes taken off the count. `None` for a kind
+/// the pool has none of. (A batch of [`idle_list`] calls under one lock.)
+fn pop_batch<E>(
+    items: &mut Vec<E>,
+    bytes: &mut u64,
+    kinds: &[usize],
+    kind_of: impl Fn(&E) -> usize,
+    bytes_of: impl Fn(&E) -> u64,
+) -> Vec<Option<E>> {
+    kinds
+        .iter()
+        .map(|&kind| {
+            let at = items.iter().rposition(|e| kind_of(e) == kind)?;
+            let e = items.swap_remove(at);
+            *bytes -= bytes_of(&e);
+            Some(e)
+        })
+        .collect()
+}
+
+/// The allocator kinds of the lists a submission takes, one for each list
+/// that is not null and not named before, in the order they are taken in.
+fn spare_kinds(lists: &[This]) -> Vec<usize> {
+    let mut seen: Vec<This> = Vec::with_capacity(lists.len());
+    let mut kinds = Vec::with_capacity(lists.len());
+    for &this in lists {
+        if this.is_null() || seen.contains(&this) {
+            continue;
+        }
+        seen.push(this);
+        kinds.push(crate::queues::title_allocator_kind(title_kind(this)));
+    }
+    kinds
+}
+
+/// The idle host lists a submission needs for its title lists, taken under
+/// one lock of [`IDLE`] instead of one for each list; the lists it finds no
+/// idle one for are made by [`Spares::spare`] outside the lock. What is not
+/// used is given back when it is dropped.
+struct Spares(std::vec::IntoIter<Option<Idle>>);
+
+impl Spares {
+    fn take(lists: &[This]) -> Self {
+        let kinds = spare_kinds(lists);
+        let taken = if kinds.is_empty() {
+            Vec::new()
+        } else {
+            let mut guard = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = &mut *guard;
+            pop_batch(&mut idle.0, &mut idle.1, &kinds, |Idle(list, _)| list.alloc_kind(), |Idle(_, bytes)| *bytes)
+        };
+        Self(taken.into_iter())
+    }
+
+    /// The spare for the next list, of allocator kind `kind`.
+    fn spare(&mut self, kind: usize) -> Option<crate::host::HostList> {
+        let idle = match self.0.next() {
+            Some(Some(Idle(list, _))) if list.alloc_kind() == kind => Some(list),
+            // (A list named twice after one that had no host list to take:
+            // the places are off; the list goes back, this one asks again.)
+            Some(Some(back)) => {
+                give_idle(vec![back]);
+                idle_list(kind)
+            }
+            Some(None) => None,
+            None => idle_list(kind),
+        };
+        make_spare(kind, idle)
+    }
+}
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        let back: Vec<Idle> = self.0.by_ref().flatten().collect();
+        give_idle(back);
+    }
+}
+
+/// Idle host lists taken and not used, put back ([`IDLE`]); one over the
+/// caps is let go outside the lock.
+fn give_idle(lists: Vec<Idle>) {
+    if lists.is_empty() {
+        return;
+    }
+    let mut over = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for Idle(list, bytes) in lists {
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(list, bytes));
+                idle.1 += bytes;
+            } else {
+                over.push(list);
+            }
+        }
+    }
+    drop(over);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -874,6 +993,8 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    // One take of the idle lists for the whole submission ([`Spares`]).
+    let mut spares = Spares::take(lists);
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
@@ -896,7 +1017,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list(crate::queues::title_allocator_kind(title_kind(this))) else {
+        let Some(fresh) = spares.spare(crate::queues::title_allocator_kind(title_kind(this))) else {
             continue;
         };
         fresh.gate.set_bound(title_kind(this) == 2);
@@ -981,6 +1102,8 @@ fn taking(list: &List, host: &crate::host::HostList) {
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let _phase = crate::submitzones::enter(crate::submitzones::Place::Detach); // `LARP_SUBMIT_PHASES`
     let mut taken: Vec<Detached> = Vec::new();
+    // One take of the idle lists for the whole submission ([`Spares`]).
+    let mut spares = Spares::take(lists);
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
     let mut order = Vec::new();
@@ -992,7 +1115,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list(crate::queues::title_allocator_kind(title_kind(this))) else {
+        let Some(fresh) = spares.spare(crate::queues::title_allocator_kind(title_kind(this))) else {
             continue;
         };
         fresh.gate.set_bound(title_kind(this) == 2);
@@ -1226,7 +1349,7 @@ extern "system" fn reset_rest(this: This, _allocator: This, pipeline: This) {
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
         list.shading_rate = None;
     }
-    with_state(this, |host, state| {
+    with_state_as(this, false, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -1400,7 +1523,11 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     let (data, size) = crate::resource::buffer_bytes(buffer)?;
     let end = offset.checked_add(len)?;
     if end > size {
-        tracing::warn!(offset, len, size, "copies: a range reaches outside its buffer");
+        // (Said for the first few only: a title that does it does it every frame.)
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::warn!(offset, len, size, "copies: a range reaches outside its buffer (the first 16 are said)");
+        }
         return None;
     }
     // SAFETY: inside the buffer, checked above.
@@ -2506,6 +2633,47 @@ extern "system" fn set_shading_rate(this: This, rate: u32, combiners: *const u32
 
 extern "system" fn ignored_shading_rate_image(_: This) {
     count_vrs_call(1);
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{pop_batch, spare_kinds};
+
+    /// (kind, bytes, tag)
+    type E = (usize, u64, u32);
+
+    fn pop(items: &mut Vec<E>, bytes: &mut u64, kinds: &[usize]) -> Vec<Option<E>> {
+        pop_batch(items, bytes, kinds, |e| e.0, |e| e.1)
+    }
+
+    #[test]
+    fn a_batch_takes_what_one_take_each_would_and_keeps_the_bytes() {
+        let make = || (vec![(0, 10, 1), (1, 20, 2), (0, 30, 3), (1, 40, 4)], 100u64);
+        let kinds = [1, 0, 0, 0, 1, 1];
+        let (mut batch, mut batch_bytes) = make();
+        let got = pop(&mut batch, &mut batch_bytes, &kinds);
+        // One at a time, as `idle_list` does.
+        let (mut one, mut one_bytes) = make();
+        let alone: Vec<Option<E>> = kinds.iter().map(|k| pop(&mut one, &mut one_bytes, &[*k]).remove(0)).collect();
+        assert_eq!(got, alone);
+        assert_eq!((batch, batch_bytes), (one, one_bytes));
+        // Of a kind with none left: nothing. The last of a kind first.
+        assert_eq!(got[0], Some((1, 40, 4)));
+        assert_eq!(got[1], Some((0, 30, 3)));
+        assert_eq!(got[3], None);
+        assert_eq!(got[5], None);
+        assert_eq!(batch_bytes, 0);
+    }
+
+    #[test]
+    fn a_batch_of_no_lists_takes_nothing() {
+        let mut items: Vec<E> = vec![(0, 5, 1)];
+        let mut bytes = 5;
+        assert!(pop(&mut items, &mut bytes, &[]).is_empty());
+        assert_eq!((items.len(), bytes), (1, 5));
+        assert!(spare_kinds(&[]).is_empty());
+        assert!(spare_kinds(&[std::ptr::null_mut()]).is_empty());
+    }
 }
 
 #[cfg(test)]

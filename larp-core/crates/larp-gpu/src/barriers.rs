@@ -645,7 +645,15 @@ fn coalesce_globals(kept: &mut Vec<Global>) {
         kept.push(FULL);
         return;
     }
-    let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+    // Two thread-owned vectors, kept with their room: this ran two allocations
+    // (and gave the title call's vector's room away) at every barrier call
+    // that kept more than one global.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<Global>, Vec<Global>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let (mut merged, mut final_kept) = SCRATCH.with_borrow_mut(std::mem::take);
+    merged.clear();
+    final_kept.clear();
     for g in kept.drain(..) {
         if merged.iter().any(|&prev| global_subsumes(prev, g)) {
             continue;
@@ -676,15 +684,15 @@ fn coalesce_globals(kept: &mut Vec<Global>) {
         }
     }
     // Second pass: a combined entry may now subsume an earlier entry.
-    let mut final_kept: Vec<Global> = Vec::with_capacity(merged.len());
-    for g in merged {
+    for &g in &merged {
         if final_kept.iter().any(|&prev| global_subsumes(prev, g)) {
             continue;
         }
         final_kept.retain(|&prev| !global_subsumes(g, prev));
         final_kept.push(g);
     }
-    *kept = final_kept;
+    kept.extend_from_slice(&final_kept);
+    SCRATCH.with_borrow_mut(|s| *s = (merged, final_kept));
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1276,9 +1284,17 @@ fn record_with_buffers(list7: &ID3D12GraphicsCommandList7, globals: &[Global], b
     // stage's syncs and accesses and the layouts both queue types have.
     // SAFETY: a plain query of an open list.
     if crate::queues::compute_queue() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        let globals: Vec<Global> = globals.iter().map(|g| Global { sync: g.sync.map(compute_sync), access: g.access.map(compute_access) }).collect();
-        let buffers: Vec<Buffer> = buffers.iter().map(|b| Buffer { sync: b.sync.map(compute_sync), access: b.access.map(compute_access), ..*b }).collect();
-        let mut kept = Vec::with_capacity(textures.len());
+        // (Thread-owned vectors kept with their room, not three allocations a call.)
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<Global>, Vec<Buffer>, Vec<Texture>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
+        let (mut globals_out, mut buffers_out, mut kept) = SCRATCH.with_borrow_mut(std::mem::take);
+        globals_out.clear();
+        buffers_out.clear();
+        kept.clear();
+        globals_out.extend(globals.iter().map(|g| Global { sync: g.sync.map(compute_sync), access: g.access.map(compute_access) }));
+        buffers_out.extend(buffers.iter().map(|b| Buffer { sync: b.sync.map(compute_sync), access: b.access.map(compute_access), ..*b }));
         for t in textures {
             if !t.layout.iter().all(|&l| compute_layout(l)) {
                 crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
@@ -1293,9 +1309,10 @@ fn record_with_buffers(list7: &ID3D12GraphicsCommandList7, globals: &[Global], b
             }
             kept.push(Texture { sync: t.sync.map(compute_sync), access: t.access.map(compute_access), ..*t });
         }
-        if !globals.is_empty() || !buffers.is_empty() || !kept.is_empty() {
-            record_plain(list7, &globals, &buffers, &kept);
+        if !globals_out.is_empty() || !buffers_out.is_empty() || !kept.is_empty() {
+            record_plain(list7, &globals_out, &buffers_out, &kept);
         }
+        SCRATCH.with_borrow_mut(|s| *s = (globals_out, buffers_out, kept));
         return;
     }
     record_plain(list7, globals, buffers, textures);
