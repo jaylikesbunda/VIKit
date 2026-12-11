@@ -11475,17 +11475,27 @@ impl HostList {
     /// `ranges`) past compute dispatches. A call that cannot join the held set
     /// records it first, and is held alone, or recorded if it cannot be held.
     pub(crate) fn hold_buffers(&self, buffers: &[crate::barriers::Buffer], ranges: &[Option<(u64, u64)>]) {
-        let add = || self.held.lock().unwrap_or_else(|e| e.into_inner()).add(buffers, ranges);
-        if !add() {
-            self.flush_held(crate::barrierhold::Flush::Other);
-            if !add() {
-                let mut own = buffers.to_vec();
-                crate::barriers::record_held(self, &mut own);
-                return;
+        // Whether the call joined a set already held (it takes no `Barrier` call of its own).
+        let add = || {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let joins = !held.is_empty();
+            held.add(buffers, ranges).then_some(joins)
+        };
+        let joined = match add() {
+            Some(joined) => joined,
+            None => {
+                self.flush_held(crate::barrierhold::Flush::Other);
+                let Some(joined) = add() else {
+                    let mut own = buffers.to_vec();
+                    crate::barriers::record_held(self, &mut own);
+                    return;
+                };
+                joined
             }
-        }
+        };
         self.has_held.store(true, Ordering::Relaxed);
         crate::barriers::count_scope(crate::barriers::SC_LAZY_HELD, 1);
+        crate::barriers::count_scope(crate::barriers::SC_LAZY_MERGED, u64::from(joined));
     }
 
     /// Records the held barriers, whole, as one call (nothing if none).

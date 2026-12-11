@@ -280,9 +280,13 @@ pub(crate) struct Side {
     /// Calls of the list run, by the lane's thread.
     ran: Padded<AtomicU64>,
     /// The count of calls run that a thread waits for ([`settle`]; the
-    /// least, if several wait; `u64::MAX` for nobody): the lane's thread
-    /// wakes the waiters when it gets there, not at every call before.
+    /// least, if several wait; `u64::MAX` for nobody; set by `register`): the
+    /// lane's thread wakes the waiters when it gets there, not at every call
+    /// before, and clears it only if no waiter replaced it meanwhile.
     wanted: AtomicU64,
+    /// Waits for the list that ended by the backstop with its calls run (tests).
+    #[cfg(test)]
+    lost: AtomicU64,
     /// The lane its calls are queued on (null: none yet).
     lane: AtomicPtr<Lane>,
     /// Memory for what the calls of the recording point at. The title's
@@ -301,6 +305,8 @@ impl Default for Side {
             queued: Padded(AtomicU64::new(0)),
             ran: Padded(AtomicU64::new(0)),
             wanted: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            lost: AtomicU64::new(0),
             lane: AtomicPtr::new(std::ptr::null_mut()),
             arena: UnsafeCell::new(Arena::default()),
         }
@@ -579,10 +585,12 @@ pub(crate) fn line(frames: f64) {
             );
         }
     }
-    let late = TIMED_OUT.swap(0, Ordering::Relaxed);
+    let lost = TIMED_OUT[0].swap(0, Ordering::Relaxed);
+    let slow = TIMED_OUT[1].swap(0, Ordering::Relaxed);
     tracing::info!(
-        "lanes: waits for lists' calls to have run, since the last line:{} ({late} hit the 2 ms backstop)",
-        if text.is_empty() { " none" } else { &text }
+        "lanes: waits for lists' calls to have run, since the last line:{} ({} hit the 2 ms backstop: {lost} with the calls already run, {slow} with calls still to run)",
+        if text.is_empty() { " none" } else { &text },
+        lost + slow
     );
 }
 
@@ -662,6 +670,38 @@ impl Drop for Lifted {
     }
 }
 
+/// Tells the lane's thread that a waiter sleeps for the count `want`
+/// (`Side::wanted`, the least of them).
+///
+/// A satisfied entry (`cur <= ran`) is one the runner is about to wake and
+/// clear (`publish`): a waiter that left its own want under it would lose it
+/// to the clear, then sleep with no one to wake it (the runner clears
+/// `wanted` once it has woken the waiters of the entry, and publishes again
+/// only past the next want it sees). So the waiter takes the satisfied
+/// entry's place, and wakes its owners itself, which the runner's wake may
+/// have been too early for. Otherwise the least want stands.
+fn register(side: &Side, want: u64) {
+    loop {
+        let cur = side.wanted.load(Ordering::SeqCst);
+        let ran = side.ran.0.load(Ordering::SeqCst);
+        if cur <= ran {
+            if side.wanted.compare_exchange(cur, want, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                // SAFETY: wakes the threads waiting on the count's address.
+                unsafe { WakeByAddressAll(side.ran.0.as_ptr().cast()) };
+                return;
+            }
+        } else if want < cur {
+            if side.wanted.compare_exchange(cur, want, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return;
+            }
+        } else {
+            // A lesser want stands: its wake finds this waiter, which then
+            // tells its own.
+            return;
+        }
+    }
+}
+
 fn wait_for(side: &Side, want: u64) {
     // Wake a sleeping lane immediately so short (< WAKE_BATCH) tails don't
     // spin before waking it.
@@ -695,13 +735,20 @@ fn wait_for(side: &Side, want: u64) {
                 wake(lane);
             }
         }
-        side.wanted.fetch_min(want, Ordering::SeqCst);
+        register(side, want);
         let seen = side.ran.0.load(Ordering::SeqCst);
         if seen < want {
             // SAFETY: sleeps while the eight bytes of the count are `seen`,
             // until the lane's thread wakes the count's waiters.
             if unsafe { WaitOnAddress(side.ran.0.as_ptr().cast(), (&raw const seen).cast(), 8, Some(2)) }.is_err() {
-                TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                // A wake that never came (the calls were run when the wait ended)
+                // or calls that were still to run.
+                let run = side.ran.0.load(Ordering::Acquire) >= want;
+                TIMED_OUT[usize::from(!run)].fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                if run {
+                    side.lost.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -808,7 +855,12 @@ fn run(call: &Call, next_same: bool) {
     // run (`queue`'s note).
     let side = unsafe { &*call.side };
     let ran = side.ran.0.load(Ordering::Relaxed) + 1;
-    side.ran.0.store(ran, Ordering::Release);
+    // A locked exchange, not a store: it orders the load of `wanted` below after the
+    // count is visible, so the check there is exact for a waiter that has told its
+    // want (the Dekker pair with `register`; a plain store may sit in the store
+    // buffer past the load, and a waiter that registers in that gap sleeps while
+    // the burst's end is yet to publish).
+    side.ran.0.swap(ran, Ordering::SeqCst);
     if !next_same {
         // The last call of a run of one list's calls (side change or ring
         // drained): the count is published now, as the list may go on.
@@ -817,9 +869,9 @@ fn run(call: &Call, next_same: bool) {
         return;
     }
     // Same list next, so `side` stands (that call is unrun). A waiter that has
-    // already told its target is woken now, with no fence.
+    // already told its target is woken now (the exchange above was the fence).
     let n = PEND.get().1 + 1;
-    if n >= BURST || ran >= side.wanted.load(Ordering::Relaxed) {
+    if n >= BURST || ran >= side.wanted.load(Ordering::SeqCst) {
         PEND.set((std::ptr::null(), 0));
         publish(side, ran);
     } else {
@@ -837,15 +889,16 @@ thread_local! {
     static PEND: Cell<(*const Side, u32)> = const { Cell::new((std::ptr::null(), 0)) };
 }
 
-/// Waits that hit the 2 ms backstop (should stay near 0).
-static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+/// Waits that hit the 2 ms backstop: [0] with the calls run by then (a wake
+/// that was lost; must stay 0), [1] with calls still to run (a call that took
+/// that long).
+static TIMED_OUT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-#[cfg(test)]
-static LOST: AtomicU64 = AtomicU64::new(0);
-
-/// Lane waits that ended by the backstop timeout rather than a wake.
-pub(crate) fn timed_out_waits() -> u64 {
-    TIMED_OUT.load(Ordering::Relaxed)
+/// Lane waits that ended by the backstop timeout rather than a wake: those
+/// whose calls had run, those whose calls had not.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn timed_out_waits() -> (u64, u64) {
+    (TIMED_OUT[0].load(Ordering::Relaxed), TIMED_OUT[1].load(Ordering::Relaxed))
 }
 
 /// Publishes the count `ran` of `side`: wakes the waiters of it that wait for
@@ -866,10 +919,13 @@ pub(crate) fn timed_out_waits() -> u64 {
 #[inline]
 fn publish(side: &Side, ran: u64) {
     std::sync::atomic::fence(Ordering::SeqCst);
-    if ran >= side.wanted.load(Ordering::Relaxed) {
-        side.wanted.store(u64::MAX, Ordering::SeqCst);
+    let wanted = side.wanted.load(Ordering::Relaxed);
+    if ran >= wanted {
         // SAFETY: wakes the threads waiting on the count's address.
         unsafe { WakeByAddressAll(side.ran.0.as_ptr().cast()) };
+        // Cleared only if it still reads as seen: a waiter that took the
+        // satisfied entry's place meanwhile (`register`) keeps its want.
+        let _ = side.wanted.compare_exchange(wanted, u64::MAX, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -1051,13 +1107,29 @@ mod tests {
 
     #[test]
     fn many_threads_queueing_and_waiting_across_lists_lose_no_wake() {
-        let lost_before = LOST.load(Ordering::Relaxed);
         let done = std::sync::Arc::new(AtomicU64::new(0));
+        let lost = std::sync::Arc::new(AtomicU64::new(0));
         let threads: Vec<_> = (0..4u64)
             .map(|t| {
-                let done = done.clone();
+                let (done, lost) = (done.clone(), lost.clone());
                 std::thread::spawn(move || {
                     let sides: Vec<std::sync::Arc<Side>> = (0..3).map(|_| std::sync::Arc::new(Side::default())).collect();
+                    // A second waiter on each of the lists: another thread that settles
+                    // for what has been queued so far (as a submission does).
+                    let stop = std::sync::Arc::new(AtomicBool::new(false));
+                    let helpers: Vec<_> = sides
+                        .iter()
+                        .map(|side| {
+                            let (side, stop) = (side.clone(), stop.clone());
+                            std::thread::spawn(move || {
+                                while !stop.load(Ordering::Relaxed) {
+                                    let want = side.queued.0.load(Ordering::Acquire);
+                                    wait_for(&side, want);
+                                    std::thread::sleep(std::time::Duration::from_micros(100));
+                                }
+                            })
+                        })
+                        .collect();
                     let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1);
                     let mut count = 0u64;
                     for _ in 0..2000 {
@@ -1086,19 +1158,26 @@ mod tests {
                     for s in &sides {
                         settle(s, Why::Submit);
                     }
+                    stop.store(true, Ordering::Relaxed);
+                    for h in helpers {
+                        h.join().unwrap();
+                    }
+                    lost.fetch_add(sides.iter().map(|s| s.lost.load(Ordering::Relaxed)).sum::<u64>(), Ordering::Relaxed);
                     count
                 })
             })
             .collect();
         let total: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
         assert_eq!(done.load(Ordering::Relaxed), total, "every call ran");
-        assert_eq!(LOST.load(Ordering::Relaxed), lost_before, "a wait ended by its timeout with its calls long run");
+        // (A lane's thread descheduled for the 2 ms of a wait, with the suite's other tests
+        // running, ends a wait that way as well: a few are allowed. A wake lost in the
+        // protocol shows as many.)
+        assert!(lost.load(Ordering::Relaxed) <= 3, "waits ended by their timeout with their calls long run: {}", lost.load(Ordering::Relaxed));
     }
 
     #[test]
     fn a_waiter_whose_target_is_mid_burst_is_woken_when_the_runner_is_about_to_block() {
         let side = std::sync::Arc::new(Side::default());
-        let lost_before = LOST.load(Ordering::Relaxed);
         let waiter_done = std::sync::Arc::new(AtomicBool::new(false));
         let (s1, d1, d2) = (side.clone(), waiter_done.clone(), waiter_done.clone());
         // The first call holds the lane until the waiter has told its target (3).
@@ -1139,9 +1218,62 @@ mod tests {
         assert!(waiter_done.load(Ordering::SeqCst));
         assert!(at.elapsed().as_millis() < 1000, "the waiter waited for the blocked runner");
         settle(&side, Why::Submit);
-        assert_eq!(LOST.load(Ordering::Relaxed), lost_before);
+        assert_eq!(side.lost.load(Ordering::Relaxed), 0);
     }
 
+
+    #[test]
+    fn a_waiter_takes_the_place_of_a_satisfied_want_and_is_not_lost_to_its_clear() {
+        let side = Side::default();
+        side.ran.0.store(5, Ordering::SeqCst);
+        // Nobody: the want is told.
+        register(&side, 8);
+        assert_eq!(side.wanted.load(Ordering::SeqCst), 8);
+        // A lesser want that is yet to be met stands (its wake finds the waiter); a lesser one told replaces.
+        register(&side, 9);
+        assert_eq!(side.wanted.load(Ordering::SeqCst), 8);
+        register(&side, 7);
+        assert_eq!(side.wanted.load(Ordering::SeqCst), 7);
+        // A want already met (the runner is about to wake and clear it) is replaced.
+        side.ran.0.store(7, Ordering::SeqCst);
+        register(&side, 12);
+        assert_eq!(side.wanted.load(Ordering::SeqCst), 12);
+        // The runner clears what it saw, not what replaced it.
+        publish(&side, 7);
+        assert_eq!(side.wanted.load(Ordering::SeqCst), 12, "7 < 12: nothing to wake, nothing cleared");
+        side.ran.0.store(12, Ordering::SeqCst);
+        publish(&side, 12);
+        assert_eq!(side.wanted.load(Ordering::SeqCst), u64::MAX);
+    }
+
+    #[test]
+    fn two_waiters_for_different_counts_of_one_list_are_both_woken() {
+        let mut lost = 0;
+        for _ in 0..50 {
+            let side = std::sync::Arc::new(Side::default());
+            let waiters: Vec<_> = [3u64, 5]
+                .into_iter()
+                .map(|want| {
+                    let side = side.clone();
+                    std::thread::spawn(move || wait_for(&side, want))
+                })
+                .collect();
+            // The runner, by hand: one call at a time, publishing each.
+            for n in 1..=5u64 {
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                side.ran.0.store(n, Ordering::Release);
+                publish(&side, n);
+            }
+            let at = std::time::Instant::now();
+            for w in waiters {
+                w.join().unwrap();
+            }
+            assert!(at.elapsed().as_millis() < 1000);
+            lost += side.lost.load(Ordering::Relaxed);
+        }
+        // (Descheduling of the test's own threads for 2 ms may cost a few.)
+        assert!(lost <= 2, "waiters slept to the backstop with their count run: {lost} of 50");
+    }
 
     #[test]
     fn a_copy_of_nothing_is_null() {

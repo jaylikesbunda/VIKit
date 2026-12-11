@@ -214,6 +214,16 @@ pub(crate) const STAGE_COMPUTE: u8 = 1 << 0;
 pub(crate) const STAGE_DRAW: u8 = 1 << 1;
 pub(crate) const STAGE_ALL: u8 = STAGE_COMPUTE | STAGE_DRAW;
 
+/// The stage a bind (a draw, mesh dispatch, dispatch or indirect execution)
+/// records work of: what `HostList::note_stage` is told. Everything else a
+/// host list records that is shading work (a vendor pass, a ray-tracing build or
+/// trace) of no known stage notes [`STAGE_ALL`]; copies, clears, resolves, queries
+/// and state setters are no shading stage (the narrowing only touches the
+/// shading bits of a SyncBefore, and keeps any other bit of it).
+pub(crate) const fn bind_stage(compute: bool) -> u8 {
+    if compute { STAGE_COMPUTE } else { STAGE_DRAW }
+}
+
 fn switch_off(name: &str) -> bool {
     matches!(std::env::var(name).ok().as_deref().map(str::trim), Some("0" | "off"))
 }
@@ -228,16 +238,23 @@ pub(crate) fn narrow_on() -> bool {
     *ON.get_or_init(|| !switch_off("LARP_BARRIERS_NARROW"))
 }
 
-/// `LARP_BARRIERS_LAZY=0|off`: title buffer barriers recorded where they
-/// stand, never held past compute dispatches (`crate::barrierhold`).
+/// `LARP_BARRIERS_LAZY=1|on` (default off): title buffer barriers held past
+/// compute dispatches that touch none of their buffers
+/// (`crate::barrierhold`). Measured on: every held set was one call that the
+/// next dispatch (the consumer the barrier was made for) or the next command
+/// flushed alone, so no call was saved and the hold was overhead.
 pub(crate) fn lazy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !switch_off("LARP_BARRIERS_LAZY"))
+    *ON.get_or_init(|| lazy_setting(std::env::var("LARP_BARRIERS_LAZY").ok().as_deref()))
+}
+
+fn lazy_setting(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
 }
 
 /// Counters of what the narrowing and the deferral did, reported with the
 /// depth twins' line ([`periodic_scope`]).
-pub(crate) static SCOPE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) static SCOPE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 pub(crate) const SC_NARROWED: usize = 0;
 pub(crate) const SC_LAZY_HELD: usize = 1;
 pub(crate) const SC_FLUSH_OVERLAP: usize = 2;
@@ -246,6 +263,15 @@ pub(crate) const SC_SRV_COPY_OMITTED: usize = 4;
 pub(crate) const SC_TWIN_GLOBALS_OMITTED: usize = 5;
 pub(crate) const SC_CLAMP_OWN: usize = 6;
 pub(crate) const SC_UAV_NARROWED: usize = 7;
+/// Title calls that joined a held set (each took no `Barrier` call of its own).
+pub(crate) const SC_LAZY_MERGED: usize = 8;
+/// Barriers recorded on a direct list with one shading stage dirty / with both
+/// (narrowing is possible only in the first case).
+pub(crate) const SC_DIRTY_ONE: usize = 9;
+pub(crate) const SC_DIRTY_BOTH: usize = 10;
+/// Buffer barriers a compute-only UAV narrowing would have taken, but a
+/// graphics pipeline that stores to buffers exists.
+pub(crate) const SC_UAV_LATCHED: usize = 11;
 
 pub(crate) fn count_scope(i: usize, n: u64) {
     if n != 0 {
@@ -271,19 +297,21 @@ pub(crate) fn periodic_scope() {
     *last = std::time::Instant::now();
     drop(last);
     let v = |i: usize| SCOPE[i].load(Relaxed);
-    let flushes = v(SC_FLUSH_OVERLAP) + v(SC_FLUSH_OTHER);
     tracing::info!(
         "barriers: narrowed {}, uav narrowed {}, lazy held {}, lazy flushed-overlap {}, lazy flushed-other {}, calls saved {}, \
-         srv copy omitted {}, twin globals omitted {}, clamp own {}",
+         srv copy omitted {}, twin globals omitted {}, clamp own {}, dirty one stage {}, dirty both {}, uav latched {}",
         v(SC_NARROWED),
         v(SC_UAV_NARROWED),
         v(SC_LAZY_HELD),
         v(SC_FLUSH_OVERLAP),
         v(SC_FLUSH_OTHER),
-        v(SC_LAZY_HELD).saturating_sub(flushes),
+        v(SC_LAZY_MERGED),
         v(SC_SRV_COPY_OMITTED),
         v(SC_TWIN_GLOBALS_OMITTED),
         v(SC_CLAMP_OWN),
+        v(SC_DIRTY_ONE),
+        v(SC_DIRTY_BOTH),
+        v(SC_UAV_LATCHED),
     );
 }
 
@@ -1734,8 +1762,17 @@ fn record_for_list(list: &HostList, globals: &mut [Global], buffers: &mut [Buffe
         record_with_buffers(&list.list7, globals, buffers, textures);
         return;
     }
-    let n = narrow_for_stages(list.dirty_stages(), globals, buffers);
-    let u = narrow_compute_uav(any_gfx_buffer_store_pso(), buffers);
+    let dirty = list.dirty_stages();
+    count_scope(if dirty == STAGE_ALL { SC_DIRTY_BOTH } else { SC_DIRTY_ONE }, 1);
+    let n = narrow_for_stages(dirty, globals, buffers);
+    let latched = any_gfx_buffer_store_pso();
+    if latched {
+        count_scope(
+            SC_UAV_LATCHED,
+            buffers.iter().filter(|b| b.access[0] == ACCESS_UNORDERED_ACCESS && b.sync[0] & SYNC_ALL == 0).count() as u64,
+        );
+    }
+    let u = narrow_compute_uav(latched, buffers);
     count_scope(SC_NARROWED, n);
     count_scope(SC_UAV_NARROWED, u);
     record_with_buffers(&list.list7, globals, buffers, textures);
@@ -2504,6 +2541,63 @@ mod tests {
             assert_eq!(compute.access[1] & GRAPHICS_ACCESS, 0);
         }
     }
+
+    /// The stages a list notes and drains, as `HostList` does.
+    fn after(dirty: u8, notes: &[u8]) -> u8 {
+        notes.iter().fold(dirty, |d, n| d | n)
+    }
+
+    fn all_shading_buffer() -> Buffer {
+        Buffer::test(1, [SYNC_ALL_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE])
+    }
+
+    #[test]
+    fn stage_notes_per_command_kind_decide_what_a_buffer_barrier_narrows_to() {
+        // A drained list, then dispatches alone: compute.
+        let mut b = [all_shading_buffer()];
+        let dirty = after(0, &[bind_stage(true), bind_stage(true)]);
+        assert_eq!(narrow_for_stages(dirty, &mut [], &mut b), 1);
+        assert_eq!(b[0].sync[0], SYNC_COMPUTE_SHADING | SYNC_RAYTRACING);
+        // Draws alone: the graphics stages.
+        let mut b = [all_shading_buffer()];
+        let dirty = after(0, &[bind_stage(false)]);
+        assert_eq!(narrow_for_stages(dirty, &mut [], &mut b), 1);
+        assert_eq!(b[0].sync[0], SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING);
+        // A draw and a dispatch, or a pass of no known stage (a vendor pass, a build): nothing.
+        for notes in [vec![bind_stage(true), bind_stage(false)], vec![bind_stage(true), STAGE_ALL]] {
+            let mut b = [all_shading_buffer()];
+            assert_eq!(narrow_for_stages(after(0, &notes), &mut [], &mut b), 0);
+            assert_eq!(b[0].sync[0], SYNC_ALL_SHADING);
+        }
+        // A list that opens, resets, is reopened or is cut stands at ALL: its first barrier never narrows.
+        let mut b = [all_shading_buffer()];
+        assert_eq!(narrow_for_stages(STAGE_ALL, &mut [], &mut b), 0);
+        // Only a barrier that drains a stage clears it; one that does not leaves it.
+        let drain = global([SYNC_ALL_SHADING, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert_eq!(drained_stages(&[drain]), STAGE_COMPUTE | STAGE_DRAW);
+        let not = global([SYNC_ALL_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(drained_stages(&[not]), 0);
+    }
+
+    #[test]
+    fn a_list_that_notes_every_stage_never_narrows_which_is_what_the_counters_show() {
+        // Draws and dispatches interleaved with no draining barrier between: ALL, nothing narrows.
+        let mut dirty = STAGE_ALL;
+        for _ in 0..4 {
+            dirty = after(dirty, &[bind_stage(true), bind_stage(false)]);
+            let mut b = [all_shading_buffer()];
+            assert_eq!(narrow_for_stages(dirty, &mut [], &mut b), 0);
+        }
+    }
+
+    #[test]
+    fn the_lazy_hold_is_off_unless_asked_for() {
+        assert!(!lazy_setting(None));
+        assert!(!lazy_setting(Some("0")));
+        assert!(!lazy_setting(Some("")));
+        assert!(lazy_setting(Some("1")));
+        assert!(lazy_setting(Some(" on ")));
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2731,6 +2825,7 @@ pub(crate) mod stats {
             c[SYNC_418],
         );
     }
+
 }
 
 #[cfg(test)]

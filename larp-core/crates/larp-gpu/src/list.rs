@@ -222,6 +222,7 @@ fn with_state_as(this: This, settle: bool, flush: bool, f: impl FnOnce(&crate::h
         if flush {
             list.flush_held(crate::barrierhold::Flush::Other);
         }
+        crate::lane::before_block(); // the lock may block: a lane publishes what it ran
         guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if settle {
             guard.settle_detached();
@@ -273,7 +274,12 @@ pub(crate) fn rt_boundary<R>(
     let before = list.earlier.last().map_or(after, |p| &p.host);
     before.flush_held(crate::barrierhold::Flush::Other);
     after.flush_held(crate::barrierhold::Flush::Other);
-    Some(f(before, after))
+    let done = f(before, after);
+    // What the caller records for the cut (submission-side work of the builds) is of no
+    // one stage.
+    before.note_stage(crate::barriers::STAGE_ALL);
+    after.note_stage(crate::barriers::STAGE_ALL);
+    Some(done)
 }
 
 /// `LARP_RT_BUILD_QUEUE=compute`: a trace is recorded into title list `this` next: the list is
@@ -300,6 +306,7 @@ pub(crate) fn rt_trace_cut(this: This) -> bool {
     let Some(after) = list.host.as_ref() else { return false };
     after.flush_held(crate::barrierhold::Flush::Other);
     after.rt_wait_before(own);
+    after.note_stage(crate::barriers::STAGE_ALL);
     crate::rt::buildq::trace_cut();
     true
 }
@@ -499,6 +506,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     host.flush_held(crate::barrierhold::Flush::Other);
     let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Rt); // `LARP_SUBMIT_SPLIT`
+    crate::lane::before_block(); // the lock may block: a lane publishes what it ran
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.settle_detached();
     let done = f(host, &mut state);

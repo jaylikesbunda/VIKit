@@ -1,4 +1,4 @@
-//! `LARP_BARRIERS_LAZY` (default on; `=0`: no deferral): title buffer
+//! `LARP_BARRIERS_LAZY` (default off; `=1`: deferral): title buffer
 //! barriers held past compute dispatches that touch none of their buffers
 //! (ported in idea from Velox `bb1b3fa`, GPL-3.0-or-later; larp's design is
 //! simpler and stricter).
@@ -53,7 +53,6 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.buffers.is_empty()
     }
@@ -162,6 +161,19 @@ mod tests {
         let all = held.take();
         assert_eq!(all.len(), 3);
         assert!(held.is_empty() && held.ranges().is_empty());
+    }
+
+    #[test]
+    fn a_call_that_joins_a_set_is_told_so_and_counts_as_a_call_saved() {
+        let mut held = Held::default();
+        // The first call of a set takes the flush's call; each later one takes none.
+        let joins = |h: &Held| !h.is_empty();
+        assert!(!joins(&held));
+        assert!(held.add(&[buffer(1)], &[Some((0, 8))]));
+        assert!(joins(&held));
+        assert!(held.add(&[buffer(2)], &[Some((16, 24))]));
+        assert_eq!(held.take().len(), 2, "one flush for two calls");
+        assert!(!joins(&held));
     }
 
     #[test]
