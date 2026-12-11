@@ -8,6 +8,7 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - A run now ends with one stdout line, `pipelines      in play: N made at first draw (C compiled, B from saved blobs), waited W ms, D draws dropped`, counting pipelines made at their first draw in the world (counted with `LARP_WARM=used`).
 - `larp run --warm` names the checkpoint fields that differ when a prepare checkpoint does not match, in one `warm           checkpoint: ...` line.
 - `larp prepare` and `larp run --warm` compute the checkpoint's executable digest with one shared function, so a checkpoint made for a title named only by its source path (`--title-source`, `LARP_TITLE_SOURCE_EXE`) matches the run that follows.
+- `larp prepare` now makes the quad mask variant of every recipe drawing to a target set a variant was drawn with, as the run does at startup, instead of only the pack's listed keys; checkpoints written before this count as not complete, and the launcher shows them as prepared for an older version.
 
 ### Launcher
 - New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.

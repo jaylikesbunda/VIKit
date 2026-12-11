@@ -36,6 +36,11 @@ pub struct Checkpoint {
     pub complete: bool,
     pub runtime_version: Option<String>,
     pub done_count: u64,
+    /// The header names the quad variant rule (`quad_variants=`). A
+    /// checkpoint without it was written before preparation made those
+    /// variants and does not cover what a run asks for.
+    #[serde(skip)]
+    pub has_quad_rule: bool,
 }
 
 /// What the game page shows about a game's preparation.
@@ -81,6 +86,7 @@ pub fn parse(text: impl BufRead) -> Checkpoint {
                         _ => Tier::None,
                     }
                 }
+                "quad_variants" => out.has_quad_rule = true,
                 "complete" => out.complete = value.trim() == "true",
                 "runtime_version" if !value.trim().is_empty() => {
                     out.runtime_version = Some(value.trim().to_owned())
@@ -125,7 +131,8 @@ pub fn status(settings: &GlobalSettings, game: &GameEntry) -> PrepareStatus {
     let checkpoint = std::fs::File::open(&file)
         .map(|f| parse(BufReader::new(f)))
         .unwrap_or_default();
-    let stale = checkpoint.tier != Tier::None && is_stale(modified(&file), modified(&runtime));
+    let stale = checkpoint.tier != Tier::None
+        && (is_stale(modified(&file), modified(&runtime)) || !checkpoint.has_quad_rule);
     PrepareStatus {
         supported: true,
         checkpoint,
@@ -155,6 +162,14 @@ mod tests {
         let playable = parse(sample("playable", "false").as_bytes());
         assert_eq!(playable.tier, Tier::Playable);
         assert!(!playable.complete);
+    }
+
+    #[test]
+    fn checkpoint_without_the_quad_rule_is_marked() {
+        let old = parse(sample("full", "true").as_bytes());
+        assert!(old.complete && !old.has_quad_rule);
+        let new = parse(sample("full", "true").replace("settings_hash=cc", "settings_hash=cc\nquad_variants=2").as_bytes());
+        assert!(new.complete && new.has_quad_rule);
     }
 
     #[test]
@@ -193,6 +208,7 @@ mod tests {
                 complete: true,
                 runtime_version: Some("0.2.0".into()),
                 done_count: 4,
+                has_quad_rule: true,
             },
             stale: false,
         })

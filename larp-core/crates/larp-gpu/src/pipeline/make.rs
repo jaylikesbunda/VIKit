@@ -1027,7 +1027,7 @@ pub(crate) fn warm_listed() -> (u64, u64, u64) {
             continue;
         };
         let graphics = listed.graphics();
-        let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+        let variant = draws_to_quad_set(graphics.as_ref().map(|g| g.target_set()).as_deref(), &target_sets);
         let p = shared(Pending::new(shaders, graphics));
         queue(&p);
         if variant {
@@ -1146,6 +1146,26 @@ fn next_urgent() -> Arc<Pending> {
     }
 }
 
+/// The target sets ([`GraphicsState::target_set`]) whose pipelines get a quad
+/// mask variant: those some pipeline with a key in `with_variant` draws to.
+/// `entries` are each pipeline's key and target set (`None` for a compute
+/// pipeline). [`listed`] and the offline preparation both choose by this.
+pub(crate) fn quad_target_sets(
+    entries: impl IntoIterator<Item = (String, Option<String>)>,
+    with_variant: &HashSet<String>,
+) -> HashSet<String> {
+    entries
+        .into_iter()
+        .filter(|(key, _)| with_variant.contains(key))
+        .filter_map(|(_, set)| set)
+        .collect()
+}
+
+/// Whether a pipeline drawing to `target_set` gets a quad mask variant.
+pub(crate) fn draws_to_quad_set(target_set: Option<&str>, sets: &HashSet<String>) -> bool {
+    target_set.is_some_and(|set| sets.contains(set))
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -1175,11 +1195,10 @@ fn listed() {
         warm::listed(list.len());
         let containers = super::created::containers();
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        let target_sets = quad_target_sets(
+            list.iter().map(|listed| (listed.key(), listed.graphics().map(|g| g.target_set()))),
+            &with_variant,
+        );
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1192,7 +1211,7 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let variant = draws_to_quad_set(graphics.as_ref().map(|g| g.target_set()).as_deref(), &target_sets);
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);
             // `LARP_FIRST_DRAW`'s shader sets of the listed and drawn.

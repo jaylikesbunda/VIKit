@@ -78,6 +78,8 @@ pub struct PrepareReport {
     pub cache_hits: u64,
     pub compiled: u64,
     pub failed: u64,
+    /// Selected pipelines that also get a quad mask variant.
+    pub quad_variants: u64,
     pub translated: u64,
     pub translation_cache_hits: u64,
     pub samplers_primed: u64,
@@ -275,9 +277,15 @@ fn adapter_identity() -> String {
     crate::host::adapter_identity().unwrap_or_else(|| "unknown-adapter".to_owned())
 }
 
+/// Which pipelines a preparation makes quad mask variants of. A checkpoint
+/// written under another rule (none before the field existed) does not
+/// describe the blobs a run asks for, so it counts as not complete. Raise it
+/// when the rule ([`quad_variant_keys`]) changes.
+const QUAD_VARIANT_RULE: u32 = 2;
+
 fn stamp(tier: Tier, pack: &str, exe: &str, settings: &str) -> String {
     format!(
-        "runtime_version={}\npack_digest={pack}\nexecutable_digest={exe}\nadapter={}\nsettings_hash={settings}\ntier={}",
+        "runtime_version={}\npack_digest={pack}\nexecutable_digest={exe}\nadapter={}\nsettings_hash={settings}\nquad_variants={QUAD_VARIANT_RULE}\ntier={}",
         runtime_version(),
         adapter_identity(),
         tier.as_str()
@@ -540,22 +548,7 @@ fn emit_translate_progress(done: u64, total: u64, started: Instant) {
 fn select_records(options: &PrepareOptions) -> Result<Vec<Listed>, String> {
     let mut selected = Vec::new();
     for record in &options.records {
-        let shaders: Vec<(&'static str, String)> = record
-            .shaders
-            .iter()
-            .map(|(stage, hash)| {
-                let stage = match stage.as_str() {
-                    "vertex" => "vertex",
-                    "pixel" => "pixel",
-                    "compute" => "compute",
-                    "mesh" => "mesh",
-                    other => return Err(format!("recipe has unsupported stage '{other}'")),
-                };
-                Ok((stage, hash.clone()))
-            })
-            .collect::<Result<_, String>>()?;
-        let state = record.state.clone();
-        let listed = Listed::from_parts(shaders, state);
+        let listed = listed_of(record)?;
         if options.tier == Tier::Playable {
             let compute = matches!(listed.shaders.as_slice(), [(stage, _)] if *stage == "compute");
             let key = listed.key();
@@ -574,6 +567,50 @@ fn select_records(options: &PrepareOptions) -> Result<Vec<Listed>, String> {
         ));
     }
     Ok(selected)
+}
+
+/// The recipe as a listed creation, as [`select_records`] builds it.
+fn listed_of(record: &RecipeRecord) -> Result<Listed, String> {
+    let shaders: Vec<(&'static str, String)> = record
+        .shaders
+        .iter()
+        .map(|(stage, hash)| {
+            let stage = match stage.as_str() {
+                "vertex" => "vertex",
+                "pixel" => "pixel",
+                "compute" => "compute",
+                "mesh" => "mesh",
+                other => return Err(format!("recipe has unsupported stage '{other}'")),
+            };
+            Ok((stage, hash.clone()))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Listed::from_parts(shaders, record.state.clone()))
+}
+
+/// The keys of the `selected` recipes that get a quad mask variant: those
+/// drawing to a target set some recipe with a key in `quad_keys` draws to
+/// (`super::make::quad_target_sets`, the rule the run applies to its listed
+/// pipelines). The sets come from every recipe, so a playable selection gets
+/// variants only for the recipes it already holds.
+fn quad_variant_keys(
+    options: &PrepareOptions,
+    selected: &[Listed],
+    quad_keys: &HashSet<String>,
+) -> Result<HashSet<String>, String> {
+    let sets_of = |listed: &Listed| (listed.key(), listed.graphics().map(|g| g.target_set()));
+    let all = options.records.iter().map(listed_of).collect::<Result<Vec<_>, _>>()?;
+    let sets = super::make::quad_target_sets(all.iter().map(sets_of), quad_keys);
+    Ok(variant_keys(selected.iter().map(sets_of), &sets))
+}
+
+/// The keys among `selected` (key and target set) drawing to one of `sets`.
+fn variant_keys(selected: impl IntoIterator<Item = (String, Option<String>)>, sets: &HashSet<String>) -> HashSet<String> {
+    selected
+        .into_iter()
+        .filter(|(_, set)| super::make::draws_to_quad_set(set.as_deref(), sets))
+        .map(|(key, _)| key)
+        .collect()
 }
 
 fn shaders_for(record: &Listed, containers: &HashMap<String, Vec<u8>>) -> Result<Vec<Arc<Shader>>, String> {
@@ -672,6 +709,10 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     }
     let selected = select_records(&options)?;
     report.planned_title_pipelines = selected.len() as u64;
+    // The manifest's quad keys and the ones this machine's runs noted.
+    let mut quad_keys = options.quad_keys.clone();
+    quad_keys.extend(super::created::quads());
+    let variant_keys = quad_variant_keys(&options, &selected, &quad_keys)?;
     let checkpoint_path = if options.checkpoint.as_os_str().is_empty() {
         default_checkpoint()
     } else {
@@ -783,6 +824,7 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     let mut native_names = HashSet::new();
     let mut queued = Vec::new();
     let mut already = 0u64;
+    let mut quad_blobs: HashMap<String, String> = HashMap::new();
     for listed in &selected {
         let key = listed.key();
         let shaders = match shaders_for(listed, &options.containers) {
@@ -799,17 +841,24 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         if let Some(name) = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), false) {
             native_names.insert(name);
         }
-        let quad = options.quad_keys.contains(&key);
+        let quad = variant_keys.contains(&key);
+        let mut quad_name = None;
         if quad {
             if let Some(pixel) = shaders.iter().find(|s| s.stage == "pixel") {
                 let _ = pixel.quad_translated();
             }
-            if let Some(name) = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), true) {
-                native_names.insert(name);
+            quad_name = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), true);
+            if let Some(name) = &quad_name {
+                native_names.insert(name.clone());
+                report.quad_variants += 1;
+                quad_blobs.insert(key.clone(), name.clone());
             }
         }
-        if CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).done.contains(&key)
-            || super::blobs::has_blob_for_key(&key)
+        // A key is done only with its variant's blob there too.
+        let variant_there = quad_name.as_ref().map_or(true, |name| super::blobs::has_blob_name(name));
+        if variant_there
+            && (CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).done.contains(&key)
+                || super::blobs::has_blob_for_key(&key))
         {
             already += 1;
             note_key_cached(&key);
@@ -954,6 +1003,7 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
             .filter(|listed| {
                 let key = listed.key();
                 c.done.contains(&key)
+                    && quad_blobs.get(&key).map_or(true, |name| super::blobs::has_blob_name(name))
             })
             .count() as u64
     };
@@ -976,7 +1026,7 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     }
     report.elapsed_ms = began.elapsed().as_millis() as u64;
     emit(&format!(
-        "{{\"event\":\"prepare_result\",\"tier\":\"{}\",\"complete\":{},\"paused\":{},\"cancelled\":{},\"planned_title_pipelines\":{},\"unique_native_descriptors\":{},\"aliases_saved\":{},\"root_sigs_interned\":{},\"d3d12_pso_calls\":{},\"cache_hits\":{},\"compiled\":{},\"failed\":{},\"translated\":{},\"translation_cache_hits\":{},\"samplers\":{},\"skipped_complete\":{},\"done\":{},\"elapsed_ms\":{},\"translation_ms\":{},\"root_signature_ms\":{},\"driver_wait_ms\":{},\"driver_compile_ms\":{},\"blob_write_ms\":{}}}",
+        "{{\"event\":\"prepare_result\",\"tier\":\"{}\",\"complete\":{},\"paused\":{},\"cancelled\":{},\"planned_title_pipelines\":{},\"unique_native_descriptors\":{},\"aliases_saved\":{},\"root_sigs_interned\":{},\"d3d12_pso_calls\":{},\"cache_hits\":{},\"compiled\":{},\"failed\":{},\"quad_variants\":{},\"translated\":{},\"translation_cache_hits\":{},\"samplers\":{},\"skipped_complete\":{},\"done\":{},\"elapsed_ms\":{},\"translation_ms\":{},\"root_signature_ms\":{},\"driver_wait_ms\":{},\"driver_compile_ms\":{},\"blob_write_ms\":{}}}",
         report.tier,
         report.complete,
         report.pause_requested,
@@ -989,6 +1039,7 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         report.cache_hits,
         report.compiled,
         report.failed,
+        report.quad_variants,
         report.translated,
         report.translation_cache_hits,
         report.samplers_primed,
@@ -1038,10 +1089,72 @@ mod mismatch_tests {
     }
 
     #[test]
+    fn checkpoint_from_before_the_quad_rule_is_not_complete() {
+        use super::{stamp, Tier};
+        let wanted = stamp(Tier::Full, "aa", "bb", "cc");
+        assert!(wanted.contains("quad_variants="), "{wanted}");
+        // What an earlier preparation wrote: the same stamp without the field.
+        let old: String = wanted.lines().filter(|l| !l.starts_with("quad_variants=")).collect::<Vec<_>>().join("\n");
+        assert_eq!(mismatch_reason(&wanted, true, 3, &wanted, None), None);
+        let why = mismatch_reason(&old, true, 3, &wanted, None).unwrap();
+        assert!(why.contains("quad_variants (missing in checkpoint)"), "{why}");
+        // A playable run does not take the old full stamp either.
+        let playable = stamp(Tier::Playable, "aa", "bb", "cc");
+        assert!(mismatch_reason(&old, true, 3, &playable, Some(&wanted)).is_some());
+    }
+
+    #[test]
     fn missing_incomplete_and_empty() {
         assert!(mismatch_reason("", false, 0, WANTED, None).unwrap().contains("none found"));
         assert!(mismatch_reason(WANTED, false, 5, WANTED, None).unwrap().contains("not complete (5"));
         assert!(mismatch_reason(WANTED, true, 0, WANTED, None).unwrap().contains("no pipelines"));
+    }
+}
+
+#[cfg(test)]
+mod quad_variant_tests {
+    use super::variant_keys;
+    use crate::pipeline::make::quad_target_sets;
+    use std::collections::HashSet;
+
+    fn rows(items: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        items.iter().map(|(k, s)| (k.to_string(), s.map(str::to_owned))).collect()
+    }
+
+    fn recipes() -> Vec<(String, Option<String>)> {
+        rows(&[
+            ("a", Some("gbuffer")),
+            ("b", Some("gbuffer")),
+            ("c", Some("gbuffer")),
+            ("d", Some("shadow")),
+            ("e", None),
+        ])
+    }
+
+    #[test]
+    fn recipes_drawing_to_a_quad_target_set_get_a_variant() {
+        let quads: HashSet<String> = ["a".to_owned()].into();
+        let sets = quad_target_sets(recipes(), &quads);
+        assert_eq!(sets, ["gbuffer".to_owned()].into());
+        let keys = variant_keys(recipes(), &sets);
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        keys.sort();
+        // `d` draws elsewhere and `e` is a compute pipeline.
+        assert_eq!(keys, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn no_quad_keys_no_variants() {
+        let sets = quad_target_sets(recipes(), &HashSet::new());
+        assert!(variant_keys(recipes(), &sets).is_empty());
+    }
+
+    #[test]
+    fn a_smaller_selection_gets_variants_for_what_it_holds() {
+        let quads: HashSet<String> = ["a".to_owned()].into();
+        let sets = quad_target_sets(recipes(), &quads);
+        let playable = rows(&[("a", Some("gbuffer")), ("d", Some("shadow"))]);
+        assert_eq!(variant_keys(playable, &sets), ["a".to_owned()].into());
     }
 }
 
