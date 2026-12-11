@@ -283,9 +283,14 @@ fn adapter_identity() -> String {
 /// when the rule ([`quad_variant_keys`]) changes.
 const QUAD_VARIANT_RULE: u32 = 2;
 
+/// How a preparation names the blobs it saves. Raised from 1 (names without
+/// the static samplers' places, which no run asks for): a checkpoint written
+/// before does not describe the blobs a run asks for.
+const NAMING_RULE: u32 = 2;
+
 fn stamp(tier: Tier, pack: &str, exe: &str, settings: &str) -> String {
     format!(
-        "runtime_version={}\npack_digest={pack}\nexecutable_digest={exe}\nadapter={}\nsettings_hash={settings}\nquad_variants={QUAD_VARIANT_RULE}\ntier={}",
+        "runtime_version={}\npack_digest={pack}\nexecutable_digest={exe}\nadapter={}\nsettings_hash={settings}\nquad_variants={QUAD_VARIANT_RULE}\nnames={NAMING_RULE}\ntier={}",
         runtime_version(),
         adapter_identity(),
         tier.as_str()
@@ -704,9 +709,6 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     // the derived table has been written.
     // SAFETY: no pipeline worker exists yet.
     unsafe { std::env::set_var("LARP_DEFER_SAMPLER_PRIME", "1") };
-    // A pipeline made with a stub-like blob is made once more from it, so a
-    // key is not done with a blob that makes the run compile again.
-    super::blobs::verify_stubs(true);
     if !crate::host::ensure() {
         return Err("no D3D12 device is available for preparation".into());
     }
@@ -827,6 +829,8 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     let mut native_names = HashSet::new();
     let mut queued = Vec::new();
     let mut already = 0u64;
+    let mut with_samplers = 0u64;
+    let mut named_with_places = 0u64;
     let mut quad_blobs: HashMap<String, String> = HashMap::new();
     for listed in &selected {
         let key = listed.key();
@@ -841,10 +845,18 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
         for shader in &shaders {
             let _ = shader.translated();
         }
-        if let Some(name) = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), false) {
-            native_names.insert(name);
-        }
         let quad = variant_keys.contains(&key);
+        let base_name = HostPipeline::blob_name_if_translated(&shaders, graphics.as_deref(), false);
+        if let Some(name) = &base_name {
+            native_names.insert(name.clone());
+        }
+        let (has_samplers, has_places) = sampler_places_of(&shaders);
+        if has_samplers {
+            with_samplers += 1;
+            if base_name.is_some() && has_places {
+                named_with_places += 1;
+            }
+        }
         let mut quad_name = None;
         if quad {
             if let Some(pixel) = shaders.iter().find(|s| s.stage == "pixel") {
@@ -857,17 +869,27 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
                 quad_blobs.insert(key.clone(), name.clone());
             }
         }
-        // A key is done only with its variant's blob there too.
-        let variant_there = quad_name.as_ref().map_or(true, |name| super::blobs::has_blob_name(name));
-        if variant_there
-            && (CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()).done.contains(&key)
-                || super::blobs::has_blob_for_key(&key))
-        {
+        // A key is done only when the blob under the name computed now is on
+        // disk, and its variant's too. An index entry or a checkpoint row
+        // from an earlier naming does not say that.
+        let there = base_name.as_ref().is_some_and(|name| super::blobs::has_blob_name(name))
+            && quad_name.as_ref().map_or(true, |name| super::blobs::has_blob_name(name));
+        if there {
             already += 1;
             note_key_cached(&key);
             continue;
         }
         queued.push((key, shaders, graphics, quad));
+    }
+    if with_samplers > 0 {
+        let line = format!(
+            "prepare: {with_samplers} keys have static samplers, {named_with_places} of their names include sampler places"
+        );
+        if named_with_places == with_samplers || !sampler_places_expected() {
+            tracing::info!("{line}");
+        } else {
+            tracing::warn!("{line}; a run on this adapter names them with places");
+        }
     }
     report.unique_native_descriptors = native_names.len() as u64;
     report.aliases_saved = report
@@ -1059,6 +1081,29 @@ pub fn run(options: PrepareOptions) -> Result<PrepareReport, String> {
     Ok(report)
 }
 
+/// Whether any stage of a pipeline has static samplers, and whether the
+/// places of all of them are known and non-empty (what a run on NVIDIA
+/// puts in the pipeline's name).
+fn sampler_places_of(shaders: &[Arc<Shader>]) -> (bool, bool) {
+    let mut has = false;
+    let mut places = true;
+    for shader in shaders {
+        let Some(t) = shader.translated.get().and_then(|t| t.as_ref()) else { continue };
+        let samplers = &t.host.static_samplers;
+        if samplers.is_empty() {
+            continue;
+        }
+        has = true;
+        places &= super::samplers::places(samplers).is_some_and(|p| !p.is_empty());
+    }
+    (has, places)
+}
+
+/// Whether this adapter names static samplers with places (NVIDIA, not Wine).
+fn sampler_places_expected() -> bool {
+    !crate::host::on_wine() && crate::host::adapter_vendor() == Some(0x10de)
+}
+
 /// Read the default checkpoint's header only, for diagnostics.
 pub fn checkpoint_summary() -> Option<String> {
     let (header, done, complete) = read_checkpoint(&default_checkpoint());
@@ -1105,6 +1150,19 @@ mod mismatch_tests {
         // A playable run does not take the old full stamp either.
         let playable = stamp(Tier::Playable, "aa", "bb", "cc");
         assert!(mismatch_reason(&old, true, 3, &playable, Some(&wanted)).is_some());
+    }
+
+    #[test]
+    fn checkpoint_from_before_the_naming_rule_is_not_complete() {
+        use super::{stamp, Tier};
+        let wanted = stamp(Tier::Full, "aa", "bb", "cc");
+        assert!(wanted.contains("\nnames=2\n"), "{wanted}");
+        let old: String = wanted.lines().filter(|l| !l.starts_with("names=")).collect::<Vec<_>>().join("\n");
+        let why = mismatch_reason(&old, true, 3, &wanted, None).unwrap();
+        assert!(why.contains("names (missing in checkpoint)"), "{why}");
+        let v1 = old.replace("tier=full", "names=1\ntier=full");
+        let why = mismatch_reason(&v1, true, 3, &wanted, None).unwrap();
+        assert!(why.contains("names (checkpoint 1, run 2)"), "{why}");
     }
 
     #[test]

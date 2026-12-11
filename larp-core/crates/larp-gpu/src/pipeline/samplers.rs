@@ -6,10 +6,22 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 type Words = [u32; 10];
 
+/// What names a pipeline's static samplers on this machine. Set once, by
+/// [`prime_table`] and nowhere else: until it is set, nothing is known and
+/// [`places`] gives `None` for a pipeline with static samplers.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    /// Disk blobs carry the samplers' places (NVIDIA, a table to prime).
+    /// Off, they carry none, and the pipelines are named without.
+    needs: bool,
+    /// Every sampler of the table was made first, in table order.
+    complete: bool,
+    table: Vec<Words>,
+}
+
 struct Primed {
     _roots: Vec<ID3D12RootSignature>,
-    table: Vec<Words>,
-    complete: bool,
+    plan: Plan,
 }
 
 // SAFETY: D3D12 objects are free-threaded and held after startup.
@@ -17,11 +29,12 @@ unsafe impl Send for Primed {}
 unsafe impl Sync for Primed {}
 
 static PRIMED: OnceLock<Primed> = OnceLock::new();
-static NEEDS_PRIMING: OnceLock<bool> = OnceLock::new();
 
 pub(crate) fn prime(device: &ID3D12Device, vendor: Option<u32>) {
+    // A prepare derives the table from its translations and calls
+    // `prime_table` itself. Deferring decides nothing: a latch set here would
+    // stand for the whole process.
     if std::env::var_os("LARP_DEFER_SAMPLER_PRIME").is_some() {
-        let _ = NEEDS_PRIMING.set(false);
         return;
     }
     let table = derived_table().unwrap_or_else(|| larp_shader::emit::static_samplers().to_vec());
@@ -32,29 +45,59 @@ pub(crate) fn prime(device: &ID3D12Device, vendor: Option<u32>) {
 /// table in a diagnostic build). Called after the device exists but before
 /// any PSO is made.
 pub(crate) fn prime_table(device: &ID3D12Device, vendor: Option<u32>, table: &[Words]) {
-    if table.is_empty() || crate::host::on_wine() || vendor.is_some_and(|v| v != 0x10de) {
-        let _ = NEEDS_PRIMING.set(false);
-        return;
-    }
-    let _ = NEEDS_PRIMING.set(true);
-    let mut roots = Vec::with_capacity(table.len());
-    if vendor.is_none() {
-        tracing::warn!("static samplers: adapter unknown; disk blobs with static samplers are disabled");
-        let _ = PRIMED.set(Primed { _roots: roots, table: table.to_vec(), complete: false });
-        return;
-    }
-    for words in table {
-        match root_with(device, words) {
-            Ok(root) => roots.push(root),
-            Err(e) => {
-                tracing::warn!(error = %e, sampler = ?words, "static samplers: initialization incomplete; disk blobs with static samplers are disabled");
-                let _ = PRIMED.set(Primed { _roots: roots, table: table.to_vec(), complete: false });
-                return;
+    let mut roots = Vec::new();
+    let verdict = verdict(table, crate::host::on_wine(), vendor);
+    let mut complete = false;
+    match verdict {
+        Verdict::Off => {}
+        Verdict::NoAdapter => {
+            tracing::warn!("static samplers: adapter unknown; disk blobs with static samplers are disabled");
+        }
+        Verdict::Prime => {
+            complete = true;
+            for words in table {
+                match root_with(device, words) {
+                    Ok(root) => roots.push(root),
+                    Err(e) => {
+                        tracing::warn!(error = %e, sampler = ?words, "static samplers: initialization incomplete; disk blobs with static samplers are disabled");
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = PRIMED.set(Primed { _roots: roots, table: table.to_vec(), complete: true });
+    let _ = PRIMED.set(Primed { _roots: roots, plan: plan_of(verdict, complete, table) });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    /// No priming: Wine, another vendor, or nothing to prime.
+    Off,
+    /// A table to prime, adapter unknown.
+    NoAdapter,
+    Prime,
+}
+
+fn verdict(table: &[Words], wine: bool, vendor: Option<u32>) -> Verdict {
+    if table.is_empty() || wine || vendor.is_some_and(|v| v != 0x10de) {
+        Verdict::Off
+    } else if vendor.is_none() {
+        Verdict::NoAdapter
+    } else {
+        Verdict::Prime
+    }
+}
+
+fn plan_of(verdict: Verdict, complete: bool, table: &[Words]) -> Plan {
+    match verdict {
+        Verdict::Off => Plan { needs: false, complete: false, table: Vec::new() },
+        Verdict::NoAdapter => Plan { needs: true, complete: false, table: table.to_vec() },
+        Verdict::Prime => Plan { needs: true, complete, table: table.to_vec() },
+    }
 }
 
 /// The table derived on this machine by `larp prepare`:
@@ -97,17 +140,23 @@ pub(crate) fn write_derived_table(table: &[Words]) -> Result<(), String> {
 }
 
 pub(crate) fn places(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
+    places_by(PRIMED.get().map(|p| &p.plan), samplers)
+}
+
+/// The places for `samplers` under `plan`; `None` when the name cannot be
+/// known (not primed yet, table incomplete, a sampler not in it).
+fn places_by(plan: Option<&Plan>, samplers: &[StaticSampler]) -> Option<Vec<u8>> {
     if samplers.is_empty() {
         return Some(Vec::new());
     }
-    if !*NEEDS_PRIMING.get()? {
+    let plan = plan?;
+    if !plan.needs {
         return Some(Vec::new());
     }
-    let primed = PRIMED.get()?;
-    if !primed.complete {
+    if !plan.complete {
         return None;
     }
-    places_in(&primed.table, samplers)
+    places_in(&plan.table, samplers)
 }
 
 /// One sampler's ten stable words, for the locally derived table.
@@ -179,5 +228,60 @@ mod tests {
                    Some([b"sampler places".as_slice(), &1u32.to_le_bytes(), &0u32.to_le_bytes()].concat()));
         assert_eq!(places_in(&table, &[sampler([2; 10])]), None);
         assert_eq!(places(&[]), Some(Vec::new()));
+    }
+
+    fn table() -> Vec<Words> {
+        vec![[0; 10], [1; 10], [2; 10]]
+    }
+
+    const NVIDIA: Option<u32> = Some(0x10de);
+
+    #[test]
+    fn deferred_then_primed_gives_the_places_a_run_gives() {
+        let t = table();
+        let samplers = [sampler(t[2]), sampler(t[0])];
+        // The deferral decides nothing: before the prime there are no places
+        // to name a pipeline by, and no "none needed" either.
+        assert_eq!(places_by(None, &samplers), None);
+        assert_eq!(places_by(None, &[]), Some(Vec::new()));
+        // After the prime with a complete table: what a run gives.
+        let v = verdict(&t, false, NVIDIA);
+        assert_eq!(v, Verdict::Prime);
+        let plan = plan_of(v, true, &t);
+        let got = places_by(Some(&plan), &samplers);
+        assert_eq!(got, places_in(&t, &samplers));
+        assert!(got.is_some_and(|name| name.len() > b"sampler places".len()));
+    }
+
+    #[test]
+    fn other_vendors_and_wine_name_without_places() {
+        let t = table();
+        let samplers = [sampler(t[1])];
+        for (wine, vendor) in [(false, Some(0x1002)), (false, Some(0x8086)), (true, NVIDIA), (true, None)] {
+            let v = verdict(&t, wine, vendor);
+            assert_eq!(v, Verdict::Off);
+            assert_eq!(places_by(Some(&plan_of(v, false, &t)), &samplers), Some(Vec::new()));
+        }
+        // Nothing to prime: also without places.
+        let v = verdict(&[], false, NVIDIA);
+        assert_eq!(places_by(Some(&plan_of(v, false, &[])), &samplers), Some(Vec::new()));
+    }
+
+    #[test]
+    fn incomplete_table_or_unknown_adapter_gives_none() {
+        let t = table();
+        let samplers = [sampler(t[1])];
+        // A root signature failed: not complete.
+        let plan = plan_of(Verdict::Prime, false, &t);
+        assert_eq!(places_by(Some(&plan), &samplers), None);
+        // Adapter unknown.
+        let v = verdict(&t, false, None);
+        assert_eq!(v, Verdict::NoAdapter);
+        assert_eq!(places_by(Some(&plan_of(v, false, &t)), &samplers), None);
+        // A sampler outside a complete table.
+        let plan = plan_of(Verdict::Prime, true, &t);
+        assert_eq!(places_by(Some(&plan), &[sampler([9; 10])]), None);
+        // No static samplers: always a name.
+        assert_eq!(places_by(Some(&plan), &[]), Some(Vec::new()));
     }
 }

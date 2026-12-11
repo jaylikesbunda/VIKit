@@ -1,4 +1,4 @@
-//! The proven switch set, on by default for `larp run` (7 Dec).
+//! The proven switch set, on by default for `larp run`, `prepare` and `warm` (7 Dec).
 //!
 //! [`apply`] is the first thing `main` does: before the logger, the profiler
 //! hook and the command line are touched, and before any thread of ours
@@ -20,8 +20,9 @@
 //! `LARP_DEFAULTS=off` (or `0`): nothing is set or removed (upstream behaviour unless
 //! switches are set by hand). Unset, `report` or anything else: the defaults
 //! apply. Either way one line says which names were defaulted and which were
-//! left as the user set them. Only for the `run` subcommand; `warm` applies
-//! the translation-affecting defaults it needs separately.
+//! left as the user set them. Only for the `run`, `prepare` and `warm`
+//! subcommands: the three translate and name pipelines, and must do it with
+//! exactly the same switches.
 
 /// The switch set of the best four-lap flight (F17), less its preference
 /// (`BORDERLESS`, `NO_VIGNETTE`), tooling (`DRIVE_*`, `MOUSE_CAPTURE`) and
@@ -119,15 +120,49 @@ pub struct Applied {
     line: Option<String>,
 }
 
-/// Whether the command line asks for `run` or `prepare` (the first
+/// Whether the command line asks for `run`, `prepare` or `warm` (the first
 /// argument that is not an option; the front end has no global options
-/// taking a value). Both paths must translate and compile with exactly the
-/// same switches.
+/// taking a value). All three paths must translate and compile with exactly
+/// the same switches.
 fn is_run() -> bool {
     std::env::args_os()
         .skip(1)
         .find(|a| !a.to_string_lossy().starts_with('-'))
-        .is_some_and(|a| a == "run" || a == "prepare")
+        .is_some_and(|a| takes_defaults(&a.to_string_lossy()))
+}
+
+fn takes_defaults(command: &str) -> bool {
+    matches!(command, "run" | "prepare" | "warm")
+}
+
+/// The defaults of `command` that reach the translator (the switches the
+/// translation digest covers).
+#[cfg(test)]
+fn translator_defaults(command: &str) -> Vec<(&'static str, &'static str)> {
+    if !takes_defaults(command) {
+        return Vec::new();
+    }
+    DEFAULTS
+        .iter()
+        .copied()
+        .filter(|(name, _)| larp_shader::SWITCHES.iter().any(|s| s.strip_prefix("LARP_") == Some(name)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_run_and_prepare_translate_with_the_same_switches() {
+        let run = translator_defaults("run");
+        assert_eq!(run, translator_defaults("prepare"));
+        assert_eq!(run, translator_defaults("warm"));
+        for name in ["SHADER_TABLE_CBVS", "SHADER_VIEW_CBVS", "SHADER_MESH_FOLD", "MESH_EDGE_FLAGS", "AUTO_ALIKE"] {
+            assert!(run.iter().any(|(n, _)| *n == name), "{name} is not a translator default");
+        }
+        assert!(translator_defaults("translate").is_empty());
+    }
 }
 
 /// Sets the defaults. Call first in `main`, while the process has no thread

@@ -41,6 +41,11 @@ pub struct Checkpoint {
     /// variants and does not cover what a run asks for.
     #[serde(skip)]
     pub has_quad_rule: bool,
+    /// The header names the naming rule of the blobs (`names=`, 2 or more).
+    /// An older one saved pipelines with static samplers under names a run
+    /// never asks for.
+    #[serde(skip)]
+    pub has_naming_rule: bool,
 }
 
 /// What the game page shows about a game's preparation.
@@ -87,6 +92,7 @@ pub fn parse(text: impl BufRead) -> Checkpoint {
                     }
                 }
                 "quad_variants" => out.has_quad_rule = true,
+                "names" => out.has_naming_rule = value.trim().parse::<u32>().is_ok_and(|n| n >= 2),
                 "complete" => out.complete = value.trim() == "true",
                 "runtime_version" if !value.trim().is_empty() => {
                     out.runtime_version = Some(value.trim().to_owned())
@@ -132,7 +138,8 @@ pub fn status(settings: &GlobalSettings, game: &GameEntry) -> PrepareStatus {
         .map(|f| parse(BufReader::new(f)))
         .unwrap_or_default();
     let stale = checkpoint.tier != Tier::None
-        && (is_stale(modified(&file), modified(&runtime)) || !checkpoint.has_quad_rule);
+        && (is_stale(modified(&file), modified(&runtime)) || !checkpoint.has_quad_rule
+                || !checkpoint.has_naming_rule);
     PrepareStatus {
         supported: true,
         checkpoint,
@@ -173,6 +180,17 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_without_the_naming_rule_is_marked() {
+        let head = sample("full", "true").replace("settings_hash=cc", "settings_hash=cc\nquad_variants=2");
+        let old = parse(head.as_bytes());
+        assert!(old.complete && old.has_quad_rule && !old.has_naming_rule);
+        let v1 = parse(head.replace("quad_variants=2", "quad_variants=2\nnames=1").as_bytes());
+        assert!(!v1.has_naming_rule);
+        let new = parse(head.replace("quad_variants=2", "quad_variants=2\nnames=2").as_bytes());
+        assert!(new.complete && new.has_quad_rule && new.has_naming_rule);
+    }
+
+    #[test]
     fn tolerates_missing_and_garbled_files() {
         assert_eq!(parse("".as_bytes()), Checkpoint::default());
         assert_eq!(parse("complete=true\n--\n".as_bytes()), Checkpoint::default());
@@ -209,6 +227,7 @@ mod tests {
                 runtime_version: Some("0.2.0".into()),
                 done_count: 4,
                 has_quad_rule: true,
+                has_naming_rule: true,
             },
             stale: false,
         })

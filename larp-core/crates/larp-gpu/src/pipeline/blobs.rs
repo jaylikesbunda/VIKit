@@ -433,7 +433,7 @@ fn env_tag() -> &'static str {
     static TAG: OnceLock<String> = OnceLock::new();
     TAG.get_or_init(|| {
         let mut h = blake3::Hasher::new();
-        h.update(b"samplers_v1\0");
+        h.update(b"samplers_v2\0");
         h.update(crate::shader_cache::translation_digest());
         h.update(&crate::shader_replace::digest());
         h.finalize().to_hex()[..16].to_owned()
@@ -712,11 +712,8 @@ struct Counts {
     slow_loads: AtomicU64,
     repaired: AtomicU64,
     slow_same: AtomicU64,
-    /// Blobs of pipelines made that look like stubs ([`looks_like_stub`]),
-    /// and in a prepare ([`verify_stubs`]) the ones a second creation from
-    /// the blob did not make whole.
+    /// Blobs of pipelines made that look like stubs ([`looks_like_stub`]).
     stub_like: AtomicU64,
-    stub_kept: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -742,7 +739,6 @@ static COUNTS: Counts = Counts {
     repaired: AtomicU64::new(0),
     slow_same: AtomicU64::new(0),
     stub_like: AtomicU64::new(0),
-    stub_kept: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -913,7 +909,7 @@ const STUB_MAX: usize = 8192;
 /// `0x37b89d30 + n`, one u32 each, last in the blob). Of 46,652 stubs
 /// 97.5% have it; so do 1.6% of 2,538 blobs of real compiles and about 5%
 /// of the small blobs runs wrote, so it is no proof: only a reason for a
-/// second look ([`verify_stubs`]), never to drop a blob.
+/// count, never to drop a blob.
 fn looks_like_stub(blob: &[u8]) -> bool {
     if blob.len() >= STUB_MAX {
         return false;
@@ -930,23 +926,6 @@ fn looks_like_stub(blob: &[u8]) -> bool {
         at -= 4;
     }
     false
-}
-
-/// A prepare asks for a second look at the pipelines it makes with a
-/// stub-like blob ([`verify_stubs`]).
-static VERIFY_STUBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// In a prepare: a pipeline made with a blob that [`looks_like_stub`] is
-/// created once more from that blob. If that takes as long as a compile the
-/// blob lacked the code, and the blob the second pipeline gives replaces it,
-/// as a later run's load would; if it comes back the same, the entry stays
-/// and the next run's load looks again ([`SLOW_LOAD_US`]). The pipeline's
-/// key counts as done either way: a stub the driver gives again cannot be
-/// made whole here, and a prepare that did not finish for it would never
-/// finish. Costs a second creation only for stub-like blobs; a common
-/// fresh compile is not one.
-pub(crate) fn verify_stubs(on: bool) {
-    VERIFY_STUBS.store(on, Relaxed);
 }
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -1091,7 +1070,7 @@ pub(crate) fn pipeline(
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
-    let mut blob = host_blob(&pso);
+    let blob = host_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     let get_blob_us = asked.elapsed().as_micros() as u64;
@@ -1103,31 +1082,6 @@ pub(crate) fn pipeline(
     if let Ok(first) = &blob {
         if looks_like_stub(first) {
             COUNTS.stub_like.fetch_add(1, Relaxed);
-            if VERIFY_STUBS.load(Relaxed) {
-                let created = Instant::now();
-                let again = {
-                    let _permit = DriverPermit::acquire();
-                    PSO_CALLS.fetch_add(1, Relaxed);
-                    let _call = call("load", name);
-                    create(Some(first))
-                };
-                let load_us = created.elapsed().as_micros() as u64;
-                match again {
-                    Ok(second) => match judge(load_us, first, || host_blob(&second).ok()) {
-                        Judged::Replace(new) => {
-                            COUNTS.repaired.fetch_add(1, Relaxed);
-                            blob = Ok(new);
-                        }
-                        Judged::Same => {
-                            COUNTS.stub_kept.fetch_add(1, Relaxed);
-                        }
-                        Judged::Fast => {}
-                    },
-                    Err(_) => {
-                        COUNTS.stub_kept.fetch_add(1, Relaxed);
-                    }
-                }
-            }
         }
     }
     match blob {
@@ -1352,7 +1306,6 @@ fn say(at: &str) {
             entries_replaced = COUNTS.repaired.load(Relaxed),
             slow_loads_same_blob = COUNTS.slow_same.load(Relaxed),
             stub_like_made = COUNTS.stub_like.load(Relaxed),
-            stub_like_kept = COUNTS.stub_kept.load(Relaxed),
             queue_now = COUNTS.queue.load(Relaxed),
             queue_peak = COUNTS.queue_peak.load(Relaxed),
             writes = %COUNTS.write.text(),
@@ -1366,7 +1319,7 @@ fn say(at: &str) {
              thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
              with a blob and without by kind, and the MB of the blobs created with by kind; creations from a blob \
              that took as long as a compile, the entries replaced after them, the ones whose blob came back the \
-             same, and the blobs of pipelines made that look like stubs (kept: a second creation did not make them whole)"
+             same, and the blobs of pipelines made that look like stubs"
         );
         };
     }
