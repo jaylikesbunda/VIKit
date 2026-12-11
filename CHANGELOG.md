@@ -13,6 +13,13 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - `larp prepare` now makes the quad mask variant of every recipe drawing to a target set a variant was drawn with, as the run does at startup, instead of only the pack's listed keys; checkpoints written before this count as not complete, and the launcher shows them as prepared for an older version.
 - `larp prepare` now saves pipelines that use static samplers under the names a run asks for (it named them without the samplers' places, so about a third of the pipelines it made were never loaded); a key counts as done only when the blob under that name is on disk, and the prepare logs how many keys have static samplers and how many of their names carry places. Key-index entries and checkpoints from before are not used, so the next prepare is requested again; old blob files stay on disk.
 - `larp warm` applies the same default switches as `larp run` and `larp prepare`, so its translations and blob names match theirs.
+- New `LARP_PACE_MS=<ms>` (off by default): a least time between one present and the next, kept before the present with a high-resolution timer and a short spin, so a long frame is not followed by a short one. The frame CSV gets a `pace_wait_ms` column and a `pace:` line is said every 5 s.
+- A recording lane that a waiting thread lifts is never lowered by the lift (a lane made above the lift priority stays where it is).
+- A title thread that finds its lane's ring full now lifts the lane, looks briefly, yields a few times, then sleeps on the ring's head with a 1 ms timeout, instead of yielding in a loop; `LARP_LANE_FULL_WAIT=spin` restores the loop.
+- The lane line is followed by a `lanes: calls queued a frame ...` line with calls queued a frame (mean, most), times the ring was full and for how long, each ring's high-water mark, each lane's priority as made and now, and arena chunks new, reused and freed.
+- The `barriers: global causes:` line splits the layer's copy waits (before, between, after), the alias pool's barriers and unreadable title barrier groups out of "other".
+- The frame CSV's `sleep_ms`, `sim_ms` and `between_ms` columns (with `LARP_REFLEX_SLEEP`) are filled from the tick's begin, the driver sleep's return and the tick before's end.
+- The join wake line no longer lists joins before the main thread was learned among its must-be-zero counts: those are loading-screen joins on any thread, not an error.
 
 ### Launcher
 - New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.
