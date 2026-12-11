@@ -179,6 +179,10 @@ struct Counters {
     bad_pool: AtomicU64,
     bad_link: AtomicU64,
     nested: AtomicU64,
+    /// Joins (with a graph to run) on any thread before the world join was
+    /// seen, which is how the main thread is learned. Not an error: no world
+    /// join runs on the loading screens, so every thread's joins count there;
+    /// the thread cannot be known earlier, nothing else marks it.
     before_main: AtomicU64,
 }
 
@@ -609,7 +613,8 @@ fn line(d: &[u64], when: &str, longest: Option<u64>) {
         "join wake (LARP_JOIN_WAKE={}, mark {mark} ms){when}: main-thread joins with the graph not done {} (pool 0 had queued jobs at the \
          start in {}, any of pools 0/1 in {}, queued while a worker's flag was clear in {} = a wake could help); {wakes}; joins ended under \
          {mark} ms {} / over {} (with a wake {} / {}, without {} / {}), mean {:.2} ms{longest}; MUST BE ZERO: pool not as made at a join {}, \
-         linked pool unknown {}, join opened inside another {}; joins before the main thread was known {}",
+         linked pool unknown {}, join opened inside another {}; expected, not an error: joins on any thread before the world join has \
+         taught which thread is the main one (the loading screens run none, so every thread's graph joins count there) {}",
         m.text(),
         d[0],
         d[1],
