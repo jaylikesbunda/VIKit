@@ -4,6 +4,16 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 
 ## Unreleased
 
+### Runtime
+- A run now ends with one stdout line, `pipelines      in play: N made at first draw (C compiled, B from saved blobs), waited W ms, D draws dropped`, counting pipelines made at their first draw in the world (counted with `LARP_WARM=used`).
+- `larp run --warm` names the checkpoint fields that differ when a prepare checkpoint does not match, in one `warm           checkpoint: ...` line.
+- `larp prepare` and `larp run --warm` compute the checkpoint's executable digest with one shared function, so a checkpoint made for a title named only by its source path (`--title-source`, `LARP_TITLE_SOURCE_EXE`) matches the run that follows.
+
+### Launcher
+- New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.
+- The game page's Preparation panel shows an amber notice when only the essential shaders are prepared, when the preparation predates the installed runtime, or when the last session compiled 20 or more shaders in play; Full warm becomes the primary button meanwhile.
+- The launcher keeps the last session's in-play pipeline counts per game.
+
 ## v0.2.0 (2026-12-11)
 
 ### Highlights
