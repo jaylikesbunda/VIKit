@@ -518,6 +518,10 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    let began = Instant::now();
+    // When the tick before ended (0: none yet), for `between_ms`.
+    let previous_end = LAST_TICK_END.load(Relaxed);
+    let slept_to;
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
@@ -529,9 +533,19 @@ pub fn tick_begin() {
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
+        slept_to = Instant::now();
     }
     let frame = number();
     TICK.store(frame, Relaxed);
+    // The stamps of `sleep_ms` (begin to the sleep's return), `sim_ms` (from
+    // there to the heaps' flip) and `between_ms` (the tick before's end to
+    // this begin). The frame's number is only known after the sleep, so they
+    // are written now, with the instants taken around it.
+    if stamping() {
+        stamp(frame, AT_BEGIN, ns(began));
+        stamp(frame, AT_SIM, ns(slept_to));
+        stamp(frame, AT_PREV_END, previous_end);
+    }
     mark(api, frame, Kind::SimulationStart);
 }
 
