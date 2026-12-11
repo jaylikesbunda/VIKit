@@ -71,6 +71,7 @@ Changes since `v0.0.1`. New behaviour is off by default unless a line says other
 - Batch 16: a recording lane publishes its run count once per burst of one list's calls (at most 16, at a list change, when the ring drains, and before anything that can block) instead of a locked store per call; a waiter that has told its target is still woken at once. Waits that hit the 2 ms backstop are counted in the lane line.
 - Batch 16: the release build's allocator is mimalloc under the counting wrapper (cargo feature `mimalloc` of `larp-gpu`, on by default).
 - Batch 16: the Opus decoder's output space is kept per thread instead of allocated and cleared per packet.
+- Batch 17: `LARP_FAST_STAND` (default on, `=0` restores the per-entry path exactly): when a table list is built from the list before and no count moved, the entries whose 32-byte record is the one their word was found from are carried by a tight run, and only the entries that differ take the full per-entry path. Diagnostics builds still compare each carried entry with a fresh build.
 
 ### Shader lowering
 - `VICTORY_SHADER_RECORD_INDEX=1` (default off): lowers eligible indexed table-view reads to load a host slot from the copied runtime descriptor record, with a narrow inline constant-record path. `VICTORY_SHADER_RECORD_INDEX_VERIFY=1` compiles/checks the candidate while keeping the legacy translation authoritative. Whole-archive validation passes; host integration remains in progress.

@@ -1784,6 +1784,83 @@ struct Built {
     found: Vec<u64>,
 }
 
+/// Whether `State::stand` carries unchanged entries by the tight run
+/// (`carry_run`): `LARP_FAST_STAND=0` leaves only the per-entry path. Read once.
+#[inline]
+fn fast_stand_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fast_stand_parse(std::env::var_os("LARP_FAST_STAND").as_deref());
+        if !on {
+            tracing::warn!("LARP_FAST_STAND=0: tight carry run of State::stand disabled");
+        }
+        on
+    })
+}
+
+fn fast_stand_parse(v: Option<&std::ffi::OsStr>) -> bool {
+    !v.is_some_and(|v| v == "0")
+}
+
+/// The tight carry run applies only where a carried entry's entry is its old
+/// one unchanged: a build from the list before, and no count moved that
+/// would owe the work of an entry that lasted until it.
+#[inline]
+fn fast_carry_ok(on: bool, from_before: bool, buf_emptied: bool, tex_emptied: bool, opened: bool) -> bool {
+    on && from_before && !buf_emptied && !tex_emptied && !opened
+}
+
+/// From entry `start` on, carries the entries of `built` (a build from the
+/// list before, nothing emptied or opened) whose record, read by `read` from
+/// the table's slot, is the one their word was found from and whose word is a
+/// staged view's slot or the null slot, bytes' place or the place of
+/// constants: each keeps its entry of the list before as it was (what the
+/// per-entry path of `State::stand` does when no count moved), and a bytes'
+/// slot is noted again. Stops at the first entry that is not carried, with
+/// `next_bytes` untouched for it, and returns its place (`entries.len()` if
+/// none). `check` is told each carried entry (diagnostics compare it with a
+/// build's word).
+#[inline]
+fn carry_run(
+    start: usize,
+    in_heap: u32,
+    next_bytes: &mut usize,
+    carried: &mut u64,
+    built: &mut Built,
+    mut read: impl FnMut(u32) -> [u64; 4],
+    mut check: impl FnMut(u32, u32, u32, bool),
+) -> usize {
+    let n = built.entries.len();
+    let mut j = start;
+    while j < n {
+        let k = built.entries[j] & crate::tablefill::INDEX;
+        if k >= in_heap || built.records[j] != Some(read(k)) {
+            break;
+        }
+        let old = built.before[j];
+        let was_bytes = built.before_bytes.get(*next_bytes) == Some(&k);
+        let word = built.words[k as usize];
+        let carries = match Own::of(old) {
+            Own::None => true,
+            Own::Place => was_bytes || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+            Own::View | Own::Refused => false,
+        };
+        if !carries {
+            break;
+        }
+        check(k, old, word, was_bytes);
+        built.entries[j] = old;
+        if was_bytes {
+            *next_bytes += 1;
+            built.bytes.push(k);
+            built.bytes_bits[(k / 64) as usize] |= 1u64 << (k % 64);
+        }
+        *carried += 1;
+        j += 1;
+    }
+    j
+}
+
 /// The counts a list's entries were walked under ([`Built`]):
 /// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
 /// views and of buffer objects' views emptied.
@@ -6865,7 +6942,30 @@ impl State {
             } else {
                 std::ptr::null_mut()
             };
+            // A build from the list before with no count moved: the entries
+            // whose record is the one their word was found from are carried
+            // by a tight run ahead of the full per-entry path below, which
+            // takes the rest (`carry_run`).
+            let fast = fast_carry_ok(fast_stand_on(), from_before, buf_emptied, tex_emptied, opened);
+            let mut resume = 0usize;
             for i in 0..built.entries.len() {
+                if fast && i >= resume {
+                    resume = carry_run(
+                        i,
+                        in_heap,
+                        &mut next_bytes,
+                        &mut carried,
+                        built,
+                        |k| crate::descriptor::read_raw_record(handle(k), private_copy),
+                        |_k, _old, _word, _was_bytes| {
+                            #[cfg(feature = "diagnostics")]
+                            self.carry_checked(list, title(_k), host, heap_key, staged_here, handle(_k), _old, _word, _was_bytes);
+                        },
+                    );
+                }
+                if i < resume {
+                    continue;
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let record = title(k).map(|_| crate::descriptor::read_raw_record(handle(k), private_copy));
@@ -9436,5 +9536,177 @@ mod detach_tests {
         assert!(state.needs_clear);
         state.reset(std::ptr::null());
         assert!(!state.needs_clear);
+    }
+}
+
+#[cfg(test)]
+mod fast_stand_tests {
+    use super::*;
+
+    const CONST_WORD: u32 = larp_shader::emit::CONSTANTS_IN_HEAP | 5;
+
+    fn rec(n: u64) -> [u64; 4] {
+        [n, n + 1, n + 2, n + 3]
+    }
+
+    /// A build from a list before of `n` entries: entry `i` is table slot `i`,
+    /// its record `rec(i)`; entries 3 and 5 name bytes (place), 6 a constant
+    /// view's place, 7 an own single slot (`Own::View`).
+    fn built(n: usize) -> Built {
+        let mut b = Built::default();
+        b.words = (0..n as u32).map(|k| if k == 6 { CONST_WORD } else { 0x100 + k }).collect();
+        b.records = (0..n as u64).map(|i| Some(rec(i))).collect();
+        b.entries = (0..n as u32).collect();
+        b.before = (0..n as u32)
+            .map(|k| match k {
+                3 | 5 | 6 => (Own::Place as u32) << OWN_SHIFT | k,
+                7 => (Own::View as u32) << OWN_SHIFT | k,
+                _ => (Lasts::List as u32) << LASTS_SHIFT | k,
+            })
+            .collect();
+        b.before_bytes = vec![3, 5];
+        b.bytes_bits = vec![0; n.div_ceil(64).max(1)];
+        b
+    }
+
+    /// The per-entry decision of `State::stand` for entry `i` of a carried
+    /// run, as it stood before the tight run (flags: what emptied).
+    fn slow(b: &mut Built, i: usize, now: &[[u64; 4]], next_bytes: &mut usize, flags: (bool, bool, bool)) -> bool {
+        let (buf_emptied, tex_emptied, opened) = flags;
+        let k = b.entries[i] & crate::tablefill::INDEX;
+        let record = Some(now[k as usize]);
+        let before = (b.records[i] == record).then(|| b.before[i]);
+        let was_bytes = b.before_bytes.get(*next_bytes) == Some(&k);
+        *next_bytes += usize::from(was_bytes);
+        let carries = |old: u32| match Own::of(old) {
+            Own::None => true,
+            Own::Place => was_bytes || b.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+            Own::View | Own::Refused => false,
+        };
+        match before {
+            Some(old) if carries(old) => {
+                b.entries[i] = match Lasts::of(old) {
+                    Lasts::Counts if (old & IS_TEX != 0 && tex_emptied) || (old & IS_TEX == 0 && buf_emptied) => old | OWED,
+                    Lasts::Opening if opened => old | OWED,
+                    _ => old,
+                };
+                if was_bytes {
+                    b.bytes.push(k);
+                    b.bytes_bits[(k / 64) as usize] |= 1u64 << (k % 64);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Fast run with the slow path for the entries it stops at, as the loop
+    /// of `State::stand` does it; the result against the slow path alone.
+    fn both(n: usize, now: Vec<[u64; 4]>, in_heap: u32) {
+        let mut fast_b = built(n);
+        let mut slow_b = built(n);
+        let (mut nb_f, mut nb_s, mut carried) = (0, 0, 0u64);
+        let (mut resume, mut slow_carried_f) = (0, 0u64);
+        for i in 0..n {
+            if i >= resume {
+                resume = carry_run(i, in_heap, &mut nb_f, &mut carried, &mut fast_b, |k| now[k as usize], |_, _, _, _| {});
+            }
+            if i < resume {
+                continue;
+            }
+            // (An entry past the heap's end has no record: not carried.)
+            let k = fast_b.entries[i] & crate::tablefill::INDEX;
+            if k < in_heap {
+                slow_carried_f += u64::from(slow(&mut fast_b, i, &now, &mut nb_f, (false, false, false)));
+            } else {
+                nb_f += usize::from(fast_b.before_bytes.get(nb_f) == Some(&k));
+            }
+        }
+        let mut slow_carried = 0u64;
+        for i in 0..n {
+            let k = slow_b.entries[i] & crate::tablefill::INDEX;
+            if k < in_heap {
+                slow_carried += u64::from(slow(&mut slow_b, i, &now, &mut nb_s, (false, false, false)));
+            } else {
+                nb_s += usize::from(slow_b.before_bytes.get(nb_s) == Some(&k));
+            }
+        }
+        assert_eq!(fast_b.entries, slow_b.entries);
+        assert_eq!(fast_b.bytes, slow_b.bytes);
+        assert_eq!(fast_b.bytes_bits, slow_b.bytes_bits);
+        assert_eq!(nb_f, nb_s);
+        assert_eq!(carried + slow_carried_f, slow_carried);
+    }
+
+    fn unchanged(n: usize) -> Vec<[u64; 4]> {
+        (0..n as u64).map(rec).collect()
+    }
+
+    #[test]
+    fn the_run_equals_the_per_entry_path_for_unchanged_one_changed_and_all_changed() {
+        both(12, unchanged(12), 12);
+        let mut one = unchanged(12);
+        one[4] = rec(900);
+        both(12, one, 12);
+        let mut first = unchanged(12);
+        first[0] = rec(900);
+        both(12, first, 12);
+        let mut last = unchanged(12);
+        last[11] = rec(900);
+        both(12, last, 12);
+        both(12, (0..12).map(|i| rec(1000 + i)).collect(), 12);
+        // The heap ends before the table does.
+        both(12, unchanged(12), 4);
+    }
+
+    #[test]
+    fn the_run_stops_at_an_own_slot_and_notes_bytes_places() {
+        let mut b = built(12);
+        let (mut nb, mut carried) = (0, 0);
+        let end = carry_run(0, 12, &mut nb, &mut carried, &mut b, |k| rec(u64::from(k)), |_, _, _, _| {});
+        // Entry 7 owns a single slot of the list's: taken again by the full path.
+        assert_eq!((end, carried, nb), (7, 7, 2));
+        assert_eq!(b.bytes, vec![3, 5]);
+        assert_eq!(b.bytes_bits[0], 1 << 3 | 1 << 5);
+        // An entry that carries nothing in the run leaves the run's counts alone.
+        let (mut nb, mut carried) = (0, 0);
+        assert_eq!(carry_run(7, 12, &mut nb, &mut carried, &mut b, |k| rec(u64::from(k)), |_, _, _, _| {}), 7);
+        assert_eq!((nb, carried), (0, 0));
+    }
+
+    #[test]
+    fn the_run_applies_only_with_nothing_emptied_or_opened_and_the_switch_on() {
+        assert!(fast_carry_ok(true, true, false, false, false));
+        assert!(!fast_carry_ok(true, false, false, false, false));
+        assert!(!fast_carry_ok(true, true, true, false, false));
+        assert!(!fast_carry_ok(true, true, false, true, false));
+        assert!(!fast_carry_ok(true, true, false, false, true));
+        assert!(!fast_carry_ok(false, true, false, false, false));
+    }
+
+    #[test]
+    fn the_switch_is_off_only_for_zero() {
+        use std::ffi::OsStr;
+        assert!(fast_stand_parse(None));
+        assert!(fast_stand_parse(Some(OsStr::new("1"))));
+        assert!(fast_stand_parse(Some(OsStr::new(""))));
+        assert!(!fast_stand_parse(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn the_per_entry_path_owes_work_the_run_is_never_asked_to_do() {
+        // With a count emptied the run is not used: the per-entry path marks
+        // the entries that lasted until it as owed.
+        let mut b = built(4);
+        let mut nb = 0;
+        let now = unchanged(4);
+        let old = b.before[0];
+        assert!(Lasts::of(old) == Lasts::List);
+        assert!(slow(&mut b, 0, &now, &mut nb, (true, true, true)));
+        assert_eq!(b.entries[0], old);
+        let mut b = built(4);
+        b.before[1] = (Lasts::Counts as u32) << LASTS_SHIFT | 1;
+        assert!(slow(&mut b, 1, &now, &mut 0, (true, false, false)));
+        assert_ne!(b.entries[1] & OWED, 0);
     }
 }
