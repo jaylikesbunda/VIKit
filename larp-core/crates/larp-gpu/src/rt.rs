@@ -4125,12 +4125,17 @@ fn record_jobs(
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            let updating = flags & 0x20 != 0;
+            // An in-place update's D3D12 call takes no ALLOW_COMPACTION and no
+            // post-build query (a query on an update hangs NVIDIA's driver);
+            // the structure keeps the compactability of the build it stands on
+            // (port vodka 9ce1d88).
+            let call_flags = if updating { flags & !ALLOW_COMPACTION } else { flags };
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let inputs = host_inputs(job.top, call_flags, job.count, &job.geometries, instance_descs);
             crate::renderfast::rt_built(job.top, flags); // `LARP_RT_FAST_TRACE` (counts)
             let info = job.info;
-            let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -4265,7 +4270,8 @@ fn record_jobs(
                 slots += 1;
                 (p.clone(), slots - 1)
             });
-            let at = slot.as_ref().map(|s| s.1);
+            // No post-build query on an in-place update (port vodka 9ce1d88).
+            let at = if updating { None } else { slot.as_ref().map(|s| s.1) };
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -4279,6 +4285,9 @@ fn record_jobs(
             } else {
                 (slot, None)
             };
+            // The update's call was made without ALLOW_COMPACTION: what it
+            // stands on keeps the flag for later compacting copies.
+            let compactable = compactable || (updating && m.get(&job.dest).is_some_and(|s| s.compactable));
             put(
                 m,
                 job.dest,
