@@ -1,6 +1,6 @@
 [package]
 name = "vikit-launcher"
-version = "0.1.0"
+version = "0.2.0"
 description = "A clean Windows launcher for VIKit"
 license = "GPL-3.0-or-later"
 edition = "2021"

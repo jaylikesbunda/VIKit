@@ -1,8 +1,17 @@
 # Changelog
 
-Changes since `v0.0.1`. New behaviour is off by default unless a line says otherwise.
+Changes by release. Within a section, new behaviour is off by default unless a line says otherwise; the Highlights of each release list what it turns on.
 
 ## Unreleased
+
+## v0.2.0 (2026-12-11)
+
+### Highlights
+- Performance: shorter submit tail, recording lanes (with wake fixes and run-count batching), narrower barriers, mimalloc, a tight carry for unchanged table entries, and one fence per heap-feed announcement.
+- New defaults, each with an opt-out: recording lanes are on with `LARP_LANES` unset (2 lanes on machines with 8 or more logical processors; `LARP_LANES=0` or `off` turns them off). Runs start with the shader switches `LARP_F16_SM62`, `LARP_AUTO_ALIKE`, `LARP_FAST_LEGACY_MUL` and the driver shader-cache trim `LARP_DRIVER_CACHE_TRIM` on (`=0` opts out of each; native 16-bit falls back to emulation where the GPU lacks it).
+- The shader cache keys on the package version and the effective values of the translation switches (defaults included), so cached translations from `v0.1.0` are not reused: expect a one-time shader re-prepare after updating.
+- The version is `0.2.0` across the launcher and runtime.
+
 
 ### Launcher
 - Hardware detection now reads CPU name, physical cores and logical processors, prefers `CurrentControlSet`, ignores software/virtual display adapters, rejects implausible VRAM values, and uses integrated-GPU/RAM/thread evidence when suggesting Series S or Series X.

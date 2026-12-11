@@ -1,5 +1,6 @@
 //! List calls run behind the title's threads (`LARP_LANES=1..=4` or `step`;
-//! off by default until verified on live flights).
+//! unset: 2 lanes on a machine with 8 or more logical processors, else off;
+//! `LARP_LANES=0` or `off` turns them off).
 //!
 //! Ported from Velox (`crates/velox-gpu/src/lane.rs`, GPL-3.0-or-later,
 //! commits `21616a1`, `fe7c473`, `430ecc1`), adapted for `larp-core`.
@@ -40,7 +41,10 @@ pub fn on() -> bool {
 
 /// The lanes a title thread has at most (0: lanes are off), and whether
 /// every call is waited for. `LARP_LANES=1` to `4`, or `step` (one lane,
-/// each call waited for).
+/// each call waited for). Unset, the default is 2 lanes on a machine with 8
+/// or more logical processors (the best measured setting, on 6 cores / 12
+/// threads: the lane threads need cores the title's own threads leave free)
+/// and off below that; `0` or `off` is off. Read once.
 fn mode() -> (usize, bool) {
     static MODE: OnceLock<(usize, bool)> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_LANES").as_deref() {
@@ -57,12 +61,26 @@ fn mode() -> (usize, bool) {
             }
             _ => (0, false),
         },
+        Err(std::env::VarError::NotPresent) => {
+            let cpus = std::thread::available_parallelism().map_or(0, usize::from);
+            if cpus >= DEFAULT_MIN_CPUS {
+                tracing::info!("LARP_LANES unset: {DEFAULT_LANES} lanes ({cpus} logical processors); LARP_LANES=0 turns them off");
+                (DEFAULT_LANES, false)
+            } else {
+                (0, false)
+            }
+        }
         _ => (0, false),
     })
 }
 
 /// The most lanes of one title thread.
 const MOST: usize = 4;
+
+/// Lanes a title thread has when `LARP_LANES` is unset, on a machine with at
+/// least [`DEFAULT_MIN_CPUS`] logical processors.
+const DEFAULT_LANES: usize = 2;
+const DEFAULT_MIN_CPUS: usize = 8;
 
 /// How a queued call is run.
 #[derive(Clone, Copy, PartialEq, Eq)]
