@@ -35,17 +35,11 @@ impl TierArg {
     }
 }
 
+/// The title's preparation digest: the same function `larp run --warm`
+/// compares the checkpoint with (`TitleIdentity::preparation_digest`).
 fn canonical_exe_digest(game_exe: &Path) -> Result<String> {
-    let actual = gpu_prepare::executable_digest(game_exe).map_err(anyhow::Error::msg)?;
-    let Ok(base) = std::env::var("LARP_TITLE_BASE_BLAKE3") else {
-        return Ok(actual);
-    };
-    let base = base.trim().to_ascii_lowercase();
-    if base.len() == 64 && base.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(base[..32].to_owned())
-    } else {
-        bail!("LARP_TITLE_BASE_BLAKE3 is not a 64-digit BLAKE3 hex hash")
-    }
+    let identity = crate::identity::resolve(game_exe, None)?;
+    identity.preparation_digest(game_exe).map_err(anyhow::Error::msg)
 }
 
 pub fn run(

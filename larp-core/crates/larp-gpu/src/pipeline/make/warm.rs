@@ -203,6 +203,13 @@ const OUT_OF_WORLD_S: u32 = 3;
 /// The world signal ([`sample_world`]): 1 in the world, 0 not.
 static IN_WORLD: AtomicBool = AtomicBool::new(false);
 
+/// Whether the world is being drawn (not the start's hold, a menu, pause or
+/// loading screen). Known only while the later makes' thread runs
+/// (`LARP_WARM=used`); otherwise never.
+pub(in crate::pipeline) fn in_play() -> bool {
+    phase() == Phase::Play
+}
+
 fn phase() -> Phase {
     if super::HOLD.load(Relaxed) {
         Phase::Start

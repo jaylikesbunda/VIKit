@@ -424,28 +424,69 @@ fn finish_checkpoint(complete: bool, total: u64) -> Result<(), String> {
 /// Whether a completed, compatible preparation checkpoint exists. Used by
 /// Play's `--warm` path so it can skip the whole pre-launch pass.
 pub fn checkpoint_complete(tier: Tier) -> bool {
+    checkpoint_mismatch(tier).is_none()
+}
+
+/// Why no completed, compatible preparation checkpoint exists for `tier`
+/// (`None`: one does). One line naming what differs, for the launcher's
+/// job log.
+pub fn checkpoint_mismatch(tier: Tier) -> Option<String> {
     if crate::host::adapter_identity().is_none() {
         let _ = crate::host::ensure();
     }
     let path = default_checkpoint();
     let (header, done, complete) = read_checkpoint(&path);
-    if !complete || done.is_empty() {
-        return false;
-    }
     let pack = current_pack_digest().unwrap_or_default();
     let exe = std::env::var("LARP_TITLE_EXE_DIGEST").unwrap_or_default();
     let settings = current_settings_hash();
     let wanted = stamp(tier, &pack, &exe, &settings);
-    let matched = header == wanted
-        || (tier == Tier::Playable && header == stamp(Tier::Full, &pack, &exe, &settings));
-    if !matched {
+    let full = stamp(Tier::Full, &pack, &exe, &settings);
+    let why = mismatch_reason(&header, complete, done.len(), &wanted, (tier == Tier::Playable).then_some(full.as_str()));
+    if let Some(why) = &why {
         tracing::info!(
             expected = %wanted.replace('\n', " "),
             found = %header.replace('\n', " "),
             "prepare checkpoint did not match current run"
         );
+        tracing::debug!(%why, path = %path.display(), "prepare checkpoint mismatch");
     }
-    matched
+    why
+}
+
+/// The reason `header` (with `complete` and its `done` count) is not the
+/// checkpoint of `wanted` (or of `also`, a tier that covers it), or `None`.
+fn mismatch_reason(header: &str, complete: bool, done: usize, wanted: &str, also: Option<&str>) -> Option<String> {
+    if header.is_empty() {
+        return Some("checkpoint: none found".to_owned());
+    }
+    if !complete {
+        return Some(format!("checkpoint: not complete ({done} pipelines done)"));
+    }
+    if done == 0 {
+        return Some("checkpoint: complete but lists no pipelines".to_owned());
+    }
+    if header == wanted || also == Some(header) {
+        return None;
+    }
+    let fields = |text: &str| -> Vec<(String, String)> {
+        text.lines()
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+            .collect()
+    };
+    let found = fields(header);
+    let expected = fields(wanted);
+    let mut differing = Vec::new();
+    for (key, want) in &expected {
+        match found.iter().find(|(k, _)| k == key) {
+            Some((_, have)) if have == want => {}
+            Some((_, have)) => differing.push(format!("{key} (checkpoint {have}, run {want})")),
+            None => differing.push(format!("{key} (missing in checkpoint)")),
+        }
+    }
+    if differing.is_empty() {
+        differing.push("header differs".to_owned());
+    }
+    Some(format!("checkpoint: differs in {}", differing.join(", ")))
 }
 
 /// The first 32 hex digits of a file's BLAKE3, the preparation identity of
@@ -970,6 +1011,37 @@ pub fn checkpoint_summary() -> Option<String> {
         None
     } else {
         Some(format!("{header}\ncomplete={complete}\ndone={}", done.len()))
+    }
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::mismatch_reason;
+
+    const WANTED: &str = "runtime_version=0.2.0\npack_digest=aa\nexecutable_digest=bb\nadapter=gpu\nsettings_hash=cc\ntier=playable";
+
+    #[test]
+    fn matching_header_is_fine() {
+        assert_eq!(mismatch_reason(WANTED, true, 3, WANTED, None), None);
+        let full = WANTED.replace("tier=playable", "tier=full");
+        assert_eq!(mismatch_reason(&full, true, 3, WANTED, Some(&full)), None);
+        assert!(mismatch_reason(&full, true, 3, WANTED, None).is_some());
+    }
+
+    #[test]
+    fn names_the_differing_fields() {
+        let old = WANTED.replace("0.2.0", "0.1.0").replace("executable_digest=bb", "executable_digest=zz");
+        let why = mismatch_reason(&old, true, 3, WANTED, None).unwrap();
+        assert!(why.contains("runtime_version (checkpoint 0.1.0, run 0.2.0)"), "{why}");
+        assert!(why.contains("executable_digest (checkpoint zz, run bb)"), "{why}");
+        assert!(!why.contains("adapter"), "{why}");
+    }
+
+    #[test]
+    fn missing_incomplete_and_empty() {
+        assert!(mismatch_reason("", false, 0, WANTED, None).unwrap().contains("none found"));
+        assert!(mismatch_reason(WANTED, false, 5, WANTED, None).unwrap().contains("not complete (5"));
+        assert!(mismatch_reason(WANTED, true, 0, WANTED, None).unwrap().contains("no pipelines"));
     }
 }
 

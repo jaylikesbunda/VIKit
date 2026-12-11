@@ -33,16 +33,21 @@ pub fn run(
     if warm {
         larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
         larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-        if let Ok(digest) = larp_hle::modules::d3d12x::prepare::executable_digest(exe) {
-            let digest = identity.build_digest32(&digest);
+        if let Ok(digest) = identity.preparation_digest(exe) {
             // SAFETY: this is the first thread of the run; no pipeline worker exists yet.
             unsafe { std::env::set_var("LARP_TITLE_EXE_DIGEST", digest) };
         }
-        if larp_hle::modules::d3d12x::prepare::checkpoint_complete(
+        // The reason a checkpoint does not match goes to the launcher's
+        // job log in one line.
+        let mismatch = larp_hle::modules::d3d12x::prepare::checkpoint_mismatch(
             larp_hle::modules::d3d12x::prepare::Tier::Playable,
-        ) {
+        );
+        if mismatch.is_none() {
             println!("warm           skipped: a complete compatible prepare checkpoint is ready");
         } else {
+            if let Some(why) = mismatch {
+                println!("warm           {why}");
+            }
             let (queued, total, missing) = larp_hle::modules::d3d12x::warm_listed();
             println!(
                 "warm           {queued} of {total} pipeline creations made ({missing} without a stored shader)"

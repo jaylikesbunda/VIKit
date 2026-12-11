@@ -55,6 +55,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
+    super::make::play::register();
 }
 
 /// The folder they are kept in, if any.
@@ -576,6 +577,11 @@ thread_local! {
 /// [`PARTS`], set back to nothing.
 pub(crate) fn take_parts() -> Parts {
     PARTS.take()
+}
+
+/// [`PARTS`] as it is, left in place.
+pub(crate) fn peek_parts() -> Parts {
+    PARTS.get()
 }
 
 fn part(f: impl FnOnce(&mut Parts)) {

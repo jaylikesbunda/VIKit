@@ -38,6 +38,15 @@ impl TitleIdentity {
             .unwrap_or_else(|| image_digest.to_owned())
     }
 
+    /// The preparation digest of the title at `exe`, as `larp prepare` writes
+    /// it into a checkpoint and `larp run --warm` compares it: the canonical
+    /// base hash if there is one ([`Self::build_digest32`]), else the 32
+    /// digits of `exe`'s own hash. Both commands must use this one function.
+    pub fn preparation_digest(&self, exe: &Path) -> Result<String, String> {
+        let digest = larp_hle::modules::d3d12x::prepare::executable_digest(exe)?;
+        Ok(self.build_digest32(&digest))
+    }
+
     /// Whether a derivative image is being run with explicit base metadata.
     pub fn is_patched(&self) -> bool {
         self.runtime_patched.is_some() || self.base_blake3.is_some() || self.source_exe.is_some()
@@ -163,6 +172,70 @@ mod tests {
         let identity = resolve(&patched, None).unwrap();
         assert_eq!(identity.build_hash("patchedhash"), "patchedhash");
         assert!(!identity.is_patched());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What `larp prepare` computed before it shared this function with
+    /// `larp run --warm`: the base hash variable alone, else the file's own.
+    fn legacy_prepare_digest(exe: &Path) -> String {
+        match std::env::var("LARP_TITLE_BASE_BLAKE3") {
+            Ok(base) => base.trim().to_ascii_lowercase()[..32].to_owned(),
+            Err(_) => larp_hle::modules::d3d12x::prepare::executable_digest(exe).unwrap(),
+        }
+    }
+
+    fn clear_env() {
+        // SAFETY: callers hold ENV_LOCK.
+        unsafe {
+            std::env::remove_var("LARP_TITLE_SOURCE_EXE");
+            std::env::remove_var("LARP_TITLE_BASE_BLAKE3");
+            std::env::remove_var("LARP_TITLE_RUNTIME_PATCHED");
+        }
+    }
+
+    #[test]
+    fn prepare_and_run_agree_on_the_checkpoint_digest() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        let root = std::env::temp_dir().join(format!("larp-identity-digest-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("base.exe");
+        let patched = root.join("patched.viper");
+        std::fs::write(&base, b"base image").unwrap();
+        std::fs::write(&patched, b"patched image").unwrap();
+        let base_hash = blake3::hash(b"base image").to_hex().to_string();
+        let plain_digest = base_hash[..32].to_owned();
+
+        // (a) A plain executable: its own hash, both ways.
+        let identity = resolve(&base, None).unwrap();
+        assert_eq!(identity.preparation_digest(&base).unwrap(), plain_digest);
+        assert_eq!(legacy_prepare_digest(&base), plain_digest);
+
+        // (b) The patched image run with the base hash declared: `prepare`
+        // (given the original) and `run` (given the patched file) agree.
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe { std::env::set_var("LARP_TITLE_BASE_BLAKE3", base_hash.to_uppercase()) };
+        let run_identity = resolve(&patched, None).unwrap();
+        let prepare_identity = resolve(&base, None).unwrap();
+        assert_eq!(run_identity.preparation_digest(&patched).unwrap(), plain_digest);
+        assert_eq!(prepare_identity.preparation_digest(&base).unwrap(), plain_digest);
+        assert_eq!(legacy_prepare_digest(&base), plain_digest);
+        clear_env();
+
+        // (c) Only the original's path is named (`--title-source`, or
+        // `LARP_TITLE_SOURCE_EXE` with no hash): `run` hashes the original,
+        // and the old `prepare` knew nothing of it and used the file it was
+        // given, so a patched file's checkpoint never matched.
+        let run_identity = resolve(&patched, Some(&base)).unwrap();
+        assert_eq!(run_identity.preparation_digest(&patched).unwrap(), plain_digest);
+        let own = larp_hle::modules::d3d12x::prepare::executable_digest(&patched).unwrap();
+        assert_ne!(own, plain_digest);
+        assert_eq!(legacy_prepare_digest(&patched), own, "the old prepare digest differs here");
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe { std::env::set_var("LARP_TITLE_SOURCE_EXE", &base) };
+        let prepare_identity = resolve(&patched, None).unwrap();
+        assert_eq!(prepare_identity.preparation_digest(&patched).unwrap(), plain_digest);
+        clear_env();
         let _ = std::fs::remove_dir_all(root);
     }
 

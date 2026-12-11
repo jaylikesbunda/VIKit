@@ -75,6 +75,12 @@ pub(crate) struct Pending {
     /// `LARP_WARM=used`: the phase a deferred one was handed to the makers
     /// in (`u8::MAX`: not handed).
     later_phase: AtomicU8,
+    /// What the run-end line of pipelines made in play ([`play`]) has
+    /// counted of it: [`play::COUNTED`], [`play::CLASSED`] bits.
+    play_seen: AtomicU8,
+    /// How its last making went ([`play::HOW_BLOB`], [`play::HOW_COMPILED`];
+    /// 0: not known).
+    how: AtomicU8,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -104,6 +110,8 @@ impl Pending {
             first_counted: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             later_phase: AtomicU8::new(u8::MAX),
+            play_seen: AtomicU8::new(0),
+            how: AtomicU8::new(0),
         }
     }
 
@@ -129,6 +137,8 @@ impl Pending {
             first_counted: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             later_phase: AtomicU8::new(u8::MAX),
+            play_seen: AtomicU8::new(0),
+            how: AtomicU8::new(0),
         }
     }
 
@@ -175,6 +185,7 @@ impl Pending {
         let held = kept_for_list || self.wanted.load(Ordering::Relaxed);
         let warming = !self.computes() && !held && self.asked.load(Ordering::Relaxed) == u64::MAX;
         super::blobs::take_blob_bytes();
+        let seen = super::blobs::peek_parts();
         let (mut made, passed) = super::blobs::with_pending_key(&self.key, || super::blobs::unless_on_disk(warming, host));
         if passed {
             let released = {
@@ -197,6 +208,10 @@ impl Pending {
                 return;
             }
             made = host();
+        }
+        self.how.store(play::how(seen, super::blobs::peek_parts()), Ordering::Relaxed);
+        if made.is_some() {
+            play::classify(self);
         }
         let compute = made.is_some() && self.computes();
         let keep = made.is_none() || compute || {
@@ -369,6 +384,18 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.made.get().is_some() || !warm::in_play() {
+        return ready_asked(p);
+    }
+    // Not made, in the world: counted for the run-end line ([`play`]).
+    let began = Instant::now();
+    let host = ready_asked(p);
+    play::note(p, began.elapsed(), host.is_none());
+    host
+}
+
+/// [`ready`] itself.
+fn ready_asked(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     // `LARP_WARM`: a deferred one asked for before it was made.
     let early = warm::ask_began(p);
@@ -1929,6 +1956,10 @@ pub(super) mod keep {
 
 /// Pipelines made at a first draw (`LARP_FIRST_DRAW`: `report`, `verify`).
 pub(super) mod first;
+
+/// The pipelines a run makes at their first draw in the world, said in one
+/// line at its end.
+pub(crate) mod play;
 
 /// What the warm at the menu makes (`LARP_WARM`: `report`, `used`, `used_only`).
 pub(super) mod warm;
