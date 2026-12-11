@@ -298,6 +298,31 @@ pub struct PreparedState {
     pub warm_full_at: Option<u64>,
 }
 
+/// What the runtime said at the end of a session about the pipelines it
+/// made at their first draw in the world (`pipelines      in play: ...`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPipelines {
+    /// Pipelines made at first draw in play.
+    #[serde(default)]
+    pub made: u64,
+    /// Of those, compiled by the driver.
+    #[serde(default)]
+    pub compiled: u64,
+    /// Of those, created from saved blobs.
+    #[serde(default)]
+    pub from_blobs: u64,
+    /// Milliseconds the game waited on them.
+    #[serde(default)]
+    pub wait_ms: u64,
+    /// Draws and dispatches dropped meanwhile.
+    #[serde(default)]
+    pub dropped: u64,
+    /// When the session ended (unix seconds).
+    #[serde(default)]
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModFeed {
@@ -428,6 +453,10 @@ pub struct GlobalSettings {
     /// Dynamic SDL3 gamepad backend (`VICTORY_SDL_PADS=1`, falls back to XInput).
     #[serde(default = "default_true")]
     pub sdl_pads: bool,
+    /// Play prepares every shader (the full tier) when the current runtime
+    /// has not, instead of only the essential ones.
+    #[serde(default = "default_true")]
+    pub prepare_all_before_play: bool,
     #[serde(default)]
     pub prepare_jobs: Option<usize>,
     /// D3D12 driver-compile workers for `larp prepare` (default: automatic).
@@ -530,6 +559,7 @@ impl Default for GlobalSettings {
             dstorage_store: true,
             reflex_mode: ReflexMode::Off,
             sdl_pads: true,
+            prepare_all_before_play: true,
             prepare_jobs: None,
             prepare_driver_workers: None,
             env_overrides: BTreeMap::new(),
@@ -582,6 +612,9 @@ pub struct GameEntry {
     /// switching between runtime forks preserves each runtime's cache state.
     #[serde(default)]
     pub prepared_by_runtime: BTreeMap<String, PreparedState>,
+    /// The last session's pipelines made during play (older configs: none).
+    #[serde(default)]
+    pub last_session_pipelines: Option<SessionPipelines>,
     #[serde(default)]
     pub runtime_override: Option<String>,
     #[serde(default)]
@@ -673,6 +706,7 @@ impl GameEntry {
             prepared_warm_full_at: None,
             prepared_runtime: None,
             prepared_by_runtime: BTreeMap::new(),
+            last_session_pipelines: None,
             runtime_override: None,
             title_pack_dir_override: None,
             profile_override: None,
@@ -777,6 +811,16 @@ impl GameEntry {
                 entry.warm_used_at = Some(at);
             }
         }
+    }
+
+    /// Whether the full pipeline warm was done with `runtime`
+    /// (`runtime::runtime_id`): a different build of the runtime has done none.
+    pub fn full_warm_done(&self, runtime: &str) -> bool {
+        self.prepared_by_runtime
+            .get(runtime)
+            .is_some_and(|state| state.warm_full_at.is_some())
+            || (self.prepared_runtime.as_deref() == Some(runtime)
+                && self.prepared_warm_full_at.is_some())
     }
 
     #[cfg(test)]
@@ -1185,6 +1229,35 @@ mod tests {
         assert!(!game.prepared());
         game.prepared_warm_used_at = Some(3);
         assert!(game.prepared());
+    }
+
+    #[test]
+    fn full_warm_is_per_runtime() {
+        let mut game = GameEntry::new("Example".into(), PathBuf::from("g/title.exe"), 1);
+        assert!(!game.full_warm_done("a"));
+        game.record_prepared_warm(Some("a".into()), false, 5);
+        assert!(!game.full_warm_done("a"));
+        game.record_prepared_warm(Some("a".into()), true, 6);
+        assert!(game.full_warm_done("a"));
+        assert!(!game.full_warm_done("b"));
+        // Legacy top-level fields only.
+        let mut legacy = GameEntry::new("Example".into(), PathBuf::from("g/title.exe"), 1);
+        legacy.prepared_runtime = Some("a".into());
+        legacy.prepared_warm_full_at = Some(7);
+        assert!(legacy.full_warm_done("a"));
+        assert!(!legacy.full_warm_done("b"));
+    }
+
+    #[test]
+    fn old_game_entries_and_settings_load_with_defaults() {
+        let game: GameEntry = serde_json::from_str(r#"{"id":"g"}"#).unwrap();
+        assert_eq!(game.last_session_pipelines, None);
+        let settings: GlobalSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.prepare_all_before_play);
+        let saved = SessionPipelines { made: 3, compiled: 2, from_blobs: 1, wait_ms: 40, dropped: 0, at: 9 };
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("fromBlobs") && json.contains("waitMs"));
+        assert_eq!(serde_json::from_str::<SessionPipelines>(&json).unwrap(), saved);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::config::{
     default_config_dir, default_logs_dir, effective_cache_dir_for_runtime, ConfigStore, GameEntry,
-    GlobalSettings,
+    GlobalSettings, SessionPipelines,
 };
 use crate::env::{apply_diagnostics, build_environment_for_runtime, known_shader_book};
 use crate::hardware;
@@ -125,6 +125,8 @@ struct JobRecord {
     logs: VecDeque<String>,
     needs_fsr_download: bool,
     needs_dlss_download: bool,
+    /// A Run's report of the pipelines made in play (`parse_play_pipelines`).
+    play_pipelines: Option<SessionPipelines>,
 }
 
 impl JobRecord {
@@ -212,7 +214,9 @@ impl ProcessManager {
         let kind = if full {
             JobKind::PrepareFull
         } else {
-            JobKind::PreparePlayable
+            let runtime = resolve_runtime_for_game(&config.settings, Some(&game))
+                .and_then(|(path, _)| crate::runtime::runtime_id(&path));
+            setup_kind(&config.settings, &game, runtime.as_deref())
         };
         let prepare = self.make_job_record(&config.settings, &game, kind, Some(batch_id), false)?;
         let snapshots = vec![prepare.with_logs()];
@@ -255,6 +259,8 @@ impl ProcessManager {
         }
         let is_larp = crate::runtime::resolve_runtime_for_game(&config.settings, Some(&game))
             .is_some_and(|(path, _)| crate::runtime::is_larp_runtime(&path));
+        let runtime_id = crate::runtime::resolve_runtime_for_game(&config.settings, Some(&game))
+            .and_then(|(path, _)| crate::runtime::runtime_id(&path));
         let mut prepare = None;
         let mut dependency = None;
         let mut batch_id = None;
@@ -280,7 +286,7 @@ impl ProcessManager {
                 let record = self.make_job_record(
                     &config.settings,
                     &game,
-                    JobKind::PreparePlayable,
+                    setup_kind(&config.settings, &game, runtime_id.as_deref()),
                     Some(batch.clone()),
                     false,
                 )?;
@@ -785,6 +791,7 @@ impl ProcessManager {
             logs,
             needs_fsr_download: kind == JobKind::Run && plan.needs_fsr_download,
             needs_dlss_download: kind == JobKind::Run && plan.needs_dlss_download,
+            play_pipelines: None,
         })
     }
 
@@ -1214,6 +1221,7 @@ impl ProcessManager {
             let started_at = record.snapshot.started_at;
             let terminal_success = record.snapshot.status == JobStatus::Completed;
             let runtime = crate::runtime::runtime_id(&record.binary);
+            let play_pipelines = record.play_pipelines.take();
             if kind == JobKind::Run {
                 if let Some(started) = started_at {
                     let elapsed = ended.saturating_sub(started);
@@ -1223,6 +1231,10 @@ impl ProcessManager {
                         .update_game_fields(&game_id, |game| {
                             game.playtime_seconds = game.playtime_seconds.saturating_add(elapsed);
                             game.last_played_at = Some(ended);
+                            if let Some(report) = play_pipelines {
+                                game.last_session_pipelines =
+                                    Some(SessionPipelines { at: ended, ..report });
+                            }
                         })
                         .is_ok()
                     {
@@ -1239,6 +1251,7 @@ impl ProcessManager {
                             game.record_prepared_warm(runtime.clone(), false, ended)
                         }
                         JobKind::WarmFull => {
+                            game.last_session_pipelines = None;
                             game.record_prepared_warm(runtime.clone(), true, ended)
                         }
                         JobKind::PreparePlayable => {
@@ -1246,6 +1259,8 @@ impl ProcessManager {
                             game.record_prepared_warm(runtime.clone(), false, ended)
                         }
                         JobKind::PrepareFull => {
+                            // What the last session compiled in play is made.
+                            game.last_session_pipelines = None;
                             game.record_prepared_shaders(runtime.clone(), ended);
                             game.record_prepared_warm(runtime.clone(), true, ended)
                         }
@@ -1302,6 +1317,11 @@ impl ProcessManager {
                 if progress != record.snapshot.progress {
                     record.snapshot.progress = progress;
                     progress_update = Some(record.public_snapshot());
+                }
+            }
+            if record.snapshot.kind == JobKind::Run {
+                if let Some(report) = parse_play_pipelines(&line) {
+                    record.play_pipelines = Some(report);
                 }
             }
             if log_line {
@@ -1697,6 +1717,40 @@ fn parse_progress(
     Some(progress)
 }
 
+/// The tier Play's automatic setup (and the first-run Prepare button) runs:
+/// with "Prepare all shaders before playing" on, the full tier until the
+/// runtime that will run has done it, else the essential shaders only.
+fn setup_kind(settings: &GlobalSettings, game: &GameEntry, runtime: Option<&str>) -> JobKind {
+    let full_done = runtime.is_some_and(|runtime| game.full_warm_done(runtime));
+    if settings.prepare_all_before_play && !full_done {
+        JobKind::PrepareFull
+    } else {
+        JobKind::PreparePlayable
+    }
+}
+
+/// The runtime's end-of-run line `pipelines      in play: N made at first
+/// draw (C compiled, B from saved blobs), waited W ms, D draws dropped`
+/// (`at` left 0). Other lines of the same label ("not tracked") give none.
+fn parse_play_pipelines(line: &str) -> Option<SessionPipelines> {
+    let rest = line.trim().strip_prefix("pipelines")?.trim_start();
+    let rest = rest.strip_prefix("in play:")?;
+    let numbers: Vec<u64> = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    let [made, compiled, from_blobs, wait_ms, dropped] = numbers.try_into().ok()?;
+    Some(SessionPipelines {
+        made,
+        compiled,
+        from_blobs,
+        wait_ms,
+        dropped,
+        at: 0,
+    })
+}
+
 fn parse_leading_number(text: &str) -> Option<u64> {
     let digits: String = text
         .trim_start()
@@ -1750,6 +1804,49 @@ mod tests {
             Some((true, false))
         );
         assert_eq!(snapshot.phase, "Ready");
+    }
+
+    #[test]
+    fn parses_the_in_play_pipelines_line() {
+        let line = "pipelines      in play: 120 made at first draw (45 compiled, 70 from saved blobs), waited 9876 ms, 3 draws dropped";
+        assert_eq!(
+            parse_play_pipelines(line),
+            Some(SessionPipelines {
+                made: 120,
+                compiled: 45,
+                from_blobs: 70,
+                wait_ms: 9876,
+                dropped: 3,
+                at: 0
+            })
+        );
+        assert!(parse_play_pipelines(&format!("  {line}\r")).is_some());
+        assert_eq!(
+            parse_play_pipelines("pipelines      in play: not tracked (LARP_WARM is not used)"),
+            None
+        );
+        assert_eq!(parse_play_pipelines("pipelines      in play: 1 made"), None);
+        assert_eq!(parse_play_pipelines("warm           skipped: a complete"), None);
+        assert_eq!(parse_play_pipelines(""), None);
+    }
+
+    #[test]
+    fn play_setup_runs_the_full_tier_until_it_is_done() {
+        let mut settings = GlobalSettings::default();
+        assert!(settings.prepare_all_before_play);
+        let mut game = GameEntry::new("Example".into(), PathBuf::from("g/title.exe"), 1);
+        assert_eq!(setup_kind(&settings, &game, Some("rt1")), JobKind::PrepareFull);
+        assert_eq!(setup_kind(&settings, &game, None), JobKind::PrepareFull);
+        // Essential shaders done: the full tier is still wanted.
+        game.record_prepared_warm(Some("rt1".into()), false, 5);
+        assert_eq!(setup_kind(&settings, &game, Some("rt1")), JobKind::PrepareFull);
+        // Done for this runtime build, not for an updated one.
+        game.record_prepared_warm(Some("rt1".into()), true, 6);
+        assert_eq!(setup_kind(&settings, &game, Some("rt1")), JobKind::PreparePlayable);
+        assert_eq!(setup_kind(&settings, &game, Some("rt2")), JobKind::PrepareFull);
+        // Off: today's behaviour.
+        settings.prepare_all_before_play = false;
+        assert_eq!(setup_kind(&settings, &game, Some("rt2")), JobKind::PreparePlayable);
     }
 
     #[test]

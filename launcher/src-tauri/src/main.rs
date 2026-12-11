@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod catalog;
+mod checkpoint;
 mod config;
 mod dump;
 mod env;
@@ -362,6 +363,24 @@ async fn read_image(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || runtime::read_image_data_url(&path))
         .await
         .map_err(|e| format!("image read failed: {e}"))?
+}
+
+/// What the game page shows about the preparation of a game's shaders.
+#[tauri::command]
+async fn prepare_status(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<checkpoint::PrepareStatus, String> {
+    let config = state.config.get();
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == game_id)
+        .cloned()
+        .ok_or_else(|| "game not found".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || checkpoint::status(&config.settings, &game))
+        .await
+        .map_err(|e| format!("status task failed: {e}"))
 }
 
 #[tauri::command]
@@ -1131,6 +1150,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            prepare_status,
             update_settings,
             upsert_game,
             add_game,

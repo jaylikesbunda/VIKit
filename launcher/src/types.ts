@@ -22,6 +22,28 @@ export interface RuntimeProfile {
   addedAt: number;
 }
 
+/** What the runtime reported about pipelines made during the last session. */
+export interface SessionPipelines {
+  made: number;
+  compiled: number;
+  fromBlobs: number;
+  waitMs: number;
+  dropped: number;
+  at: number;
+}
+
+/** The runtime's shader preparation checkpoint, as the game page shows it. */
+export interface PrepareStatus {
+  /** The selected runtime keeps a checkpoint (the bundled runtime does). */
+  supported: boolean;
+  tier: 'none' | 'playable' | 'full';
+  complete: boolean;
+  runtimeVersion?: string | null;
+  doneCount: number;
+  /** Prepared by an older build of the runtime. */
+  stale: boolean;
+}
+
 export interface PreparedState {
   shadersAt: number | null;
   warmUsedAt: number | null;
@@ -227,6 +249,7 @@ export interface GlobalSettings {
   dstorageStore: boolean;
   reflexMode: ReflexMode;
   sdlPads: boolean;
+  prepareAllBeforePlay: boolean;
   prepareJobs: number | null;
   prepareDriverWorkers: number | null;
   envOverrides: Record<string, string>;
@@ -263,6 +286,7 @@ export interface GameEntry {
   preparedByRuntime?: Record<string, PreparedState>;
   preparedWarmUsedAt: number | null;
   preparedWarmFullAt: number | null;
+  lastSessionPipelines?: SessionPipelines | null;
   runtimeOverride: string | null;
   titlePackDirOverride: string | null;
   profileOverride: ConsoleProfile | null;

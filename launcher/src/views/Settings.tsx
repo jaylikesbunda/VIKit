@@ -173,6 +173,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                   <Row label="SteamGridDB API key" description="Optional. Unlocks community covers, backgrounds and logos.">
                     <div className="w-80"><input type="password" value={draft.steamgriddbKey ?? ''} placeholder="Not set" onChange={(e) => set({ steamgriddbKey: e.target.value || null })} className={clsx(inputClass, 'font-mono')} autoComplete="off" spellCheck={false} /></div>
                   </Row>
+                  <div className="py-4"><Toggle checked={draft.prepareAllBeforePlay} onChange={(prepareAllBeforePlay) => set({ prepareAllBeforePlay })} label="Prepare all shaders before playing" description="Compiles every shader before the first launch and after updates. Takes longer once, avoids pauses in play." /></div>
                   <Row label="Translation workers" description="Parallel CPU shader translation jobs (leave blank for automatic: all but two cores).">
                     <div className="w-80"><input type="number" min={1} max={128} value={draft.prepareJobs ?? ''} placeholder="Automatic" onChange={(e) => set({ prepareJobs: e.target.value ? Number(e.target.value) : null })} className={inputClass} /></div>
                   </Row>

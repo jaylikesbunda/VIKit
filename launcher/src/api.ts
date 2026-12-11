@@ -14,6 +14,7 @@ import type {
   ModFeed,
   ModPreflight,
   ModPreflightAction,
+  PrepareStatus,
   RuntimeProfile,
   RuntimeStatusEntry,
   ScanCandidate,
@@ -41,6 +42,7 @@ const realApi = {
   setArtwork: (gameId: string, kind: ArtworkKind, sourcePath: string) =>
     invoke<LauncherConfig>('set_artwork', { gameId, kind, sourcePath }),
   readImage: (path: string) => invoke<string>('read_image', { path }),
+  prepareStatus: (gameId: string) => invoke<PrepareStatus>('prepare_status', { gameId }),
   prepareGame: (gameId: string, full = false) =>
     invoke<JobSnapshot[]>('prepare_game', { gameId, full }),
   playGame: (gameId: string, noMods = false) =>
@@ -186,6 +188,7 @@ const browserConfig: LauncherConfig = {
     dstorageStore: true,
     reflexMode: 'off',
     sdlPads: true,
+    prepareAllBeforePlay: true,
     prepareJobs: null,
     prepareDriverWorkers: null,
     envOverrides: {},
@@ -294,6 +297,7 @@ const browserApi: typeof realApi = {
   setV1ModSetting: async () => { throw new Error('V1 mod settings require the desktop app window (not the browser preview)'); },
   updateModFeeds: async (feeds) => ({ ...browserConfig, settings: { ...browserConfig.settings, modFeeds: feeds } }),
   scanFolder: async () => [],
+  prepareStatus: async () => ({ supported: false, tier: 'none', complete: false, runtimeVersion: null, doneCount: 0, stale: false }),
   searchMetadata: async (query) => [1, 2, 3].map((n) => ({ appId: n, name: `${query} ${n > 1 ? n : ''}`.trim(), thumb: null, source: 'Steam' })),
   applyMetadata: async () => { throw new Error('metadata fetching requires the desktop app'); },
   artworkOptions: async () => [],
