@@ -279,11 +279,36 @@ pub(crate) fn count_scope(i: usize, n: u64) {
     }
 }
 
+/// Why the global barriers were recorded, since the last report: one count a
+/// barrier that a title call, a title sync wait or a wait of the layer's
+/// makes. A drain (one global barrier) is the unit; a call that keeps several
+/// entries counts each. Every count is one relaxed atomic add on a path that
+/// records a barrier anyway (no branch and no switch of its own).
+static GLOBAL_CAUSES: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) const GC_TITLE_SYNC: usize = 0;
+pub(crate) const GC_BUFFER_ENTRY: usize = 1;
+pub(crate) const GC_DEPTH_TWIN: usize = 2;
+pub(crate) const GC_ALIAS_COPY: usize = 3;
+pub(crate) const GC_CLAMP: usize = 4;
+pub(crate) const GC_OTHER: usize = 5;
+
+#[inline]
+fn count_global(cause: usize) {
+    GLOBAL_CAUSES[cause].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn count_globals(cause: usize, n: usize) {
+    if n != 0 {
+        GLOBAL_CAUSES[cause].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The line of what the barrier scope work did, every ten seconds once any
 /// of it happened.
 pub(crate) fn periodic_scope() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !SCOPE.iter().any(|v| v.load(Relaxed) != 0) {
+    if !SCOPE.iter().chain(GLOBAL_CAUSES.iter()).any(|v| v.load(Relaxed) != 0) {
         return;
     }
     static LAST: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> = std::sync::OnceLock::new();
@@ -312,6 +337,16 @@ pub(crate) fn periodic_scope() {
         v(SC_DIRTY_ONE),
         v(SC_DIRTY_BOTH),
         v(SC_UAV_LATCHED),
+    );
+    let c = |i: usize| GLOBAL_CAUSES[i].load(Relaxed);
+    tracing::info!(
+        "barriers: global causes: title sync {}, buffer entry {}, depth twin {}, alias copy {}, clamp {}, other {}",
+        c(GC_TITLE_SYNC),
+        c(GC_BUFFER_ENTRY),
+        c(GC_DEPTH_TWIN),
+        c(GC_ALIAS_COPY),
+        c(GC_CLAMP),
+        c(GC_OTHER),
     );
 }
 
@@ -827,6 +862,7 @@ pub(crate) fn record_layer(list: &ID3D12GraphicsCommandList, globals: &[Global],
     if globals.is_empty() && textures.is_empty() {
         return;
     }
+    count_globals(GC_OTHER, globals.len());
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, globals, textures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
@@ -1245,6 +1281,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         #[cfg(feature = "diagnostics")]
         stats::add(stats::UNKNOWN_GROUPS, 1);
         read.keep(FULL);
+                count_global(GC_OTHER);
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
@@ -1261,6 +1298,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::UNKNOWN_GROUPS, 1);
                 read.keep(FULL);
+                count_global(GC_OTHER);
                 continue;
             }
             match group.kind {
@@ -1313,8 +1351,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 }));
                                 read.buffer_copies.push(copy);
                             }
-                        } else {
-                            read.take(g);
+                        } else if read.take(g) {
+                            count_global(GC_BUFFER_ENTRY);
                         }
                     }
                 }
@@ -1344,6 +1382,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::UNKNOWN_GROUPS, 1);
                     read.keep(FULL);
+                count_global(GC_OTHER);
                 }
             }
         }
@@ -1471,7 +1510,9 @@ impl Read {
             }
             let uav_access = r.access.iter().any(|access| access & ACCESS_UNORDERED_ACCESS != 0);
             if twin_global_needed(narrow, copied, partial_skipped, uav_access) {
-                self.take(Global { sync: r.sync, access: r.access });
+                if self.take(Global { sync: r.sync, access: r.access }) {
+                    count_global(GC_DEPTH_TWIN);
+                }
             } else if copied || uav_access {
                 count_scope(SC_TWIN_GLOBALS_OMITTED, 1);
             }
@@ -1494,18 +1535,23 @@ impl Read {
         }
     }
 
-    /// One entry of a group: kept, dropped, or made [`FULL`].
-    fn take(&mut self, g: Global) {
+    /// One entry of a group: kept, dropped, or made [`FULL`]. True when a
+    /// global barrier was kept for it.
+    fn take(&mut self, g: Global) -> bool {
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
             self.keep(FULL);
+            true
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
+            false
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
+            false
         } else {
             self.keep(g);
+            true
         }
     }
 }
@@ -1683,6 +1729,11 @@ impl Wait {
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
+    match wait {
+        Wait::AliasCopy => count_global(GC_ALIAS_COPY),
+        Wait::ClampAfter => count_global(GC_CLAMP),
+        _ => count_global(GC_OTHER),
+    }
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -2086,6 +2137,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
+    count_global(GC_TITLE_SYNC);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record_for_list(list, &mut [FULL], &mut [], &[]);
@@ -2098,6 +2150,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    count_global(GC_TITLE_SYNC);
     record(&list.cast()?, &[FULL], &[]);
     Ok(())
 }

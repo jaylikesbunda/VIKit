@@ -1306,4 +1306,92 @@ mod tests {
         // SAFETY: the copy has three bytes.
         assert_eq!(unsafe { std::slice::from_raw_parts(copy, 3) }, &bytes);
     }
+
+    extern "system" fn nothing(_this: This, _a: u64) {}
+
+    extern "system" fn burn(_this: This, ns: u64) {
+        let at = std::time::Instant::now();
+        while at.elapsed() < std::time::Duration::from_nanos(ns) {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+    }
+
+    fn thread_cycles(thread: *mut std::ffi::c_void) -> u64 {
+        let mut cycles = 0u64;
+        // SAFETY: a thread handle or pseudo-handle with query rights.
+        if unsafe { QueryThreadCycleTime(thread, &mut cycles) } == 0 { 0 } else { cycles }
+    }
+
+    /// The TSC rate (cycles a second), measured on this thread by running:
+    /// a sleeping thread executes no cycles.
+    fn tsc_hz() -> f64 {
+        // SAFETY: reads the time stamp counter.
+        let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+        let at = std::time::Instant::now();
+        let cycles = tsc();
+        while at.elapsed() < std::time::Duration::from_millis(100) {
+            std::hint::spin_loop();
+        }
+        (tsc() - cycles) as f64 / at.elapsed().as_secs_f64()
+    }
+
+    /// An offline benchmark of what the wait protocol burns while there is
+    /// nothing to run, run by hand:
+    /// `cargo test -p larp-gpu --lib --release bench_lane_wait_cpu -- --ignored --nocapture`.
+    /// It reads the lane thread's cycles (QueryThreadCycleTime) over fixed
+    /// idle gaps, then a waiter's cycles while a call of a chosen length
+    /// runs, and prints the CPU-to-wall ratio of each. It touches no device.
+    #[test]
+    #[ignore = "a benchmark, run by hand"]
+    fn bench_lane_wait_cpu() {
+        let hz = tsc_hz();
+        let side = Side::default();
+        let list = 0xA000 as This;
+        // Makes the lane and its thread.
+        queue(&side, Run::Plain, nothing as *const (), list, [0, 0, 0, 0, 0, 0, 0]);
+        settle(&side, Why::Submit);
+        // SAFETY: the lane is leaked and was made above.
+        let lane = unsafe { &*side.lane.load(Ordering::Relaxed) };
+        let (handle, _) = *lane.handle.get().expect("the lane's thread handle");
+        println!("lane wait cpu: tsc {:.3} GHz", hz / 1e9);
+        for gap_us in [20u64, 200, 2000] {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let c0 = thread_cycles(handle as *mut std::ffi::c_void);
+            let at = std::time::Instant::now();
+            while at.elapsed() < std::time::Duration::from_micros(gap_us) {
+                std::hint::spin_loop();
+            }
+            let wall = at.elapsed().as_secs_f64();
+            let c1 = thread_cycles(handle as *mut std::ffi::c_void);
+            let cpu = c1.saturating_sub(c0) as f64 / hz;
+            println!(
+                "lane idle {gap_us:>5} us: lane thread {:.3} ms cpu / {:.3} ms wall = {:.2}%",
+                cpu * 1e3,
+                wall * 1e3,
+                100.0 * cpu / wall
+            );
+        }
+        for gap_us in [20u64, 200, 2000] {
+            // SAFETY: the pseudo-handle of this thread.
+            let me = unsafe { windows::Win32::System::Threading::GetCurrentThread() }.0;
+            let c0 = thread_cycles(me);
+            let at = std::time::Instant::now();
+            queue(&side, Run::Plain, burn as *const (), list, [gap_us * 1000, 0, 0, 0, 0, 0, 0]);
+            settle(&side, Why::Submit);
+            let wall = at.elapsed().as_secs_f64();
+            let c1 = thread_cycles(me);
+            let cpu = c1.saturating_sub(c0) as f64 / hz;
+            println!(
+                "waiter on a {gap_us:>5} us call: {:.3} ms cpu / {:.3} ms wall = {:.2}%",
+                cpu * 1e3,
+                wall * 1e3,
+                100.0 * cpu / wall
+            );
+        }
+    }
 }
