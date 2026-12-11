@@ -4,7 +4,8 @@
 //! - `LARP_BENCH_CSV=<path>` (or `LARP_FRAME_CSV`, the same): one row per
 //!   present, `frame,elapsed_ms,frame_ms,draws` (with `LARP_REFLEX_SLEEP`
 //!   seven more after them: `sleep_ms,sim_ms,build_ms,handover_ms,
-//!   submit_ms,present_ms,between_ms`, `crate::reflex`; unset, the file is as
+//!   submit_ms,present_ms,between_ms`, `crate::reflex`; with `LARP_PACE_MS`
+//!   a last column `pace_wait_ms`, `crate::pace`; unset, the file is as
 //!   before byte for byte). The presenting thread only
 //!   sends the numbers down a channel; a thread of ours writes them (buffered,
 //!   flushed every 64 rows and when no row came for 250 ms), so a slow disk
@@ -74,6 +75,9 @@ struct Row {
     /// (`LARP_STALL_STACKS`) The longest card wait, all card waits and the
     /// present call in the frame, ms ([`crate::stallstacks::HEADER`]), last.
     waits: Option<[f32; crate::stallstacks::COLUMNS]>,
+    /// (`LARP_PACE_MS`) The wait of the present for the pacing floor, ms
+    /// ([`crate::pace::HEADER`]), after `waits`.
+    pace: Option<f32>,
 }
 
 /// The columns after `draws` with `LARP_REFLEX_SLEEP` (`crate::reflex::stages_at_present`).
@@ -131,7 +135,8 @@ impl FrameLog {
         let stall = if crate::hoststall::on() { crate::hoststall::HEADER } else { "" };
         let audio = if crate::audiocsv::on() { crate::audiocsv::HEADER } else { "" };
         let waits = if crate::stallstacks::on() { crate::stallstacks::HEADER } else { "" };
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws{stages}{split}{extra}{tex}{card}{latency}{place}{bus}{stall}{audio}{waits}")?;
+        let pace = if crate::pace::on() { crate::pace::HEADER } else { "" };
+        writeln!(file, "frame,elapsed_ms,frame_ms,draws{stages}{split}{extra}{tex}{card}{latency}{place}{bus}{stall}{audio}{waits}{pace}")?;
         let (tx, rx) = mpsc::channel::<Row>();
         let writer = std::thread::Builder::new().name("larp-frame-csv".into()).spawn(move || write_rows(file, &rx))?;
         Ok(Self { tx: Some(tx), writer: Some(writer), start: now, last: now, drawn, frame: 0 })
@@ -156,6 +161,7 @@ impl FrameLog {
             stall: crate::hoststall::columns(),
             audio: crate::audiocsv::columns(),
             waits: crate::stallstacks::columns(),
+            pace: crate::pace::column(),
         };
         self.last = now;
         self.drawn = drawn;
@@ -215,6 +221,9 @@ fn write_rows(mut file: BufWriter<File>, rx: &Receiver<Row>) {
                     }
                     for v in r.place.iter().flatten().chain(r.bus.iter().flatten()).chain(r.stall.iter().flatten()).chain(r.audio.iter().flatten()).chain(r.waits.iter().flatten()) {
                         if v.is_finite() { write!(file, ",{v:.3}")? } else { write!(file, ",")? }
+                    }
+                    if let Some(ms) = r.pace {
+                        write!(file, ",{ms:.3}")?;
                     }
                     writeln!(file)?;
                     unflushed += 1;

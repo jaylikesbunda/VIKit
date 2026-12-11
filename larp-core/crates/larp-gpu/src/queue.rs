@@ -1118,6 +1118,8 @@ extern "system" fn present(
                     .flatten()
             })
             .collect();
+        // `LARP_PACE_MS`: waits for the floor between presents, holding no lock.
+        crate::pace::before_present();
         let reflex = crate::reflex::present_begin();
         // `LARP_FRAME_AHEAD`: the numbers must still rise present by present.
         if ahead::on() {
