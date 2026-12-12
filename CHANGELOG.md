@@ -7,6 +7,9 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 ### Runtime
 - A pipeline created from its saved blob that takes as long as a compile (50 ms or more) now asks the host for its blob and replaces the entry if it differs; the pipeline-blob counts line, said at info level at the end of a run and of a prepare, counts slow loads and replaced entries.
 - The pipeline blobs' key index is tagged without the package version, so a release that changes no translation keeps it.
+- `LARP_DLSSG_SM86=<dir>` loads the pinned RTX 20/30 DLSS-G proxy by full path before NGX; one startup line records the mode, versions, loaded-file SHA-256s, NGX support and any fallback reason, and with the switch unset nothing is loaded.
+- The RTX 20/30 proxy's four DLLs are re-checked against the pinned SHA-256s before `LoadLibraryW`; a mismatch loads nothing and falls back to AMD FSR frame generation.
+- In the SM86 backend mode frame generation accepts up to 6x (five pictures between real frames); the native DLSS path keeps its 4x (three pictures) limit.
 - A run now ends with one stdout line, `pipelines      in play: N made at first draw (C compiled, B from saved blobs), waited W ms, D draws dropped`, counting pipelines made at their first draw in the world (counted with `LARP_WARM=used`).
 - `larp run --warm` names the checkpoint fields that differ when a prepare checkpoint does not match, in one `warm           checkpoint: ...` line.
 - `larp prepare` and `larp run --warm` compute the checkpoint's executable digest with one shared function, so a checkpoint made for a title named only by its source path (`--title-source`, `LARP_TITLE_SOURCE_EXE`) matches the run that follows.
@@ -23,6 +26,9 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - New `LARP_UAV_LIST_SCOPE=1` (off by default): a buffer barrier of compute-written memory keeps only the compute stage before it where the list shows no graphics pipeline that stores to buffers was bound since an earlier barrier of the list ordered that buffer, in place of the process-wide latch that left these barriers full once any such pipeline existed; the `barriers:` line counts those narrowed and the ones left full by reason (first of the buffer, graphics store, unknown stage, after scope, table full).
 
 ### Launcher
+- Frame generation now lists NVIDIA DLSS FG, NVIDIA DLSS FG (SM86 backend) and AMD FSR FG separately, each greyed with a one-line reason when it cannot run. RTX 30 defaults to the SM86 backend, RTX 20 defaults to it with an experimental label, RTX 40/50 default to native DLSS with the SM86 backend as an alternative, and AMD/Intel/GTX default to FSR.
+- The SM86 backend installs from one notice/size/source dialog with a progress bar (Download and enable / Cancel), shows driver and HAGS fixes instead of silently falling back, offers a Remove action, and allows up to 6x. Old `dlss-sm86` settings load as the SM86 choice, and a merged `dlss` setting on RTX 20/30 migrates to it while RTX 40/50 stays native.
+- Hardware detection now reads the display driver version and HAGS: the SM86 backend is used only on RTX 20/30 cards with driver branch 580 or newer and HAGS on, while RTX 40/50 keep native DLSS FG and AMD/Intel keep FSR FG.
 - New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.
 - The game page's Preparation panel shows an amber notice when only the essential shaders are prepared, when the preparation predates the installed runtime, or when the last session compiled 20 or more shaders in play; Full warm becomes the primary button meanwhile.
 - The launcher keeps the last session's in-play pipeline counts per game.

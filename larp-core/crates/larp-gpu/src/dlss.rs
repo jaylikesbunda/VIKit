@@ -707,6 +707,18 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// The architecture family as the DXGI adapter describes it. This is a
+/// log label, not a gate.
+fn architecture_name(vendor_id: u32, device_id: u32) -> &'static str {
+    match vendor_id {
+        0x10de if device_id >= 0x2600 => "NVIDIA Ada/Blackwell",
+        0x10de => "NVIDIA Turing/Ampere",
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        _ => "unknown",
+    }
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -823,7 +835,20 @@ pub fn prepare() -> Result<String, String> {
     let (preset, source) = preset(&host);
     let (vendor_id, device_id, adapter) =
         host.adapter_info().unwrap_or((0, 0, "unknown".to_owned()));
-    tracing::info!(%adapter, vendor_id, device_id, preset = %preset_name(preset), source, "DLSS preset selected");
+    // The preset reads the DXGI adapter (vendor, device id, description),
+    // never NVAPI: the RTX 20/30 backend's architecture rewrite cannot
+    // change this choice.
+    tracing::info!(
+        %adapter,
+        vendor_id,
+        device_id,
+        architecture = architecture_name(vendor_id, device_id),
+        preset = %preset_name(preset),
+        source,
+        model = model.as_deref().unwrap_or("none"),
+        sm86_mode = crate::dlssfg::sm86_mode(),
+        "DLSS preset selected"
+    );
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
         capability: get_capability,

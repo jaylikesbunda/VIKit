@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    ConsoleProfile, DiagnosticsSettings, DlssMode, FrameGenMode, GameEntry, GlobalSettings,
-    ProfileChoice, RayTracingMode, Resolution, RuntimeProfile, UpscalerBackend,
+    migrated_frame_gen_mode, ConsoleProfile, DiagnosticsSettings, DlssMode, FrameGenMode,
+    GameEntry, GlobalSettings, ProfileChoice, RayTracingMode, Resolution, RuntimeProfile,
+    UpscalerBackend,
 };
 use crate::hardware::HardwareInfo;
 
@@ -19,6 +20,12 @@ pub struct EnvironmentPlan {
     /// (`nvngx_dlss.dll` / `nvngx_dlssg.dll`) need to be downloaded
     /// automatically before spawning the runtime.
     pub needs_dlss_download: bool,
+    /// True when the RTX 20/30 frame-generation package is requested and
+    /// has to be downloaded and verified before spawning the runtime.
+    pub needs_dlssg_sm86_download: bool,
+    /// The proxy INI to write from this launch's settings: folder and the
+    /// generated frames per real frame (1..=5).
+    pub dlssg_sm86_ini: Option<(PathBuf, u32)>,
 }
 
 /// Defaults: the switch set the reference test runs use (RT off). Advanced
@@ -341,6 +348,8 @@ pub fn build_environment_with_runtime(
         warnings,
         needs_fsr_download,
         needs_dlss_download: false,
+        needs_dlssg_sm86_download: false,
+        dlssg_sm86_ini: None,
     }
 }
 
@@ -399,6 +408,33 @@ fn dlssg_model_dir(settings: &GlobalSettings) -> Option<PathBuf> {
     }
     crate::streamline_setup::managed_dir_if_complete(&crate::config::default_config_dir())
         .filter(|dir| dir.join("nvngx_dlssg.dll").is_file())
+}
+
+fn dlssg_sm86_setup_dir() -> Option<PathBuf> {
+    crate::dlssg_sm86_setup::managed_dir_if_complete(&crate::config::default_config_dir())
+}
+
+/// Puts the run on AMD FSR frame generation (2x) and says why. True when the
+/// FidelityFX runtime still has to be downloaded.
+fn fall_back_to_fsr(
+    env: &mut BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+    settings: &GlobalSettings,
+    reason: String,
+) -> bool {
+    warnings.push(reason);
+    env.insert("LARP_FRAME_GENERATION".into(), "2x".into());
+    env.insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
+    if env.contains_key("LARP_FSR_PATH") {
+        return false;
+    }
+    match resolve_fsr_dir(settings) {
+        Some(dir) => {
+            env.insert("LARP_FSR_PATH".into(), dir.to_string_lossy().to_string());
+            false
+        }
+        None => true,
+    }
 }
 
 /// `larp run`'s environment: the settings mapped onto the runtime's own
@@ -743,13 +779,16 @@ fn build_larp_environment(
         UpscalerBackend::Off if dlss_mode != DlssMode::Off => UpscalerBackend::Dlss,
         other => other,
     };
-    let fg_mode = match game
-        .frame_gen_mode_override
-        .unwrap_or(settings.frame_gen_mode)
-    {
-        FrameGenMode::Off if legacy_fg => FrameGenMode::Dlss,
-        other => other,
-    };
+    let fg_mode = migrated_frame_gen_mode(
+        match game
+            .frame_gen_mode_override
+            .unwrap_or(settings.frame_gen_mode)
+        {
+            FrameGenMode::Off if legacy_fg => FrameGenMode::Dlss,
+            other => other,
+        },
+        hardware.rtx_generation(),
+    );
     let preset = if dlss_mode == DlssMode::Off && upscaler != UpscalerBackend::Off {
         DlssMode::Quality
     } else {
@@ -757,6 +796,9 @@ fn build_larp_environment(
     };
     let mut needs_fsr_download = false;
     let mut needs_dlss_download = false;
+    let mut needs_dlssg_sm86_download = false;
+    let mut dlssg_sm86_ini = None;
+    let sm86_status = hardware.dlss_sm86_status();
 
     let chosen = match upscaler {
         UpscalerBackend::Dlss if hardware.is_nvidia() => {
@@ -824,14 +866,21 @@ fn build_larp_environment(
         env.insert("LARP_SCALING_MODE".into(), ratio.into());
     }
 
-    let multiplier = game
+    let requested_multiplier = game
         .frame_gen_multiplier_override
-        .unwrap_or(settings.frame_gen_multiplier)
-        .clamp(2, 4);
+        .unwrap_or(settings.frame_gen_multiplier);
+    let multiplier = requested_multiplier.clamp(
+        2,
+        if fg_mode == FrameGenMode::DlssSm86 && sm86_status.is_ok() {
+            6
+        } else if fg_mode == FrameGenMode::Fsr {
+            2
+        } else {
+            4
+        },
+    );
     match fg_mode {
         FrameGenMode::Dlss if chosen != "off" => {
-            // Either generator works with either upscaler; DLSS FG adds a
-            // requirement of its own (RTX 40-series and `nvngx_dlssg.dll`).
             if hardware.supports_dlss_frame_generation() {
                 if let Some(dir) = dlssg_model_dir(settings) {
                     env.insert("LARP_DLSS_PATH".into(), dir.to_string_lossy().to_string());
@@ -841,33 +890,75 @@ fn build_larp_environment(
                 env.insert("LARP_FRAME_GENERATION".into(), format!("{multiplier}x"));
                 env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
             } else {
-                // DLSS Frame Generation needs an RTX 40-series card. AMD FSR
-                // frame generation works with either upscaler on every DX12
-                // GPU, so it is the clear fallback (and makes one extra
-                // picture: 2x).
-                warnings.push(
-                    "NVIDIA DLSS Frame Generation needs an RTX 40-series or newer card; using AMD \
-                     FSR 3.1 Frame Generation (2x) instead — it works on all DX12 GPUs"
-                        .into(),
+                let why = hardware
+                    .dlss_native_status()
+                    .err()
+                    .unwrap_or_else(|| "the native path needs an RTX 40/50 card".to_owned());
+                needs_fsr_download |= fall_back_to_fsr(
+                    &mut env,
+                    &mut warnings,
+                    settings,
+                    format!("NVIDIA DLSS FG is not available: {why} Using AMD FSR Frame Generation (2x) instead."),
                 );
-                env.insert("LARP_FRAME_GENERATION".into(), "2x".into());
-                env.insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
-                if !env.contains_key("LARP_FSR_PATH") {
-                    if let Some(dir) = resolve_fsr_dir(settings) {
-                        env.insert("LARP_FSR_PATH".into(), dir.to_string_lossy().to_string());
-                    } else {
-                        needs_fsr_download = true;
-                    }
-                }
             }
         }
-        FrameGenMode::Dlss => warnings.push(
+        FrameGenMode::DlssSm86 if chosen != "off" => {
+            if sm86_status.is_ok() {
+                // Keep our DLSS-SR model folder: the proxy redirects only
+                // the `nvngx_dlssg.dll` request, and its INI leaves SR/RR off.
+                if let Some(dir) = dlss_model_dir(settings) {
+                    env.insert("LARP_DLSS_PATH".into(), dir.to_string_lossy().to_string());
+                } else {
+                    needs_dlss_download = true;
+                }
+                if let Some(dir) = dlssg_sm86_setup_dir() {
+                    match crate::dlssg_sm86_setup::verify_installed(&dir) {
+                        Ok(()) => {
+                            env.insert(
+                                "LARP_DLSSG_SM86".into(),
+                                dir.to_string_lossy().to_string(),
+                            );
+                            env.insert("LARP_FRAME_GENERATION".into(), format!("{multiplier}x"));
+                            env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
+                            dlssg_sm86_ini = Some((dir, u32::from(multiplier) - 1));
+                        }
+                        Err(why) => {
+                            needs_fsr_download |= fall_back_to_fsr(
+                                &mut env,
+                                &mut warnings,
+                                settings,
+                                format!("The downloaded DLSSG SM86 files did not verify ({why}); using AMD FSR Frame Generation (2x) instead."),
+                            );
+                        }
+                    }
+                } else {
+                    needs_dlssg_sm86_download = true;
+                    dlssg_sm86_ini = Some((
+                        crate::dlssg_sm86_setup::install_dir(&crate::config::default_config_dir()),
+                        u32::from(multiplier) - 1,
+                    ));
+                    env.insert("LARP_FRAME_GENERATION".into(), format!("{multiplier}x"));
+                    env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
+                }
+            } else {
+                let why = sm86_status
+                    .err()
+                    .unwrap_or_else(|| "the SM86 backend is not available".to_owned());
+                needs_fsr_download |= fall_back_to_fsr(
+                    &mut env,
+                    &mut warnings,
+                    settings,
+                    format!("NVIDIA DLSS FG (SM86 backend) is not available: {why} Using AMD FSR Frame Generation (2x) instead."),
+                );
+            }
+        }
+        FrameGenMode::Dlss | FrameGenMode::DlssSm86 => warnings.push(
             "frame generation needs DLSS or FSR upscaling; enable an upscaler or turn Frame \
              Generation off"
                 .into(),
         ),
         FrameGenMode::Fsr if chosen != "off" => {
-            if multiplier > 2 {
+            if requested_multiplier > 2 {
                 warnings.push(
                     "AMD FSR frame generation inserts one picture (2x); 3x and 4x need NVIDIA DLSS \
                      Frame Generation on an RTX 40-series card"
@@ -1117,6 +1208,8 @@ fn build_larp_environment(
         warnings,
         needs_fsr_download,
         needs_dlss_download,
+        needs_dlssg_sm86_download,
+        dlssg_sm86_ini,
     }
 }
 
@@ -1227,6 +1320,8 @@ mod tests {
             vram_bytes: 16u64 << 30,
             gpu_names: vec!["Example GPU".into()],
             gpu_vendor: vendor.into(),
+            driver_version: Some("32.0.16.3505".into()),
+            hags_enabled: true,
             cpu_name: "Example CPU".into(),
             cpu_cores: 6,
             cpu_threads: 12,
@@ -2202,7 +2297,7 @@ mod tests {
     }
 
     #[test]
-    fn larp_dlss_frame_generation_warns_and_falls_back_on_a_30_series_card() {
+    fn larp_dlss_frame_generation_uses_sm86_on_a_30_series_card_and_native_on_40() {
         let settings = GlobalSettings {
             upscaler: UpscalerBackend::Dlss,
             dlss_mode: DlssMode::Quality,
@@ -2215,15 +2310,9 @@ mod tests {
             ..hardware(ConsoleProfile::SeriesS, "nvidia")
         };
         let plan = larp_plan(&settings, &game(), &rtx3060);
-        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "2x");
-        assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "fsr");
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|w| w.contains("RTX 40-series") && w.contains("FSR 3.1 Frame Generation")),
-            "{:?}",
-            plan.warnings
-        );
+        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "4x");
+        assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "dlss");
+        assert!(plan.needs_dlssg_sm86_download || plan.env.contains_key("LARP_DLSSG_SM86"));
 
         let rtx4070 = HardwareInfo {
             gpu_names: vec!["NVIDIA GeForce RTX 4070".into()],
@@ -2258,8 +2347,54 @@ mod tests {
         assert_eq!(plan.env["LARP_FRAME_GENERATION"], "4x");
         assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "dlss");
         assert_eq!(plan.env["LARP_DLSS_PATH"], dir.to_string_lossy());
+        assert!(!plan.env.contains_key("LARP_DLSSG_SM86"));
         assert!(!plan.needs_dlss_download);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larp_sm86_frame_generation_is_wired_only_when_all_requirements_pass() {
+        let settings = GlobalSettings {
+            frame_gen_mode: FrameGenMode::Dlss,
+            frame_gen_multiplier: 4,
+            ..GlobalSettings::default()
+        };
+        let rtx3060 = HardwareInfo {
+            gpu_names: vec!["NVIDIA GeForce RTX 3060".into()],
+            driver_version: Some("32.0.16.3505".into()),
+            hags_enabled: true,
+            ..hardware(ConsoleProfile::SeriesS, "nvidia")
+        };
+        let plan = larp_plan(&settings, &game(), &rtx3060);
+        assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "dlss");
+        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "4x");
+        assert!(plan.needs_dlssg_sm86_download || plan.env.contains_key("LARP_DLSSG_SM86"));
+        assert_eq!(plan.dlssg_sm86_ini.as_ref().map(|(_, n)| *n), Some(3));
+
+        let six = GlobalSettings { frame_gen_multiplier: 6, ..settings.clone() };
+        let plan = larp_plan(&six, &game(), &rtx3060);
+        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "6x");
+        assert_eq!(plan.dlssg_sm86_ini.as_ref().map(|(_, n)| *n), Some(5));
+        let rtx4070 = HardwareInfo {
+            gpu_names: vec!["NVIDIA GeForce RTX 4070".into()],
+            ..hardware(ConsoleProfile::SeriesX, "nvidia")
+        };
+        let plan = larp_plan(&six, &game(), &rtx4070);
+        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "4x");
+
+        let old_driver = HardwareInfo {
+            driver_version: Some("31.0.15.3699".into()),
+            ..rtx3060.clone()
+        };
+        let plan = larp_plan(&settings, &game(), &old_driver);
+        assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "fsr");
+        assert_eq!(plan.env["LARP_FRAME_GENERATION"], "2x");
+        assert!(plan.warnings.iter().any(|w| w.contains("580")), "{:?}", plan.warnings);
+
+        let no_hags = HardwareInfo { hags_enabled: false, ..rtx3060 };
+        let plan = larp_plan(&settings, &game(), &no_hags);
+        assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "fsr");
+        assert!(plan.warnings.iter().any(|w| w.contains("HAGS")), "{:?}", plan.warnings);
     }
 
     #[test]

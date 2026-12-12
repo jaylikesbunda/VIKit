@@ -7,7 +7,7 @@ export type DlssPreset = 'auto' | 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' 
 export type TextureDetail = 'full' | 'one-level-down' | 'two-levels-down';
 export type MotionBlur = 'auto' | 'off' | 'on';
 export type UpscalerBackend = 'auto' | 'off' | 'dlss' | 'fsr';
-export type FrameGenMode = 'off' | 'dlss' | 'fsr';
+export type FrameGenMode = 'off' | 'dlss' | 'dlss-sm86' | 'fsr';
 export type ReflexMode = 'off' | 'on' | 'boost';
 export type JobKind = 'shaders' | 'warm-used' | 'warm-full' | 'prepare-playable' | 'prepare-full' | 'run';
 export type JobStatus = 'queued' | 'running' | 'cancelling' | 'paused' | 'completed' | 'failed' | 'cancelled';
@@ -369,6 +369,8 @@ export interface HardwareInfo {
   vramBytes: number;
   gpuNames: string[];
   gpuVendor: string;
+  driverVersion: string | null;
+  hagsEnabled: boolean;
   cpuName: string;
   cpuCores: number;
   cpuThreads: number;
@@ -449,4 +451,15 @@ export interface UpscalerStatus {
   dlssReady: boolean;
   dlssDir: string | null;
   isNvidia: boolean;
+}
+
+export interface DlssgSm86Status {
+  available: boolean;
+  reason: string | null;
+  installedDir: string | null;
+  driverVersion: string | null;
+  hagsEnabled: boolean;
+  notice: string;
+  downloadBytes: number;
+  sourceUrl: string;
 }

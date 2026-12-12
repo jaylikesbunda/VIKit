@@ -146,17 +146,18 @@ export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
               <Field label="Frame generation">
                 <select value={draft.frameGenModeOverride ?? (draft.frameGenOverride == null ? '' : draft.frameGenOverride ? 'dlss' : 'off')} onChange={(e) => {
                   const val = (e.target.value || null) as GameEntry['frameGenModeOverride'];
-                  setDraft({ ...draft, frameGenModeOverride: val, frameGenOverride: val === 'dlss' ? true : val === 'off' ? false : null });
+                  setDraft({ ...draft, frameGenModeOverride: val, frameGenOverride: val === 'dlss' || val === 'dlss-sm86' ? true : val === 'off' ? false : null });
                 }} className={selectClass}>
-                  <option value="">Use global</option><option value="off">Off</option><option value="fsr">AMD FSR 3.1 FG (2x)</option><option value="dlss">NVIDIA DLSS FG</option>
+                  <option value="">Use global</option><option value="off">Off</option><option value="fsr">AMD FSR FG (2x)</option><option value="dlss">NVIDIA DLSS FG</option><option value="dlss-sm86">NVIDIA DLSS FG (SM86 backend)</option>
                 </select>
               </Field>
               {isLarp ? (
                 <>
                   <Field label="Frame generation amount">
                     <select value={draft.frameGenMultiplierOverride ?? ''} onChange={(e) => setDraft({ ...draft, frameGenMultiplierOverride: e.target.value === '' ? null : Number(e.target.value) })} className={selectClass}>
-                      <option value="">Use global</option><option value={2}>2x</option><option value={3}>3x</option><option value={4}>4x</option>
+                      <option value="">Use global</option><option value={2}>2x</option><option value={3}>3x</option><option value={4}>4x</option><option value={5}>5x</option><option value={6}>6x</option>
                     </select>
+                    <p className="mt-1 text-[10px] leading-4 text-mist-500">5x and 6x need the RTX 20/30 backend; other cards clamp to their maximum.</p>
                   </Field>
                   <Field label="DLSS preset">
                     <select value={draft.dlssPresetOverride ?? ''} onChange={(e) => setDraft({ ...draft, dlssPresetOverride: (e.target.value || null) as GameEntry['dlssPresetOverride'] })} className={selectClass}>

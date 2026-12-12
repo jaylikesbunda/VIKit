@@ -125,6 +125,9 @@ struct JobRecord {
     logs: VecDeque<String>,
     needs_fsr_download: bool,
     needs_dlss_download: bool,
+    needs_dlssg_sm86_download: bool,
+    /// The proxy INI to write from this launch's settings before spawning.
+    dlssg_sm86_ini: Option<(PathBuf, u32)>,
     /// A Run's report of the pipelines made in play (`parse_play_pipelines`).
     play_pipelines: Option<SessionPipelines>,
 }
@@ -791,6 +794,8 @@ impl ProcessManager {
             logs,
             needs_fsr_download: kind == JobKind::Run && plan.needs_fsr_download,
             needs_dlss_download: kind == JobKind::Run && plan.needs_dlss_download,
+            needs_dlssg_sm86_download: kind == JobKind::Run && plan.needs_dlssg_sm86_download,
+            dlssg_sm86_ini: plan.dlssg_sm86_ini,
             play_pipelines: None,
         })
     }
@@ -851,7 +856,20 @@ impl ProcessManager {
             if record.snapshot.status != JobStatus::Queued {
                 return;
             }
-            if record.needs_dlss_download {
+            if record.needs_dlssg_sm86_download {
+                record.needs_dlssg_sm86_download = false;
+                record.snapshot.status = JobStatus::Running;
+                record.snapshot.phase = "Downloading DLSSG for SM86…".into();
+                record.push_log(crate::dlssg_sm86_setup::notice_text().into());
+                record.push_log(
+                    "DLSS FG (RTX 20/30) enabled: downloading and verifying the official DLSSG for SM86 0.4.3-bugfix2 package..."
+                        .into(),
+                );
+                let snap = record.public_snapshot();
+                drop(state);
+                self.emit_job(snap);
+                Some("dlssg-sm86")
+            } else if record.needs_dlss_download {
                 record.needs_dlss_download = false;
                 record.snapshot.status = JobStatus::Running;
                 record.snapshot.phase = "Downloading NVIDIA DLSS / Streamline…".into();
@@ -891,10 +909,10 @@ impl ProcessManager {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_config_dir);
             thread::spawn(move || {
-                let result = if kind == "dlss" {
-                    crate::streamline_setup::install(&config_dir)
-                } else {
-                    crate::ffx_setup::install(&config_dir)
+                let result = match kind {
+                    "dlss" => crate::streamline_setup::install(&config_dir),
+                    "dlssg-sm86" => crate::dlssg_sm86_setup::install(&config_dir),
+                    _ => crate::ffx_setup::install(&config_dir),
                 };
                 let mut cancelled = false;
                 {
@@ -937,6 +955,41 @@ impl ProcessManager {
                                     {
                                         record.env.remove("LARP_FRAME_GENERATION");
                                         record.env.remove("LARP_FRAME_GENERATOR");
+                                    }
+                                }
+                            }
+                            record.snapshot.status = JobStatus::Queued;
+                            record.snapshot.phase = "Starting".into();
+                        } else if kind == "dlssg-sm86" {
+                            match result {
+                                Ok(dir) => {
+                                    record.env.insert(
+                                        "LARP_DLSSG_SM86".into(),
+                                        dir.to_string_lossy().to_string(),
+                                    );
+                                    record.push_log(format!(
+                                        "DLSSG for SM86 verified and ready at {}",
+                                        dir.display()
+                                    ));
+                                }
+                                Err(err) => {
+                                    record.push_log(format!(
+                                        "warning: DLSSG for SM86 download failed ({err}); falling back to AMD FSR Frame Generation"
+                                    ));
+                                    record.env.remove("LARP_DLSSG_SM86");
+                                    record.dlssg_sm86_ini = None;
+                                    record.env.insert("LARP_FRAME_GENERATION".into(), "2x".into());
+                                    record.env.insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
+                                    if !record.env.contains_key("LARP_FSR_PATH") {
+                                        let settings = manager.inner.config.get().settings;
+                                        if let Some(dir) =
+                                            crate::env::resolve_fsr_dir_in(&settings, &config_dir)
+                                        {
+                                            record.env.insert(
+                                                "LARP_FSR_PATH".into(),
+                                                dir.to_string_lossy().to_string(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1004,12 +1057,19 @@ impl ProcessManager {
         }
 
         let (binary, args, env, cwd, is_prepare) = {
-            let state = lock(&self.inner.state);
-            let Some(record) = state.jobs.get(job_id) else {
+            let mut state = lock(&self.inner.state);
+            let Some(record) = state.jobs.get_mut(job_id) else {
                 return;
             };
             if record.snapshot.status != JobStatus::Queued {
                 return;
+            }
+            if let Some((dir, generated)) = record.dlssg_sm86_ini.clone() {
+                if let Err(e) = crate::dlssg_sm86_setup::write_ini(&dir, generated) {
+                    record.push_log(format!(
+                        "warning: could not write the DLSSG SM86 settings ({e}); the runtime falls back if DLSS FG is refused"
+                    ));
+                }
             }
             (
                 record.binary.clone(),
