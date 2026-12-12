@@ -9135,7 +9135,7 @@ impl Built {
                     Own::None | Own::View => crate::tablereuse::BUFFER,
                 }
             };
-            self.slots.push(crate::tablereuse::pack_slot(k, kind, word));
+            self.slots.push(crate::tablereuse::pack_slot(k, kind, e & OWED != 0, word));
         }
         self.slots.sort_unstable();
         &self.slots

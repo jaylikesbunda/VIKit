@@ -43,18 +43,25 @@ use crate::descriptor::stage;
 
 /// One call in this many is timed for the memo's own cost.
 const SAMPLE: u64 = 64;
+/// One bind in this many has its reuse checked in verify mode.
+const VERIFY_SAMPLE: u64 = 64;
 /// Title tables the memo keeps per thread; the oldest is dropped past it.
 const MOST: usize = 1 << 14;
 /// Watched ranges kept per table; a table with more is compared to all
 /// changes (conservative: counted as changed when any change is told).
 const WATCHES_MOST: usize = 256;
 
-/// Whether the memo is kept at all (cheap: one cached bool).
-#[inline]
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let Some(v) = std::env::var_os("LARP_TABLE_REUSE") else { return false };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Report,
+    Verify,
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Some(v) = std::env::var_os("LARP_TABLE_REUSE") else { return Mode::Off };
         let text = v.to_string_lossy();
         match text.trim().to_ascii_lowercase().as_str() {
             "report" => {
@@ -62,18 +69,44 @@ pub(crate) fn on() -> bool {
                     "LARP_TABLE_REUSE=report: table builds and binds are compared with a memo of their last build; \
                      the 5 s line counts what a reuse would have saved (nothing is reused)"
                 );
-                true
+                Mode::Report
             }
-            "0" | "off" | "" => false,
+            "verify" => {
+                tracing::info!(
+                    "LARP_TABLE_REUSE=verify: as report, and one bind in {VERIFY_SAMPLE} whose memo says it would \
+                     reuse has its descriptors and readiness compared with the walk's (nothing is reused)"
+                );
+                Mode::Verify
+            }
+            "1" | "on" => {
+                tracing::warn!(
+                    "LARP_TABLE_REUSE=1: the reuse is not built yet (verify first); the memo and its counts are kept \
+                     as in report"
+                );
+                Mode::Report
+            }
+            "0" | "off" | "" => Mode::Off,
             other => {
                 tracing::warn!(
                     value = other,
-                    "LARP_TABLE_REUSE: not one of report, 0; table reuse is not counted"
+                    "LARP_TABLE_REUSE: not one of report, verify, 1, 0; table reuse is not counted"
                 );
-                false
+                Mode::Off
             }
         }
     })
+}
+
+/// Whether the memo is kept at all (cheap: one cached bool).
+#[inline]
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
+}
+
+/// Whether one bind in [`VERIFY_SAMPLE`] is checked against the memo.
+#[inline]
+fn verifying() -> bool {
+    mode() == Mode::Verify
 }
 
 fn tsc() -> u64 {
@@ -149,6 +182,12 @@ static BIND_TABLES: AtomicU64 = AtomicU64::new(0);
 static BIND_DIFF: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static BIND_ONLY_BC: AtomicU64 = AtomicU64::new(0);
 static BIND_ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Verify mode: binds checked whose memo said reuse, and of them the ones with
+/// no mismatch; mismatches by [`VERIFY_NAMES`].
+static VERIFY_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const VERIFY_NAMES: [&str; 5] = ["word", "owed", "kind", "only in the memo", "only now"];
+static VERIFY_WHY: [AtomicU64; VERIFY_NAMES.len()] = [const { AtomicU64::new(0) }; VERIFY_NAMES.len()];
+
 /// Repeats of one title address by the gap in frames, in [`GAP_NAMES`].
 static GAP: [AtomicU64; GAP_NAMES.len()] = [const { AtomicU64::new(0) }; GAP_NAMES.len()];
 const GAP_NAMES: [&str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9-16", "17-32", "33-64", "65-128", ">128"];
@@ -220,14 +259,23 @@ pub(crate) const OTHER: u32 = 3;
 pub(crate) const KINDS: usize = 4;
 
 /// A table slot's entry for the compare: the slot (16 bits), the kind
-/// ([`TEXTURE`], [`BUFFER`], [`CONSTANT`], [`OTHER`]) and the host word it
-/// became.
-pub(crate) fn pack_slot(slot: u32, kind: u32, word: u32) -> u64 {
-    u64::from(slot & 0xFFFF) << 48 | u64::from(kind & 0xF) << 40 | u64::from(word)
+/// ([`TEXTURE`], [`BUFFER`], [`CONSTANT`], [`OTHER`]), whether its work was
+/// owed, and the host word it became.
+pub(crate) fn pack_slot(slot: u32, kind: u32, owed: bool, word: u32) -> u64 {
+    u64::from(slot & 0xFFFF) << 48
+        | u64::from(kind & 0xF) << 40
+        | u64::from(owed) << 39
+        | u64::from(word)
 }
 
 fn slot_kind(packed: u64) -> usize {
     ((packed >> 40) & 0xF) as usize
+}
+fn slot_owed(packed: u64) -> bool {
+    packed >> 39 & 1 != 0
+}
+fn slot_word(packed: u64) -> u32 {
+    packed as u32
 }
 
 /// The per-thread memo, its eviction order and its content index.
@@ -446,6 +494,57 @@ fn watches_of(records: &[Option<[u64; 4]>], mut watches: Vec<(u64, u64)>) -> Vec
     joined(watches)
 }
 
+/// Whether this bind is the verify sample.
+fn verify_sampled() -> bool {
+    use std::cell::Cell;
+    thread_local! {
+        static N: Cell<u64> = const { Cell::new(0) };
+    }
+    N.with(|n| {
+        let next = n.get().wrapping_add(1);
+        n.set(next);
+        next % VERIFY_SAMPLE == 0
+    })
+}
+
+/// Compares the memo's slots with the walk's for verify mode: the mismatches
+/// by [`VERIFY_NAMES`], and whether the two agree.
+fn verify_slots(old: &[u64], new: &[u64]) -> ([u64; VERIFY_NAMES.len()], bool) {
+    let mut why = [0u64; VERIFY_NAMES.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        let (o, n) = (old.get(i).copied(), new.get(j).copied());
+        let (ko, kn) = (o.map_or(u64::MAX, |x| x >> 48), n.map_or(u64::MAX, |x| x >> 48));
+        match (o, n) {
+            (Some(o), Some(n)) if ko == kn => {
+                if slot_kind(o) != slot_kind(n) {
+                    why[2] += 1;
+                } else if slot_word(o) != slot_word(n) {
+                    why[0] += 1;
+                } else if slot_owed(o) != slot_owed(n) {
+                    why[1] += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+            (Some(_), _) if ko < kn => {
+                why[3] += 1;
+                i += 1;
+            }
+            (_, Some(_)) => {
+                why[4] += 1;
+                j += 1;
+            }
+            (Some(_), None) => {
+                why[3] += 1;
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    (why, why.iter().all(|&n| n == 0))
+}
+
 /// What an entry-level compare of two tables of one layout found.
 #[derive(Default, Clone, Copy)]
 struct Compared {
@@ -653,6 +752,22 @@ pub(crate) fn finish(
                 classify(Some(e), probe.layout, records_h, probe.now.writes, probe.now.counts, changes.as_deref(), ended.as_deref())
             }
         };
+        // Verify: one bind in 64 the memo would reuse is compared with what
+        // the walk actually produced (its words and readiness).
+        if verifying()
+            && reason == Reason::Reuse
+            && verify_sampled()
+            && let Some(e) = memo.map.get(&probe.table).filter(|e| e.filled)
+        {
+            let (why, same) = verify_slots(&e.slots, slots);
+            VERIFY_TABLES[0].fetch_add(1, Relaxed);
+            if same {
+                VERIFY_TABLES[1].fetch_add(1, Relaxed);
+            }
+            for (n, d) in VERIFY_WHY.iter().zip(why) {
+                n.fetch_add(d, Relaxed);
+            }
+        }
         SEEN.fetch_add(1, Relaxed);
         REASON[reason as usize].fetch_add(1, Relaxed);
         if probe.layout >> 63 != 0 {
@@ -768,6 +883,23 @@ pub(crate) fn report(seconds: f64) {
         bx = bind_entries[0],
         bshare = share(bind_entries[1], bind_entries[0]),
     );
+    if verifying() {
+        let checked = per_frame(&VERIFY_TABLES[0]);
+        let matched = per_frame(&VERIFY_TABLES[1]);
+        let why: Vec<String> = VERIFY_WHY
+            .iter()
+            .zip(VERIFY_NAMES)
+            .filter_map(|(n, name)| {
+                let n = per_frame(n);
+                (n > 0.0).then(|| format!("{name} {n:.0}"))
+            })
+            .collect();
+        tracing::info!(
+            "table reuse verify (LARP_TABLE_REUSE) per second (wall clock): {checked:.0} binds the memo would reuse \
+             checked, one in {VERIFY_SAMPLE}; {matched:.0} matched; mismatched: {}",
+            if why.is_empty() { "none".to_owned() } else { why.join(", ") }
+        );
+    }
 }
 
 #[cfg(test)]
@@ -803,16 +935,16 @@ mod tests {
 
     #[test]
     fn slots_compare_by_slot_kind_and_word() {
-        let old = [pack_slot(1, TEXTURE, 10), pack_slot(2, BUFFER, 20), pack_slot(3, CONSTANT, 30)];
+        let old = [pack_slot(1, TEXTURE, false, 10), pack_slot(2, BUFFER, false, 20), pack_slot(3, CONSTANT, false, 30)];
         // Slot 1 the same, slot 2 another buffer word, slot 3 gone, slot 4 new.
-        let new = [pack_slot(1, TEXTURE, 10), pack_slot(2, BUFFER, 21), pack_slot(4, BUFFER, 40)];
+        let new = [pack_slot(1, TEXTURE, false, 10), pack_slot(2, BUFFER, false, 21), pack_slot(4, BUFFER, false, 40)];
         let c = compare_slots(&old, &new);
         assert_eq!(c.compared, 4);
         assert_eq!(c.matched, 1);
         assert_eq!(c.diff, [0, 2, 1, 0]);
         assert!(c.only_buffer_constant());
         // A differing texture stops it.
-        let c = compare_slots(&[pack_slot(1, TEXTURE, 10)], &[pack_slot(1, TEXTURE, 11)]);
+        let c = compare_slots(&[pack_slot(1, TEXTURE, false, 10)], &[pack_slot(1, TEXTURE, false, 11)]);
         assert_eq!(c.diff[TEXTURE as usize], 1);
         assert!(!c.only_buffer_constant());
         // No difference at all is not "only buffer or constant".
@@ -907,6 +1039,19 @@ mod tests {
         memo.note(10, 7, 0xdef, now, 1, (1, 0), 0);
         assert!(memo.content_at(7, 0xabc).is_none());
         assert!(memo.content_at(7, 0xdef).is_some());
+    }
+
+    #[test]
+    fn verify_names_what_the_memo_and_the_walk_disagree_on() {
+        let old = [pack_slot(1, TEXTURE, false, 10), pack_slot(2, BUFFER, false, 20), pack_slot(3, TEXTURE, false, 30)];
+        let new = [pack_slot(1, TEXTURE, false, 10), pack_slot(2, BUFFER, true, 20), pack_slot(4, TEXTURE, false, 40)];
+        let (why, same) = verify_slots(&old, &new);
+        assert!(!same);
+        assert_eq!(why, [0, 1, 0, 1, 1]);
+        // The same slots agree.
+        let (why, same) = verify_slots(&old, &old);
+        assert!(same);
+        assert_eq!(why, [0; 5]);
     }
 
     #[test]
