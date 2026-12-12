@@ -7531,6 +7531,7 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -7561,6 +7562,40 @@ impl Host {
                                 let f = &footprint.Footprint;
                                 crate::busacct::texture(f.Format.0, f.RowPitch, f.Height, f.Depth); // `LARP_BUS_ACCOUNT`
                             }
+                        }
+                        Op::GpuUpload { into, subresource, prepared } => {
+                            let Some(i) = find(&mut seen, into) else { continue };
+                            gpu_holds.push(prepared.hold());
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            // (The list is open and `gpu_holds` keeps
+                            // prepared's resources through this submission.)
+                            crate::detile_gpu::record(&list, prepared);
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&prepared.output),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            // (As above; the sample's readback is in the
+                            // same hold.)
+                            crate::detile_gpu::record_verify(&list, prepared);
+                            // The arena can hold another mip in this list or a
+                            // later submission; every segment starts in common.
+                            list.ResourceBarrier(&[transition(
+                                &prepared.output,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
+                            let f = &prepared.footprint.Footprint;
+                            crate::busacct::texture(f.Format.0, f.RowPitch, f.Height, f.Depth); // `LARP_BUS_ACCOUNT`
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
@@ -7630,6 +7665,11 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
+        }
+        // The GPU detiles' source uploads, scratch outputs and verification
+        // readbacks, held the same way.
+        for hold in gpu_holds {
+            retire(hold);
         }
         drop(seen);
         drop(ops);
