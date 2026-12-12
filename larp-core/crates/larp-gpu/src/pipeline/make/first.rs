@@ -754,11 +754,15 @@ fn urgent_thread(i: usize) {
         URGENT_BUSY.fetch_add(1, Relaxed);
         let before = before(false);
         let warmed = p.warmed.load(Relaxed);
+        let had = p.made.get().is_some();
         crate::pipeline::blobs::take_parts();
         let began = Instant::now();
         p.make();
         let took = began.elapsed();
         let parts = crate::pipeline::blobs::take_parts();
+        if !had {
+            super::ahead::made(&p, super::ahead::By::Urgent, took, parts);
+        }
         URGENT_BUSY.fetch_sub(1, Relaxed);
         URGENT_MADE.add(took);
         if took >= SLOW && !p.computes() {

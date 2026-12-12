@@ -630,6 +630,12 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    // `LARP_PIPE_AHEAD` (`make::ahead`): a bind is the earliest the layer
+    // knows the pipeline is needed, before the draw that follows; start its
+    // making at the front of the makers' queue (never on this thread).
+    if !p.builder {
+        make::ahead::start_at_bind(&p.host);
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }

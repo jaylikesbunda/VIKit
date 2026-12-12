@@ -64,6 +64,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
     super::make::play::register();
+    super::make::ahead::register();
 }
 
 /// The folder they are kept in, if any.
@@ -1242,6 +1243,8 @@ pub(crate) fn save_soon() {
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     // `LARP_FIRST_DRAW`'s frame time sample and 20 s line.
     super::make::first::tick();
+    // `LARP_PIPE_STALLS` / `LARP_PIPE_AHEAD`: the world's arm and 5 s line.
+    super::make::ahead::tick();
     let now = crate::host::now_ms();
     if now < LAST.load(Relaxed) + 20_000 {
         return;

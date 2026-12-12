@@ -1123,6 +1123,14 @@ fn publish(side: &Side, ran: u64) {
     }
 }
 
+/// Whether the calling thread is a lane's (`LARP_LANES`): the thread that
+/// runs a title list's calls behind its own. A creation there blocks the
+/// lane and every thread waiting for it (`pipeline::make::ahead`).
+#[inline]
+pub(crate) fn is_lane_thread() -> bool {
+    RUNS.with(|runs| runs.get())
+}
+
 /// Called before anything that may block, on any thread: a lane's thread
 /// publishes what it has run so far, so no waiter depends on it behind the
 /// block. Cheap and a no-op elsewhere.

@@ -81,6 +81,16 @@ pub(crate) struct Pending {
     /// How its last making went ([`play::HOW_BLOB`], [`play::HOW_COMPILED`];
     /// 0: not known).
     how: AtomicU8,
+    /// `LARP_PIPE_AHEAD` ([`ahead`]): started at the front of the makers'
+    /// queue before a draw asked for it (and kept when made), when it was
+    /// started (`now_us`; `u64::MAX` not), the waits it cost and by whom,
+    /// and the threads waiting for it now.
+    ahead: AtomicBool,
+    ahead_at: AtomicU64,
+    wait_us: AtomicU64,
+    wait_by: AtomicU8,
+    waiters: AtomicUsize,
+    waiter_lane: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -112,6 +122,12 @@ impl Pending {
             later_phase: AtomicU8::new(u8::MAX),
             play_seen: AtomicU8::new(0),
             how: AtomicU8::new(0),
+            ahead: AtomicBool::new(false),
+            ahead_at: AtomicU64::new(u64::MAX),
+            wait_us: AtomicU64::new(0),
+            wait_by: AtomicU8::new(0),
+            waiters: AtomicUsize::new(0),
+            waiter_lane: AtomicBool::new(false),
         }
     }
 
@@ -139,6 +155,12 @@ impl Pending {
             later_phase: AtomicU8::new(u8::MAX),
             play_seen: AtomicU8::new(0),
             how: AtomicU8::new(0),
+            ahead: AtomicBool::new(false),
+            ahead_at: AtomicU64::new(u64::MAX),
+            wait_us: AtomicU64::new(0),
+            wait_by: AtomicU8::new(0),
+            waiters: AtomicUsize::new(0),
+            waiter_lane: AtomicBool::new(false),
         }
     }
 
@@ -181,8 +203,9 @@ impl Pending {
         // its blob and kept (`LARP_KEEP_DRAWN=1`, [`keep`]).
         let kept_for_list = !self.computes() && keep::kept_at_warm_pending(self);
         // Handed to the urgent threads in play (`LARP_FIRST_DRAW=verify`,
-        // [`first`]): kept as a listed one is.
-        let held = kept_for_list || self.wanted.load(Ordering::Relaxed);
+        // [`first`]): kept as a listed one is. `LARP_PIPE_AHEAD` ([`ahead`]):
+        // started before a draw asked for it, so kept for the draw coming.
+        let held = kept_for_list || self.wanted.load(Ordering::Relaxed) || self.ahead.load(Ordering::Relaxed);
         let warming = !self.computes() && !held && self.asked.load(Ordering::Relaxed) == u64::MAX;
         super::blobs::take_blob_bytes();
         let seen = super::blobs::peek_parts();
@@ -384,13 +407,31 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.made.get().is_some() || !warm::in_play() {
-        return ready_asked(p);
+    let was_made = p.made.get().is_some();
+    // `LARP_PIPE_AHEAD`'s census ([`ahead`]): the ask's time, only when a
+    // switch is on and the pipeline was not made yet (thousands of draws a
+    // frame take no clock otherwise).
+    let began = (ahead::watching() && !was_made).then(Instant::now);
+    if began.is_some() {
+        // For the creation line: whether anyone was waiting for it then.
+        p.waiters.fetch_add(1, Ordering::Relaxed);
+        if crate::lane::is_lane_thread() {
+            p.waiter_lane.store(true, Ordering::Relaxed);
+        }
     }
-    // Not made, in the world: counted for the run-end line ([`play`]).
-    let began = Instant::now();
-    let host = ready_asked(p);
-    play::note(p, began.elapsed(), host.is_none());
+    let host = if was_made || !warm::in_play() {
+        ready_asked(p)
+    } else {
+        // Not made, in the world: counted for the run-end line ([`play`]).
+        let began_play = began.unwrap_or_else(Instant::now);
+        let host = ready_asked(p);
+        play::note(p, began_play.elapsed(), host.is_none());
+        host
+    };
+    if let Some(began) = began {
+        p.waiters.fetch_sub(1, Ordering::Relaxed);
+        ahead::asked(p, began, host.is_some(), crate::lane::is_lane_thread());
+    }
     host
 }
 
@@ -412,6 +453,10 @@ fn ready_asked(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         // `LARP_FIRST_DRAW`: its sibling class and lead time.
         first::first_ask(p);
+        // `LARP_PIPE_AHEAD`: it was started ahead and made before this ask.
+        if p.made.get().is_some() {
+            ahead::found_ready(p);
+        }
     }
     first::drawing();
     if p.made.get().is_none() {
@@ -436,13 +481,34 @@ fn ready_asked(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_for(p, frame, urgent);
         } else {
             wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+            if p.made.get().is_none() && ahead::on() && crate::lane::is_lane_thread() {
+                // A lane records this draw now: leaving it out is not
+                // provably harmless, so the lane waits for the maker (its
+                // making is off the lane, [`wait_for`]) and the wait is
+                // counted. `LARP_PIPE_AHEAD` starts it earlier.
+                wait_for(p, frame, false);
+            } else if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
             }
         }
     }
     warm::ask_ended(early);
     p.made.get()?.as_ref()
+}
+
+/// Whether the calling thread may make a pipeline itself: never a lane
+/// (`LARP_PIPE_AHEAD`: a creation on a lane blocks it and the submit thread
+/// waiting for its calls). The budgeted waits leave compute pipelines to the
+/// makers besides (`wait`).
+fn may_make_here(lane: bool) -> bool {
+    !ahead::on() || may_make_here_with(lane, workers(), true)
+}
+
+/// [`may_make_here`] from whether a maker pool runs and whether
+/// `LARP_PIPE_AHEAD` is on: with no pool, a lane is the only thread that can
+/// make the pipeline its draw needs; with the switch off, as before.
+fn may_make_here_with(lane: bool, workers: bool, ahead: bool) -> bool {
+    !ahead || !lane || !workers
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -568,7 +634,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64, urgent: bool) {
         }
     }
     let started = Instant::now();
-    let here = !urgent && claim(p);
+    // A lane never makes a pipeline: a creation on a lane blocks it (and the
+    // submit thread waiting for its calls) for the whole driver compile.
+    // `LARP_PIPE_AHEAD` ([`ahead`]) puts it at the front of the makers'
+    // queue instead; a worker takes it.
+    let here = !urgent && may_make_here(crate::lane::is_lane_thread()) && claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -788,11 +858,16 @@ fn make_here(p: &Pending) {
     let warmed = p.warmed.load(Ordering::Relaxed);
     // `LARP_FIRST_DRAW`: what the others do, and this make's parts.
     let before = first::before(true);
+    let had = p.made.get().is_some();
+    let by = ahead::By::here();
     super::blobs::take_parts();
     let began = Instant::now();
     p.make();
     let took = began.elapsed();
     let parts = super::blobs::take_parts();
+    if !had {
+        ahead::made(p, by, took, parts);
+    }
     if !p.computes() {
         // `LARP_KEEP_DRAWN`'s count of first-draw makes on title threads.
         keep::made_on_title(&p.key, warmed, took, super::blobs::take_blob_bytes());
@@ -860,7 +935,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.computes() && may_make_here(crate::lane::is_lane_thread()) && claim(p) {
         make_here(p);
     } else {
         bump(p);
@@ -1092,10 +1167,36 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {    static LISTED: std::sync:
             }
             handed
         };
+    // `LARP_PIPE_AHEAD` ([`ahead`]): the earliest point the layer knows the
+    // pipeline is needed. Its key joins the next start's warm list, and its
+    // making starts at the front of the makers' queue (a warm-deferred one
+    // too) and is kept when made. The urgent threads, when they have it,
+    // already start it sooner.
+    if ahead::on() && ahead::in_world() && !p.computes() {
+        ahead::warm_added(keep::first_draw(&p.key));
+    }
     if !urgent {
+        ahead::start_at_creation(&p);
         queue(&p);
     }
     p
+}
+
+/// Puts `p` at the front of the makers' queue, whatever the warm deferred
+/// (`LARP_PIPE_AHEAD`, [`ahead`]). Never makes it on the calling thread: a
+/// lane that asked must not create. Queue changes and worker claims happen
+/// under the same lock as [`start`]'s.
+fn queue_front(p: &Arc<Pending>) {
+    if !workers() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(new) = queue.push(p, REQUESTED) {
+        if new {
+            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        AVAILABLE.notify_one();
+    }
 }
 
 /// Hands `p` to the urgent threads (`LARP_FIRST_DRAW=verify`, [`first`]):
@@ -1183,6 +1284,8 @@ pub(crate) fn draws_to_quad_set(target_set: Option<&str>, sets: &HashSet<String>
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed() {
+    // The census's exit line, also without a pipeline cache folder.
+    ahead::register();
     HOLD.store(true, Ordering::Relaxed);
     warm::began();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1427,7 +1530,8 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
-    if !p.computes() && claim(p) {
+    // A lane never makes one ([`wait_for`]).
+    if !p.computes() && may_make_here(crate::lane::is_lane_thread()) && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);
@@ -1526,8 +1630,20 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     if !workers() {
+        // A lane never makes a pipeline (`LARP_PIPE_AHEAD`, [`ahead`]).
+        if ahead::on() && crate::lane::is_lane_thread() {
+            return;
+        }
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            let had = p.made.get().is_some();
+            let by = ahead::By::Caller;
+            super::blobs::take_parts();
+            let began = Instant::now();
             p.make();
+            let took = began.elapsed();
+            if !had {
+                ahead::made(p, by, took, super::blobs::take_parts());
+            }
         }
         return;
     }
@@ -1806,9 +1922,11 @@ pub(super) mod keep {
     }
 
     /// Whether the list is kept and written: this switch on, or `LARP_WARM`
-    /// on (`super::warm`, whose used set it is).
+    /// on (`super::warm`, whose used set it is), or `LARP_PIPE_AHEAD` on
+    /// (`super::ahead`: the pipelines first created in play must be warmed
+    /// by the next start).
     fn records() -> bool {
-        mode() != Mode::Off || super::warm::records()
+        mode() != Mode::Off || super::warm::records() || super::ahead::records()
     }
 
     /// How many pipelines the list of earlier runs names (`super::warm`).
@@ -1824,15 +1942,31 @@ pub(super) mod keep {
     /// Keys first asked for by draws in this run that the list lacks.
     static NEW: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    /// A draw first asked for the graphics pipeline with `key`.
-    pub(in crate::pipeline) fn first_draw(key: &str) {
+    /// A draw first asked for the graphics pipeline with `key` (or the
+    /// title created it in play, `super::ahead`). Whether it was new to the
+    /// list.
+    pub(in crate::pipeline) fn first_draw(key: &str) -> bool {
         if !records() || listed().contains(key) {
-            return;
+            return false;
         }
         let mut new = NEW.lock().unwrap_or_else(|e| e.into_inner());
-        if !new.iter().any(|k| k == key) {
-            new.push(key.to_owned());
+        if new.iter().any(|k| k == key) {
+            return false;
         }
+        new.push(key.to_owned());
+        true
+    }
+
+    /// The text of the drawn list: the earlier runs' keys (sorted) and this
+    /// run's new ones, up to `max`.
+    pub(super) fn list_text(listed: &HashSet<String>, new: &[String], max: usize) -> String {
+        let mut keys: Vec<&str> = listed.iter().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.extend(new.iter().map(String::as_str));
+        keys.truncate(max);
+        let mut text = keys.join("\n");
+        text.push('\n');
+        text
     }
 
     /// How many were new at the last save.
@@ -1855,19 +1989,14 @@ pub(super) mod keep {
         if new.len() as u64 == SAVED.load(Relaxed) {
             return;
         }
-        let mut keys: Vec<&str> = listed().iter().map(String::as_str).collect();
-        keys.sort_unstable();
-        keys.extend(new.iter().map(String::as_str));
-        keys.truncate(MAX);
-        let mut text = keys.join("\n");
-        text.push('\n');
+        let text = list_text(listed(), &new, MAX);
         let path = dir.join(FILE);
         let tmp = path.with_extension("tmp");
-        match std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        match std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path)) {
             Ok(()) => {
                 SAVED.store(new.len() as u64, Relaxed);
                 tracing::debug!(
-                    listed = keys.len(),
+                    listed = text.lines().count(),
                     new_this_run = new.len(),
                     "keep drawn pipelines: the list of drawn pipelines is written"
                 );
@@ -1972,6 +2101,10 @@ pub(super) mod keep {
         );
     }
 }
+
+/// Pipelines made ahead of their first draw (`LARP_PIPE_AHEAD`) and the
+/// census of creations and waits in the world (`LARP_PIPE_STALLS`).
+pub(super) mod ahead;
 
 /// Pipelines made at a first draw (`LARP_FIRST_DRAW`: `report`, `verify`).
 pub(super) mod first;
@@ -2174,7 +2307,13 @@ fn workers() -> bool {
                         bulk::thread("pipeline makers");
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
+                        let had = p.made.get().is_some();
+                        super::blobs::take_parts();
                         p.make();
+                        let parts = super::blobs::take_parts();
+                        if !had {
+                            ahead::made(&p, ahead::By::Worker, began.elapsed(), parts);
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // `LARP_WARM=used`: a deferred one made later, by phase.
                         warm::made_by_worker(&p, began.elapsed());
@@ -2238,6 +2377,25 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::listed_sort_key;
+
+    #[test]
+    fn a_lane_never_makes_a_pipeline_itself() {
+        assert!(!super::may_make_here_with(true, true, true));
+        assert!(super::may_make_here_with(false, true, true));
+        // With no maker pool, the lane is the only thread that can make it.
+        assert!(super::may_make_here_with(true, false, true));
+        // With the switch off, a lane makes it as before.
+        assert!(super::may_make_here_with(true, true, false));
+    }
+
+    #[test]
+    fn the_drawn_list_is_sorted_capped_and_keeps_the_new_keys() {
+        use std::collections::HashSet;
+        let listed: HashSet<String> = ["bb", "aa"].iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(super::keep::list_text(&listed, &["cc".to_owned()], 10), "aa\nbb\ncc\n");
+        assert_eq!(super::keep::list_text(&listed, &["cc".to_owned()], 2), "aa\nbb\n");
+        assert_eq!(super::keep::list_text(&HashSet::new(), &["cc".to_owned()], 10), "cc\n");
+    }
 
     #[test]
     fn shader_siblings_include_quad_variants() {
