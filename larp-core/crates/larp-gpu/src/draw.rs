@@ -6937,13 +6937,25 @@ impl State {
                 },
             )
         });
-        let out = self.stand_inner(list, host, heap, heap_key, staged_here, (table, records, first, described), now, reads, built);
+        let verify = probe.is_some() && crate::tablereuse::verify_now();
+        let out = self.stand_inner(
+            list,
+            host,
+            heap,
+            heap_key,
+            staged_here,
+            (table, records, first, described),
+            now,
+            reads,
+            verify,
+            built,
+        );
         let sig = probe.is_some().then(|| built.records_sig());
         if probe.is_some() {
             built.slots();
         }
         let slots: &[u64] = if probe.is_some() { &built.slots } else { &[] };
-        crate::tablereuse::finish(probe, &built.records, sig, slots, (built.chunk, built.offset), out.is_some());
+        crate::tablereuse::finish(probe, &built.records, sig, slots, verify, (built.chunk, built.offset), out.is_some());
         out
     }
 
@@ -6958,6 +6970,7 @@ impl State {
         (table, records, first, described): (u64, u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
+        verify: bool,
         built: &mut Built,
     ) -> Option<()> {
         let _dt = crate::drawtime::start(crate::drawtime::Section::Stand);
@@ -6966,6 +6979,12 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        // `LARP_TABLE_REUSE=1`: the table's memo is clean (nothing it covers
+        // changed, same layout, counts and writes) and this is not the verify
+        // sample: texture/sampler entries may come from it.
+        let memo_layout = tablefill::described_layout(described);
+        let reusing = !verify
+            && crate::tablereuse::clean_for(table, memo_layout, [now.moved, now.buffers, now.textures, now.objects], writes);
         // The table's place in its heap is `table`; from here on its records
         // are read where `records` says (`SlotTable::records`).
         let private_copy = records != table;
@@ -7128,7 +7147,45 @@ impl State {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
                 let kind = entry_kind(e);
-                let entry = match record {
+                // `LARP_TABLE_REUSE=1`: a texture/sampler entry whose record is
+                // the one the memo kept, whose slot still shows that view and
+                // whose kind still matches, takes the memo's word. Its
+                // per-list readiness runs as today; buffer and constant
+                // entries are walked as today.
+                let reused = if reusing {
+                    record.and_then(|raw| {
+                        let view = match crate::descriptor::decode_raw_record(raw) {
+                            crate::descriptor::DecodedRecord::Staged(_) => crate::descriptor::view(handle(k)),
+                            _ => None,
+                        }?;
+                        if !crate::descriptor::host::is_texture_view(&view) {
+                            return None;
+                        }
+                        let hash = crate::tablereuse::record_hash(raw);
+                        let word = crate::tablereuse::kept(memo_layout, k, hash)?;
+                        let shown = heap.handle(word).and_then(|h| host.mirror(word, h, true));
+                        if shown.as_ref() != Some(&view) {
+                            return None;
+                        }
+                        let _dt = crate::drawtime::start(crate::drawtime::Section::Reuse);
+                        let steady = readable(list, kind, &view, None);
+                        crate::tablereuse::reused();
+                        let n = crate::descriptor::stage::numbered(word);
+                        Some(Entry {
+                            word,
+                            owed: steady.is_none(),
+                            lasts: lasts_of(steady),
+                            own: Own::None,
+                            is_tex: true,
+                            tex_bit: n.map_or(0, |n| self.seen.tex_bit_of(n)),
+                        })
+                    })
+                } else {
+                    None
+                };
+                let entry = match reused {
+                    Some(entry) => entry,
+                    None => match record {
                     None => Entry {
                         word: host.title_null(),
                         owed: false,
@@ -7337,9 +7394,13 @@ impl State {
                             }
                         }
                     },
+                },
                 };
                 if entry.is_tex {
                     built.tex_bloom |= crate::host::tex_bloom_mask(entry.tex_bit);
+                    if let Some(raw) = record {
+                        crate::tablereuse::keep(memo_layout, k, crate::tablereuse::record_hash(raw), entry.word);
+                    }
                 }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;

@@ -35,8 +35,10 @@ pub(crate) enum Section {
     Input,
     /// The render targets and depth of a draw (`State::targets_used`).
     Targets,
+    /// A table entry reused from the memo (`LARP_TABLE_REUSE=1`).
+    Reuse,
 }
-const SECTIONS: usize = Section::Targets as usize + 1;
+const SECTIONS: usize = Section::Reuse as usize + 1;
 
 /// One call in this many is timed.
 const SAMPLE: u64 = 64;
@@ -94,6 +96,14 @@ fn sampled(section: Section) -> bool {
 
 static TICKS: [AtomicU64; SECTIONS] = [const { AtomicU64::new(0) }; SECTIONS];
 static CALLS: [AtomicU64; SECTIONS] = [const { AtomicU64::new(0) }; SECTIONS];
+/// The last window's microseconds a table entry cost, times 1000.
+static ENTRY_RATE: AtomicU64 = AtomicU64::new(0);
+
+/// The last window's microseconds one table entry walk cost (0 if none was
+/// timed): what a reused entry is taken to save.
+pub(crate) fn entry_us_per_call() -> f64 {
+    ENTRY_RATE.load(Relaxed) as f64 / 1000.0
+}
 
 /// The timer of one sampled section: [`end`] at the scope's drop, so an
 /// early return (`bind` has several) is timed too. Nothing when the switch
@@ -140,10 +150,13 @@ pub(crate) fn report(frames: f64) {
         let calls = CALLS[i].swap(0, Relaxed);
         (ticks as f64 * 1e6 / hz / frames, calls as f64 / frames)
     };
-    let names = ["bind", "entry", "stand", "tables", "roots", "input", "targets"];
+    let names = ["bind", "entry", "stand", "tables", "roots", "input", "targets", "reuse"];
     let mut text = String::new();
     for (i, name) in names.iter().enumerate() {
         let (us, calls) = per_frame(i);
+        if i == Section::Entry as usize && calls > 0.0 {
+            ENTRY_RATE.store((us / calls * 1000.0) as u64, Relaxed);
+        }
         if i > 0 {
             text.push_str(", ");
         }

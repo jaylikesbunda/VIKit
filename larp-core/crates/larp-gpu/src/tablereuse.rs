@@ -56,6 +56,7 @@ enum Mode {
     Off,
     Report,
     Verify,
+    Reuse,
 }
 
 fn mode() -> Mode {
@@ -79,11 +80,12 @@ fn mode() -> Mode {
                 Mode::Verify
             }
             "1" | "on" => {
-                tracing::warn!(
-                    "LARP_TABLE_REUSE=1: the reuse is not built yet (verify first); the memo and its counts are kept \
-                     as in report"
+                tracing::info!(
+                    "LARP_TABLE_REUSE=1: texture/sampler entries are reused from the memo when it says unchanged \
+                     and their kind still matches; buffer and constant entries are redone and readiness runs for \
+                     every entry"
                 );
-                Mode::Report
+                Mode::Reuse
             }
             "0" | "off" | "" => Mode::Off,
             other => {
@@ -103,10 +105,23 @@ pub(crate) fn on() -> bool {
     mode() != Mode::Off
 }
 
-/// Whether one bind in [`VERIFY_SAMPLE`] is checked against the memo.
+/// Whether one bind in [`VERIFY_SAMPLE`] is checked against the memo (under
+/// `verify`, and under `1` too: the sampled bind takes the full path).
 #[inline]
 fn verifying() -> bool {
-    mode() == Mode::Verify
+    matches!(mode(), Mode::Verify | Mode::Reuse)
+}
+
+/// Whether this bind is the verify sample. Taken once per bind.
+#[inline]
+pub(crate) fn verify_now() -> bool {
+    verifying() && verify_sampled()
+}
+
+/// Whether texture/sampler entries may be reused.
+#[inline]
+pub(crate) fn reusing() -> bool {
+    mode() == Mode::Reuse
 }
 
 fn tsc() -> u64 {
@@ -295,6 +310,9 @@ pub(crate) struct Memo {
     /// The last filled address of each layout: a first sight with no content
     /// match compares its entries with it.
     by_layout: crate::host::FastMap<u64, u64>,
+    /// (layout, slot) of a texture/sampler entry to its record hash and the
+    /// host word it resolved to: what `=1` reuses.
+    kept: crate::host::FastMap<(u64, u32), (u64, u32)>,
     order: VecDeque<u64>,
     cap: usize,
 }
@@ -311,6 +329,7 @@ impl Memo {
             map: crate::host::FastMap::default(),
             content: crate::host::FastMap::default(),
             by_layout: crate::host::FastMap::default(),
+            kept: crate::host::FastMap::default(),
             order: VecDeque::new(),
             cap,
         }
@@ -649,6 +668,82 @@ fn compare_slots(old: &[u64], new: &[u64]) -> Compared {
     c
 }
 
+/// Entries reused by `=1`, counted.
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a reused entry.
+pub(crate) fn reused() {
+    REUSED.fetch_add(1, Relaxed);
+}
+
+/// A cheap hash of one 32-byte record, to tell an entry's record from another's.
+pub(crate) fn record_hash(raw: [u64; 4]) -> u64 {
+    let mut h = 0x9E37_79B9_7F4A_7C15u64;
+    for w in raw {
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+    }
+    h
+}
+
+/// Whether the memo of `table` says nothing it covers changed since its last
+/// build, with the same layout, counts and device writes: the precondition of
+/// a per-entry reuse. The per-entry record is checked again at the entry.
+pub(crate) fn clean_for(table: u64, layout: u64, counts: [u64; 4], writes: u64) -> bool {
+    if !reusing() {
+        return false;
+    }
+    MEMOS.with(|cell| {
+        let memo = cell.borrow();
+        let Some(e) = memo.map.get(&table).filter(|e| e.filled) else { return false };
+        let changes = stage::changes_in(e.seq, stage::seq());
+        let ended = crate::descriptor::ended_in(e.ended, crate::descriptor::ended_count());
+        clean_entry(e, layout, counts, writes, changes.as_deref(), ended.as_deref())
+    })
+}
+
+/// The pure part of [`clean_for`].
+fn clean_entry(
+    e: &Entry,
+    layout: u64,
+    counts: [u64; 4],
+    writes: u64,
+    changes: Option<&[(u64, u64)]>,
+    ended: Option<&[u32]>,
+) -> bool {
+    if e.layout != layout || e.counts != counts || e.writes != writes {
+        return false;
+    }
+    match (changes, ended) {
+        (Some(changes), Some(ended)) => {
+            !ended.iter().any(|x| e.entries.binary_search(x).is_ok()) && !changes.iter().any(|&r| meets(&e.watches, r))
+        }
+        _ => false,
+    }
+}
+
+/// Keeps a texture/sampler entry's record hash and word for `=1`.
+pub(crate) fn keep(layout: u64, slot: u32, hash: u64, word: u32) {
+    if !reusing() {
+        return;
+    }
+    MEMOS.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        if memo.kept.len() > (1 << 18) {
+            memo.kept.clear();
+        }
+        memo.kept.insert((layout, slot), (hash, word));
+    });
+}
+
+/// The kept word of a texture/sampler entry whose record is still `hash`.
+pub(crate) fn kept(layout: u64, slot: u32, hash: u64) -> Option<u32> {
+    MEMOS.with(|cell| {
+        let memo = cell.borrow();
+        memo.kept.get(&(layout, slot)).filter(|(h, _)| *h == hash).map(|(_, w)| *w)
+    })
+}
+
 thread_local! {
     static MEMOS: RefCell<Memo> = RefCell::new(Memo::new(MOST));
     /// The memory ranges the entries of the build under way read (the ones a
@@ -704,6 +799,7 @@ pub(crate) fn finish(
     records: &[Option<[u64; 4]>],
     records_sig: Option<u64>,
     slots: &[u64],
+    verify: bool,
     host: (usize, u64),
     ok: bool,
 ) {
@@ -802,9 +898,8 @@ pub(crate) fn finish(
         };
         // Verify: one bind in 64 the memo would reuse is compared with what
         // the walk actually produced (its words and readiness).
-        if verifying()
+        if verify
             && reason == Reason::Reuse
-            && verify_sampled()
             && let Some(e) = memo.map.get(&probe.table).filter(|e| e.filled)
         {
             let (v, same) = verify_slots(&e.slots, slots);
@@ -976,13 +1071,15 @@ pub(crate) fn report(seconds: f64) {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let reused = per_frame(&REUSED);
         tracing::info!(
             "table reuse verify (LARP_TABLE_REUSE) per second (wall clock): {checked:.0} binds the memo would reuse \
              checked, one in {VERIFY_SAMPLE}; {matched:.0} matched; mismatched: {}; word mismatches by kind: {}; kind \
-             mismatches (memo -> now): {}",
+             mismatches (memo -> now): {}; {reused:.0} entries reused, about {saved:.1} us saved a second",
             if why.is_empty() { "none".to_owned() } else { why.join(", ") },
             if word_kind.is_empty() { "none".to_owned() } else { word_kind },
-            if kind.is_empty() { "none".to_owned() } else { kind }
+            if kind.is_empty() { "none".to_owned() } else { kind },
+            saved = crate::drawtime::entry_us_per_call() * reused
         );
     }
 }
@@ -1142,6 +1239,28 @@ mod tests {
         let (v, _) = verify_slots(&[pack_slot(1, TEXTURE, false, 10)], &[pack_slot(1, TEXTURE, false, 11)]);
         assert_eq!(v.word_kind[TEXTURE as usize], 1);
         assert_eq!(v.samples.len(), 1);
+    }
+
+    #[test]
+    fn a_clean_entry_needs_the_same_layout_counts_writes_and_logs() {
+        let e = entry(7, 3, 0, 0, 0, [1, 2, 3, 4], &[5], &[(0x100, 0x200)]);
+        assert!(clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(&[]), Some(&[])));
+        assert!(!clean_entry(&e, 8, [1, 2, 3, 4], 0, Some(&[]), Some(&[])));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 5], 0, Some(&[]), Some(&[])));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 1, Some(&[]), Some(&[])));
+        // A release of an entry it names, a change meeting a watch, or an
+        // overflowed log: no.
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(&[]), Some(&[5])));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(&[(0x180, 0x280)]), Some(&[])));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, None, Some(&[])));
+    }
+
+    #[test]
+    fn a_record_hash_tells_records_apart() {
+        let a = record_hash([1, 2, 3, 4]);
+        assert_eq!(a, record_hash([1, 2, 3, 4]));
+        assert_ne!(a, record_hash([1, 2, 3, 5]));
+        assert_ne!(a, record_hash([4, 3, 2, 1]));
     }
 
     #[test]
