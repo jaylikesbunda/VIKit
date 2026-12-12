@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    ConsoleProfile, DiagnosticsSettings, DlssMode, FrameGenMode, GameEntry, GlobalSettings,
-    ProfileChoice, RayTracingMode, Resolution, RuntimeProfile, UpscalerBackend,
+    migrated_frame_gen_mode, ConsoleProfile, DiagnosticsSettings, DlssMode, FrameGenMode,
+    GameEntry, GlobalSettings, ProfileChoice, RayTracingMode, Resolution, RuntimeProfile,
+    UpscalerBackend,
 };
 use crate::hardware::HardwareInfo;
 
@@ -778,13 +779,16 @@ fn build_larp_environment(
         UpscalerBackend::Off if dlss_mode != DlssMode::Off => UpscalerBackend::Dlss,
         other => other,
     };
-    let fg_mode = match game
-        .frame_gen_mode_override
-        .unwrap_or(settings.frame_gen_mode)
-    {
-        FrameGenMode::Off if legacy_fg => FrameGenMode::Dlss,
-        other => other,
-    };
+    let fg_mode = migrated_frame_gen_mode(
+        match game
+            .frame_gen_mode_override
+            .unwrap_or(settings.frame_gen_mode)
+        {
+            FrameGenMode::Off if legacy_fg => FrameGenMode::Dlss,
+            other => other,
+        },
+        hardware.rtx_generation(),
+    );
     let preset = if dlss_mode == DlssMode::Off && upscaler != UpscalerBackend::Off {
         DlssMode::Quality
     } else {
@@ -867,10 +871,7 @@ fn build_larp_environment(
         .unwrap_or(settings.frame_gen_multiplier);
     let multiplier = requested_multiplier.clamp(
         2,
-        if fg_mode == FrameGenMode::Dlss
-            && sm86_status.is_ok()
-            && !hardware.supports_dlss_frame_generation()
-        {
+        if fg_mode == FrameGenMode::DlssSm86 && sm86_status.is_ok() {
             6
         } else if fg_mode == FrameGenMode::Fsr {
             2
@@ -888,7 +889,21 @@ fn build_larp_environment(
                 }
                 env.insert("LARP_FRAME_GENERATION".into(), format!("{multiplier}x"));
                 env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
-            } else if matches!(hardware.rtx_generation(), Some(20 | 30)) && sm86_status.is_ok() {
+            } else {
+                let why = hardware
+                    .dlss_native_status()
+                    .err()
+                    .unwrap_or_else(|| "the native path needs an RTX 40/50 card".to_owned());
+                needs_fsr_download |= fall_back_to_fsr(
+                    &mut env,
+                    &mut warnings,
+                    settings,
+                    format!("NVIDIA DLSS FG is not available: {why} Using AMD FSR Frame Generation (2x) instead."),
+                );
+            }
+        }
+        FrameGenMode::DlssSm86 if chosen != "off" => {
+            if sm86_status.is_ok() {
                 // Keep our DLSS-SR model folder: the proxy redirects only
                 // the `nvngx_dlssg.dll` request, and its INI leaves SR/RR off.
                 if let Some(dir) = dlss_model_dir(settings) {
@@ -926,18 +941,18 @@ fn build_larp_environment(
                     env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
                 }
             } else {
-                let why = sm86_status.err().unwrap_or_else(|| {
-                    "NVIDIA DLSS Frame Generation needs an RTX 40/50 card or an RTX 20/30 card that meets its requirements".to_owned()
-                });
+                let why = sm86_status
+                    .err()
+                    .unwrap_or_else(|| "the SM86 backend is not available".to_owned());
                 needs_fsr_download |= fall_back_to_fsr(
                     &mut env,
                     &mut warnings,
                     settings,
-                    format!("NVIDIA DLSS Frame Generation is not available: {why} Using AMD FSR Frame Generation (2x) instead."),
+                    format!("NVIDIA DLSS FG (SM86 backend) is not available: {why} Using AMD FSR Frame Generation (2x) instead."),
                 );
             }
         }
-        FrameGenMode::Dlss => warnings.push(
+        FrameGenMode::Dlss | FrameGenMode::DlssSm86 => warnings.push(
             "frame generation needs DLSS or FSR upscaling; enable an upscaler or turn Frame \
              Generation off"
                 .into(),
@@ -2332,6 +2347,7 @@ mod tests {
         assert_eq!(plan.env["LARP_FRAME_GENERATION"], "4x");
         assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "dlss");
         assert_eq!(plan.env["LARP_DLSS_PATH"], dir.to_string_lossy());
+        assert!(!plan.env.contains_key("LARP_DLSSG_SM86"));
         assert!(!plan.needs_dlss_download);
         let _ = std::fs::remove_dir_all(&dir);
     }

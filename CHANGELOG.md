@@ -7,13 +7,14 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 ### Runtime
 - `LARP_DLSSG_SM86=<dir>` loads the pinned RTX 20/30 DLSS-G proxy by full path before NGX; one startup line records the mode, versions, loaded-file SHA-256s, NGX support and any fallback reason, and with the switch unset nothing is loaded.
 - The RTX 20/30 proxy's four DLLs are re-checked against the pinned SHA-256s before `LoadLibraryW`; a mismatch loads nothing and falls back to AMD FSR frame generation.
-- In the RTX 20/30 mode frame generation accepts up to 6x (five pictures between real frames); the native DLSS path keeps its 4x (three pictures) limit.
+- In the SM86 backend mode frame generation accepts up to 6x (five pictures between real frames); the native DLSS path keeps its 4x (three pictures) limit.
 - A run now ends with one stdout line, `pipelines      in play: N made at first draw (C compiled, B from saved blobs), waited W ms, D draws dropped`, counting pipelines made at their first draw in the world (counted with `LARP_WARM=used`).
 - `larp run --warm` names the checkpoint fields that differ when a prepare checkpoint does not match, in one `warm           checkpoint: ...` line.
 - `larp prepare` and `larp run --warm` compute the checkpoint's executable digest with one shared function, so a checkpoint made for a title named only by its source path (`--title-source`, `LARP_TITLE_SOURCE_EXE`) matches the run that follows.
 
 ### Launcher
-- DLSS frame generation is one choice: the launcher picks native DLSS on RTX 40/50 and the SM86 backend on RTX 20/30. On RTX 20/30 the backend installs from one notice/size/source dialog with a progress bar (Download and enable / Cancel), shows driver and HAGS fixes instead of silently falling back, offers a Remove action, and allows up to 6x only on that backend. Old `dlss-sm86` settings load as the single DLSS choice.
+- Frame generation now lists NVIDIA DLSS FG, NVIDIA DLSS FG (SM86 backend) and AMD FSR FG separately, each greyed with a one-line reason when it cannot run. RTX 30 defaults to the SM86 backend, RTX 20 defaults to it with an experimental label, RTX 40/50 default to native DLSS with the SM86 backend as an alternative, and AMD/Intel/GTX default to FSR.
+- The SM86 backend installs from one notice/size/source dialog with a progress bar (Download and enable / Cancel), shows driver and HAGS fixes instead of silently falling back, offers a Remove action, and allows up to 6x. Old `dlss-sm86` settings load as the SM86 choice, and a merged `dlss` setting on RTX 20/30 migrates to it while RTX 40/50 stays native.
 - Hardware detection now reads the display driver version and HAGS: the SM86 backend is used only on RTX 20/30 cards with driver branch 580 or newer and HAGS on, while RTX 40/50 keep native DLSS FG and AMD/Intel keep FSR FG.
 - New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.
 - The game page's Preparation panel shows an amber notice when only the essential shaders are prepared, when the preparation predates the installed runtime, or when the last session compiled 20 or more shaders in play; Full warm becomes the primary button meanwhile.

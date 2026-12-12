@@ -124,13 +124,21 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
     return () => window.removeEventListener('focus', onFocus);
   }, []);
   useEffect(() => {
-    if (!dlssgSm86Status || draft.frameGenMode !== 'dlss') return;
+    if (!dlssgSm86Status) return;
     const names = detected?.gpuNames.join(' ') ?? '';
     const rtx20or30 = detected?.gpuVendor === 'nvidia' && /(rtx 20|rtx 30|2\d{3}|3\d{3})/i.test(names);
-    if (rtx20or30 && !dlssgSm86Status.available) {
-      setDraft((previous) => ({ ...previous, frameGenMode: 'fsr', frameGenMultiplier: 2 }));
-    }
-  }, [dlssgSm86Status, detected, draft.frameGenMode]);
+    setDraft((previous) => {
+      if (previous.frameGenMode === 'dlss' && rtx20or30) {
+        return dlssgSm86Status.available
+          ? { ...previous, frameGenMode: 'dlss-sm86', frameGen: true }
+          : { ...previous, frameGenMode: 'fsr', frameGenMultiplier: 2 };
+      }
+      if (previous.frameGenMode === 'dlss-sm86' && !dlssgSm86Status.available) {
+        return { ...previous, frameGenMode: 'fsr', frameGenMultiplier: 2 };
+      }
+      return previous;
+    });
+  }, [dlssgSm86Status, detected]);
   const installDlssgSm86 = async (): Promise<boolean> => {
     setInstallingDlssgSm86(true);
     setDlssgProgress(null);
@@ -150,7 +158,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
     try {
       await api.removeDlssgSm86();
       await refreshDlssgSm86();
-      if (draft.frameGenMode === 'dlss') set({ frameGenMode: 'fsr', frameGenMultiplier: 2 });
+      if (draft.frameGenMode === 'dlss-sm86') set({ frameGenMode: 'fsr', frameGenMultiplier: 2 });
     } catch (error) {
       actions.notify(errorText(error), 'error');
     }
@@ -494,7 +502,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                   <Row label="Frame generation">
                     <div className="w-80">
                       <select
-                        value={draft.frameGenMode !== 'off' ? draft.frameGenMode : draft.frameGen ? 'dlss' : 'off'}
+                        value={draft.frameGenMode === 'dlss-sm86' ? 'dlss' : draft.frameGenMode !== 'off' ? draft.frameGenMode : draft.frameGen ? 'dlss' : 'off'}
                         onChange={(e) => {
                           const frameGenMode = e.target.value as GlobalSettings['frameGenMode'];
                           set({ frameGenMode, frameGen: frameGenMode === 'dlss' });
@@ -503,7 +511,7 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                       >
                         <option value="off">Off</option>
                         <option value="fsr">AMD FSR 3.1 Frame Generation (2x, all GPUs)</option>
-                        <option value="dlss">NVIDIA DLSS Frame Generation (2x, RTX 40/50)</option>
+                        <option value="dlss">NVIDIA DLSS Frame Generation</option>
                       </select>
                     </div>
                   </Row>
@@ -922,17 +930,26 @@ function LarpGraphics({
   const rtx20 = Boolean(nvidia && hardware && /(rtx 20|2\d{3})/i.test(hardware.gpuNames.join(' ')));
   const sm86Available = dlssgSm86Status?.available ?? false;
   const sm86Installed = Boolean(dlssgSm86Status?.installedDir);
-  const sm86Active = draft.frameGenMode === 'dlss' && rtx20or30 && sm86Available;
+  const nativeReason = !nvidia
+    ? 'needs an NVIDIA RTX card'
+    : !nativeDlssFg
+      ? 'needs an RTX 40/50 card'
+      : null;
+  const sm86Reason = sm86Available
+    ? null
+    : dlssgSm86Status?.reason ?? 'checking the SM86 backend requirements…';
   const maxMultiplier =
     draft.frameGenMode === 'fsr'
       ? 2
-      : draft.frameGenMode === 'dlss'
-        ? sm86Active
+      : draft.frameGenMode === 'dlss-sm86'
+        ? sm86Available
           ? 6
           : 4
-        : rtx20or30 && sm86Available
-          ? 6
-          : 4;
+        : draft.frameGenMode === 'dlss'
+          ? 4
+          : rtx20or30 && sm86Available
+            ? 6
+            : 4;
   const [installOpen, setInstallOpen] = useState(false);
   const [installReason, setInstallReason] = useState<string | null>(null);
   useEffect(() => {
@@ -1058,12 +1075,12 @@ function LarpGraphics({
             label="Frame generation"
             description={
               draft.frameGenMode === 'fsr'
-                ? 'AMD FSR 3.1 FG inserts one picture (2x) and works on all DX12 GPUs.'
-                : nativeDlssFg
-                  ? 'NVIDIA DLSS FG on this RTX 40/50 card.'
-                  : rtx20
-                    ? 'NVIDIA DLSS FG on this RTX 20 card is experimental; the launcher uses the SM86 backend.'
-                    : 'NVIDIA DLSS FG on this RTX 30 card uses the SM86 backend.'
+                ? 'AMD FSR FG inserts one picture (2x) and works on all DX12 GPUs.'
+                : draft.frameGenMode === 'dlss-sm86'
+                  ? rtx20
+                    ? 'NVIDIA DLSS FG through the SM86 backend on this RTX 20 card is experimental.'
+                    : 'NVIDIA DLSS FG through the SM86 backend.'
+                  : 'NVIDIA DLSS FG on this card, or the backend that serves it.'
             }
           >
             <div className="flex w-80 gap-1.5">
@@ -1072,24 +1089,46 @@ function LarpGraphics({
                 onChange={async (e) => {
                   const frameGenMode = e.target.value as GlobalSettings['frameGenMode'];
                   setInstallReason(null);
-                  if (frameGenMode === 'dlss') {
-                    if (rtx20or30 && !sm86Available) {
-                      setInstallReason(dlssgSm86Status?.reason ?? 'The RTX 20/30 backend is not ready.');
+                  if (frameGenMode === 'dlss' && !nativeDlssFg) {
+                    setInstallReason(nativeReason ?? 'NVIDIA DLSS FG is not available on this card.');
+                    return;
+                  }
+                  if (frameGenMode === 'dlss-sm86') {
+                    if (!sm86Available) {
+                      setInstallReason(sm86Reason);
                       return;
                     }
-                    if (rtx20or30 && !sm86Installed) {
+                    if (!sm86Installed) {
                       setInstallOpen(true);
                       return;
                     }
                   }
-                  const nextMax = frameGenMode === 'fsr' ? 2 : frameGenMode === 'dlss' && rtx20or30 && sm86Available ? 6 : 4;
-                  set({ frameGenMode, frameGen: frameGenMode === 'dlss', frameGenMultiplier: frameGenMode === 'fsr' ? 2 : Math.min(draft.frameGenMultiplier, nextMax) });
+                  const nextMax =
+                    frameGenMode === 'fsr'
+                      ? 2
+                      : frameGenMode === 'dlss-sm86'
+                        ? 6
+                        : frameGenMode === 'dlss'
+                          ? 4
+                          : rtx20or30 && sm86Available
+                            ? 6
+                            : 4;
+                  set({
+                    frameGenMode,
+                    frameGen: frameGenMode === 'dlss' || frameGenMode === 'dlss-sm86',
+                    frameGenMultiplier: frameGenMode === 'fsr' ? 2 : Math.min(draft.frameGenMultiplier, nextMax),
+                  });
                 }}
                 className={selectClass}
               >
                 <option value="off">Off</option>
-                {nvidia && (nativeDlssFg || rtx20or30) && <option value="dlss" disabled={rtx20or30 && !sm86Available}>NVIDIA DLSS Frame Generation</option>}
-                <option value="fsr">AMD FSR 3.1 FG</option>
+                <option value="dlss" disabled={!nativeDlssFg}>
+                  NVIDIA DLSS FG{nativeReason ? ` — ${nativeReason}` : ''}
+                </option>
+                <option value="dlss-sm86" disabled={!sm86Available}>
+                  NVIDIA DLSS FG (SM86 backend{rtx20 ? ', experimental' : nativeDlssFg ? ', alternative' : ''}){sm86Reason ? ` — ${sm86Reason}` : ''}
+                </option>
+                <option value="fsr">AMD FSR FG</option>
               </select>
               <select
                 value={Math.min(draft.frameGenMultiplier, maxMultiplier)}
@@ -1101,10 +1140,11 @@ function LarpGraphics({
               </select>
             </div>
           </Row>
+          <p className="text-[11px] text-mist-500">Frame generation changes apply at the next start.</p>
 
           {rtx20or30 && !sm86Available && (
             <div className="space-y-2 rounded-md bg-amber-400/10 px-3 py-2 text-xs text-amber-200">
-              <p>{dlssgSm86Status?.reason ?? 'Checking the RTX 20/30 backend requirements…'}</p>
+              <p>{sm86Reason}</p>
               {dlssgSm86Status?.hagsEnabled === false && (
                 <>
                   <Button size="sm" variant="ghost" onClick={onOpenGraphicsSettings}>Open Windows graphics settings</Button>
@@ -1118,11 +1158,11 @@ function LarpGraphics({
 
           {draft.frameGenMode === 'dlss' && nativeDlssFg && (
             <div className="space-y-2 rounded-md bg-white/[0.03] px-3 py-2.5">
-              <p className="text-xs leading-5 text-mist-400">DLSS FG uses <span className="font-mono text-[11px]">nvngx_dlssg.dll</span> from the NVIDIA DLSS package above (downloaded automatically on Play if missing).</p>
+              <p className="text-xs leading-5 text-mist-400">DLSS FG uses <span className="font-mono text-[11px]">nvngx_dlssg.dll</span> from the NVIDIA DLSS package above (downloaded automatically on Play if missing). This option never loads the SM86 backend.</p>
             </div>
           )}
 
-          {draft.frameGenMode === 'dlss' && rtx20or30 && sm86Available && sm86Installed && (
+          {draft.frameGenMode === 'dlss-sm86' && sm86Available && sm86Installed && (
             <div className="space-y-2 rounded-md bg-white/[0.03] px-3 py-2.5">
               <p className="text-xs leading-5 text-mist-400">Uses <span className="font-mono text-[11px]">nvngx_dlssg.dll</span> 310.9.16 from the pinned DLSSG for SM86 package. The DLSS Super Resolution model folder above is left unchanged.</p>
               <p className="break-all text-xs text-emerald-300">Installed at {dlssgSm86Status?.installedDir}</p>
@@ -1133,7 +1173,7 @@ function LarpGraphics({
           {installOpen && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
               <div className="w-full max-w-2xl rounded-lg border border-white/10 bg-ink-900 p-5 shadow-2xl">
-                <h3 className="text-sm font-semibold text-mist-50">Enable DLSS frame generation on this RTX 20/30 card?</h3>
+                <h3 className="text-sm font-semibold text-mist-50">Enable DLSS FG with the SM86 backend?</h3>
                 <p className="mt-2 text-xs leading-5 text-mist-400">
                   Downloads {formatBytes(dlssgSm86Status?.downloadBytes ?? 0)} from the official GitHub release:{' '}
                   <span className="break-all font-mono text-[10px] text-mist-300">{dlssgSm86Status?.sourceUrl}</span>
@@ -1166,7 +1206,7 @@ function LarpGraphics({
                       const ok = await onInstallDlssgSm86();
                       setInstallOpen(false);
                       if (ok) {
-                        set({ frameGenMode: 'dlss', frameGen: true, frameGenMultiplier: Math.min(draft.frameGenMultiplier, 6) });
+                        set({ frameGenMode: 'dlss-sm86', frameGen: true, frameGenMultiplier: Math.min(draft.frameGenMultiplier, 6) });
                         setInstallReason(null);
                       } else {
                         set({ frameGenMode: 'fsr', frameGenMultiplier: 2 });

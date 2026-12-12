@@ -146,9 +146,9 @@ export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
               <Field label="Frame generation">
                 <select value={draft.frameGenModeOverride ?? (draft.frameGenOverride == null ? '' : draft.frameGenOverride ? 'dlss' : 'off')} onChange={(e) => {
                   const val = (e.target.value || null) as GameEntry['frameGenModeOverride'];
-                  setDraft({ ...draft, frameGenModeOverride: val, frameGenOverride: val === 'dlss' ? true : val === 'off' ? false : null });
+                  setDraft({ ...draft, frameGenModeOverride: val, frameGenOverride: val === 'dlss' || val === 'dlss-sm86' ? true : val === 'off' ? false : null });
                 }} className={selectClass}>
-                  <option value="">Use global</option><option value="off">Off</option><option value="fsr">AMD FSR 3.1 FG (2x)</option><option value="dlss">NVIDIA DLSS FG</option>
+                  <option value="">Use global</option><option value="off">Off</option><option value="fsr">AMD FSR FG (2x)</option><option value="dlss">NVIDIA DLSS FG</option><option value="dlss-sm86">NVIDIA DLSS FG (SM86 backend)</option>
                 </select>
               </Field>
               {isLarp ? (

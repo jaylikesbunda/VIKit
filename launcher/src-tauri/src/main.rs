@@ -42,7 +42,17 @@ async fn get_config(state: State<'_, AppState>) -> Result<LauncherConfig, String
                 .and_then(|(p, _)| runtime::runtime_id(&p))
                 .is_some_and(|rt| g.clone().forget_stale_preparation(&rt))
         });
-        if needs_sync {
+        let generation = hardware::detect_hardware().rtx_generation();
+        let needs_mode_migration = config::migrated_frame_gen_mode(
+            config.settings.frame_gen_mode,
+            generation,
+        ) != config.settings.frame_gen_mode
+            || config.games.iter().any(|g| {
+                g.frame_gen_mode_override.is_some_and(|mode| {
+                    config::migrated_frame_gen_mode(mode, generation) != mode
+                })
+            });
+        if needs_sync || needs_mode_migration {
             if let Ok(updated) = store.mutate(|c| {
                 let settings = c.settings.clone();
                 for game in &mut c.games {
@@ -51,6 +61,13 @@ async fn get_config(state: State<'_, AppState>) -> Result<LauncherConfig, String
                     {
                         game.forget_stale_preparation(&rt);
                     }
+                }
+                c.settings.frame_gen_mode =
+                    config::migrated_frame_gen_mode(c.settings.frame_gen_mode, generation);
+                for game in &mut c.games {
+                    game.frame_gen_mode_override = game
+                        .frame_gen_mode_override
+                        .map(|mode| config::migrated_frame_gen_mode(mode, generation));
                 }
                 c.clone()
             }) {

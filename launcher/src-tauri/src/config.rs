@@ -248,11 +248,20 @@ pub enum UpscalerBackend {
 pub enum FrameGenMode {
     #[default]
     Off,
-    /// DLSS frame generation. The launcher picks native DLSS on RTX 40/50 and
-    /// the SM86 backend on RTX 20/30.
-    #[serde(alias = "dlss-sm86")]
     Dlss,
+    /// DLSS frame generation through the SM86 backend.
+    #[serde(rename = "dlss-sm86")]
+    DlssSm86,
     Fsr,
+}
+
+/// 6f89139 merged the two DLSS choices. A plain `dlss` saved on an RTX 20/30
+/// card meant the SM86 backend there; on RTX 40/50 it stays native.
+pub fn migrated_frame_gen_mode(mode: FrameGenMode, rtx_generation: Option<u32>) -> FrameGenMode {
+    match (mode, rtx_generation) {
+        (FrameGenMode::Dlss, Some(20 | 30)) => FrameGenMode::DlssSm86,
+        _ => mode,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
@@ -1367,16 +1376,25 @@ mod tests {
     }
 
     #[test]
-    fn an_old_dlss_sm86_choice_loads_as_the_single_dlss_choice() {
+    fn an_old_dlss_sm86_choice_loads_as_the_sm86_choice() {
         let mut value = serde_json::to_value(GlobalSettings::default()).unwrap();
         value["frameGenMode"] = serde_json::json!("dlss-sm86");
         let settings: GlobalSettings = serde_json::from_value(value).unwrap();
-        assert_eq!(settings.frame_gen_mode, FrameGenMode::Dlss);
+        assert_eq!(settings.frame_gen_mode, FrameGenMode::DlssSm86);
 
         let mut value = serde_json::to_value(GameEntry::new("Example".into(), PathBuf::from("example.exe"), 1)).unwrap();
         value["frameGenModeOverride"] = serde_json::json!("dlss-sm86");
         let game: GameEntry = serde_json::from_value(value).unwrap();
-        assert_eq!(game.frame_gen_mode_override, Some(FrameGenMode::Dlss));
+        assert_eq!(game.frame_gen_mode_override, Some(FrameGenMode::DlssSm86));
+    }
+
+    #[test]
+    fn a_merged_dlss_choice_migrates_by_card_generation() {
+        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(20)), FrameGenMode::DlssSm86);
+        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(30)), FrameGenMode::DlssSm86);
+        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(40)), FrameGenMode::Dlss);
+        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(50)), FrameGenMode::Dlss);
+        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Fsr, Some(30)), FrameGenMode::Fsr);
     }
 
     #[test]

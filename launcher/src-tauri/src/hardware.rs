@@ -89,25 +89,29 @@ impl HardwareInfo {
         self.driver_version.as_deref().and_then(driver_branch)
     }
 
+    /// Whether the native DLSS FG path may be offered. Err says why not.
+    pub fn dlss_native_status(&self) -> Result<(), String> {
+        if !self.is_nvidia() {
+            return Err("NVIDIA DLSS FG needs an NVIDIA RTX card.".into());
+        }
+        if self.supports_dlss_frame_generation() {
+            Ok(())
+        } else {
+            Err("NVIDIA DLSS FG needs an RTX 40/50 card.".into())
+        }
+    }
+
     /// Whether the downloaded SM86 backend may be offered. Err says which
     /// requirement failed, in words the launcher shows.
     pub fn dlss_sm86_status(&self) -> Result<(), String> {
         if !self.is_nvidia() {
             return Err(
-                "NVIDIA DLSS FG (RTX 20/30) needs an NVIDIA RTX card. AMD and Intel cards use AMD FSR FG."
+                "The SM86 backend needs an NVIDIA RTX card. AMD and Intel cards use AMD FSR FG."
                     .into(),
             );
         }
-        if self.supports_dlss_frame_generation() {
-            return Err(
-                "This RTX 40/50 card uses native DLSS FG; the RTX 20/30 backend is not offered."
-                    .into(),
-            );
-        }
-        if !matches!(self.rtx_generation(), Some(20 | 30)) {
-            return Err(
-                "NVIDIA DLSS FG (RTX 20/30) needs an RTX 20- or 30-series card.".into(),
-            );
+        if !matches!(self.rtx_generation(), Some(20 | 30 | 40 | 50)) {
+            return Err("The SM86 backend needs an NVIDIA RTX 20/30/40/50 card.".into());
         }
         match self.driver_branch() {
             None => Err(
@@ -115,7 +119,7 @@ impl HardwareInfo {
                     .into(),
             ),
             Some(branch) if branch < 580 => Err(format!(
-                "NVIDIA driver 580 or newer is required for DLSS FG on this card (found {}).",
+                "NVIDIA driver 580 or newer is required for the SM86 backend (found {}).",
                 self.driver_version
                     .as_deref()
                     .and_then(driver_parts)
@@ -135,6 +139,24 @@ impl HardwareInfo {
     pub fn supports_dlss_sm86_frame_generation(&self) -> bool {
         self.dlss_sm86_status().is_ok()
     }
+
+    /// What the launcher picks when the user has not chosen otherwise.
+    pub fn default_frame_gen_backend(&self) -> FrameGenBackend {
+        if self.supports_dlss_frame_generation() {
+            FrameGenBackend::Native
+        } else if self.supports_dlss_sm86_frame_generation() {
+            FrameGenBackend::Sm86
+        } else {
+            FrameGenBackend::Fsr
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameGenBackend {
+    Native,
+    Sm86,
+    Fsr,
 }
 
 /// The marketing branch of an NVIDIA display driver version. Windows
@@ -625,28 +647,38 @@ mod tests {
         let rtx2080 = card("NVIDIA GeForce RTX 2080", "nvidia");
         assert!(rtx2080.supports_dlss_sm86_frame_generation());
         assert!(!rtx2080.supports_dlss_frame_generation());
+        assert_eq!(rtx2080.default_frame_gen_backend(), FrameGenBackend::Sm86);
         let rtx3060 = card("NVIDIA GeForce RTX 3060", "nvidia");
         assert!(rtx3060.supports_dlss_sm86_frame_generation());
         assert!(!rtx3060.supports_dlss_frame_generation());
+        assert_eq!(rtx3060.default_frame_gen_backend(), FrameGenBackend::Sm86);
+        assert!(rtx3060.dlss_native_status().unwrap_err().contains("40/50"));
         let rtx4070 = card("NVIDIA GeForce RTX 4070", "nvidia");
         assert!(rtx4070.supports_dlss_frame_generation());
-        assert!(!rtx4070.supports_dlss_sm86_frame_generation());
+        assert!(rtx4070.supports_dlss_sm86_frame_generation());
+        assert_eq!(rtx4070.default_frame_gen_backend(), FrameGenBackend::Native);
         let rtx5070 = card("NVIDIA GeForce RTX 5070", "nvidia");
         assert!(rtx5070.supports_dlss_frame_generation());
-        assert!(!rtx5070.supports_dlss_sm86_frame_generation());
+        assert!(rtx5070.supports_dlss_sm86_frame_generation());
+        assert_eq!(rtx5070.default_frame_gen_backend(), FrameGenBackend::Native);
         let gtx1660 = card("NVIDIA GeForce GTX 1660", "nvidia");
         assert!(!gtx1660.supports_dlss_frame_generation());
         assert!(!gtx1660.supports_dlss_sm86_frame_generation());
+        assert_eq!(gtx1660.default_frame_gen_backend(), FrameGenBackend::Fsr);
         let amd = card("AMD Radeon RX 7900 XTX", "amd");
         assert!(!amd.supports_dlss_frame_generation());
         assert!(!amd.supports_dlss_sm86_frame_generation());
+        assert_eq!(amd.default_frame_gen_backend(), FrameGenBackend::Fsr);
+        assert!(amd.dlss_native_status().unwrap_err().contains("NVIDIA"));
+        assert!(amd.dlss_sm86_status().unwrap_err().contains("FSR"));
         let intel = card("Intel Arc A770", "intel");
         assert!(!intel.supports_dlss_frame_generation());
         assert!(!intel.supports_dlss_sm86_frame_generation());
+        assert_eq!(intel.default_frame_gen_backend(), FrameGenBackend::Fsr);
     }
 
     #[test]
-    fn an_rtx_4070_keeps_native_dlss_and_amd_gets_fsr() {
+    fn an_rtx_4070_defaults_to_native_dlss_with_the_sm86_alternative_and_amd_gets_fsr() {
         let card = |name: &str, vendor: &str| HardwareInfo {
             ram_bytes: 32 * GIB,
             vram_bytes: 12 * GIB,
@@ -662,8 +694,8 @@ mod tests {
         };
         let rtx4070 = card("NVIDIA GeForce RTX 4070", "nvidia");
         assert!(rtx4070.supports_dlss_frame_generation());
-        assert!(!rtx4070.supports_dlss_sm86_frame_generation());
-        assert!(rtx4070.dlss_sm86_status().unwrap_err().contains("native"));
+        assert!(rtx4070.supports_dlss_sm86_frame_generation());
+        assert_eq!(rtx4070.default_frame_gen_backend(), FrameGenBackend::Native);
         let amd = card("AMD Radeon RX 7900 XTX", "amd");
         assert!(!amd.supports_dlss_sm86_frame_generation());
         assert!(amd.dlss_sm86_status().unwrap_err().contains("FSR"));
