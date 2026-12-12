@@ -1658,6 +1658,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::Barrier);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1937,6 +1938,7 @@ fn owned_footprint_source(
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        let _t = crate::hostcalls::issue(crate::hostcalls::Call::Barrier);
         list.list.ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,

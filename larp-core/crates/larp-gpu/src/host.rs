@@ -14101,6 +14101,8 @@ impl Meter {
             crate::bindless::report(frames); // `LARP_BINDLESS_VIEWS`
             crate::drawtime::report(frames); // `LARP_DRAW_TIMES`
             crate::tablereuse::report(frames); // `LARP_TABLE_REUSE`
+            crate::hostcalls::report(frames, draws); // `LARP_TABLE_REUSE`
+            crate::drawruns::report(frames); // `LARP_TABLE_REUSE`
             crate::busacct::report(); // `LARP_BUS_ACCOUNT`
             crate::hoststall::report(); // `LARP_HOST_STALL`
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`

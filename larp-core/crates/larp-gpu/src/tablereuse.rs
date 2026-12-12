@@ -134,6 +134,21 @@ static OTHER_LIST: AtomicU64 = AtomicU64::new(0);
 /// are unchanged).
 static CONTENT: AtomicU64 = AtomicU64::new(0);
 static CONTENT_WHY: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
+/// Entry-level compares at a first sight with no content match: tables
+/// compared with the nearest entry of the same layout, first sights with no
+/// such entry, differing entries by kind, and tables whose only differences
+/// are buffer windows or constant addresses (their texture entries match).
+static NEAREST_TABLES: AtomicU64 = AtomicU64::new(0);
+static NEAREST_NONE: AtomicU64 = AtomicU64::new(0);
+static NEAREST_DIFF: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static NEAREST_ONLY_BC: AtomicU64 = AtomicU64::new(0);
+/// Of those compares, the entries in the union and those that match.
+static NEAREST_ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The same at a repeat of one address (a standing-list bind or a rebuild).
+static BIND_TABLES: AtomicU64 = AtomicU64::new(0);
+static BIND_DIFF: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static BIND_ONLY_BC: AtomicU64 = AtomicU64::new(0);
+static BIND_ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Repeats of one title address by the gap in frames, in [`GAP_NAMES`].
 static GAP: [AtomicU64; GAP_NAMES.len()] = [const { AtomicU64::new(0) }; GAP_NAMES.len()];
 const GAP_NAMES: [&str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9-16", "17-32", "33-64", "65-128", ">128"];
@@ -192,6 +207,27 @@ pub(crate) struct Entry {
     entries: Vec<u32>,
     /// The title memory ranges its entries read, sorted and joined.
     watches: Vec<(u64, u64)>,
+    /// By table slot, what the entry became: [`pack_slot`]'s kind and word,
+    /// sorted by slot. What an entry-level compare aligns.
+    slots: Vec<u64>,
+}
+
+/// What an entry of a table is, for the entry-level compare.
+pub(crate) const TEXTURE: u32 = 0;
+pub(crate) const BUFFER: u32 = 1;
+pub(crate) const CONSTANT: u32 = 2;
+pub(crate) const OTHER: u32 = 3;
+pub(crate) const KINDS: usize = 4;
+
+/// A table slot's entry for the compare: the slot (16 bits), the kind
+/// ([`TEXTURE`], [`BUFFER`], [`CONSTANT`], [`OTHER`]) and the host word it
+/// became.
+pub(crate) fn pack_slot(slot: u32, kind: u32, word: u32) -> u64 {
+    u64::from(slot & 0xFFFF) << 48 | u64::from(kind & 0xF) << 40 | u64::from(word)
+}
+
+fn slot_kind(packed: u64) -> usize {
+    ((packed >> 40) & 0xF) as usize
 }
 
 /// The per-thread memo, its eviction order and its content index.
@@ -201,6 +237,9 @@ pub(crate) struct Memo {
     /// (layout, records hash) of a filled entry to its address: a first sight
     /// at a new address finds the same table's earlier place.
     content: crate::host::FastMap<(u64, u64), u64>,
+    /// The last filled address of each layout: a first sight with no content
+    /// match compares its entries with it.
+    by_layout: crate::host::FastMap<u64, u64>,
     order: VecDeque<u64>,
     cap: usize,
 }
@@ -213,7 +252,13 @@ impl Drop for Memo {
 
 impl Memo {
     fn new(cap: usize) -> Self {
-        Memo { map: crate::host::FastMap::default(), content: crate::host::FastMap::default(), order: VecDeque::new(), cap }
+        Memo {
+            map: crate::host::FastMap::default(),
+            content: crate::host::FastMap::default(),
+            by_layout: crate::host::FastMap::default(),
+            order: VecDeque::new(),
+            cap,
+        }
     }
 
     /// The filled entry with this layout and records hash, if one stands.
@@ -238,9 +283,13 @@ impl Memo {
             {
                 self.content.remove(&(was_layout, was_records));
             }
+            if was_layout != layout && self.by_layout.get(&was_layout) == Some(&table) {
+                self.by_layout.remove(&was_layout);
+            }
             let filled = self.map[&table].filled;
             if filled {
                 self.content.insert((layout, records), table);
+                self.by_layout.insert(layout, table);
             }
             let e = self.map.get_mut(&table).unwrap();
             e.layout = layout;
@@ -272,6 +321,7 @@ impl Memo {
                 filled: false,
                 entries: Vec::new(),
                 watches: Vec::new(),
+                slots: Vec::new(),
             },
         );
         while self.map.len() > self.cap {
@@ -280,6 +330,9 @@ impl Memo {
                 MEMO.fetch_sub(1, Relaxed);
                 if self.content.get(&(gone.layout, gone.records)) == Some(&old) {
                     self.content.remove(&(gone.layout, gone.records));
+                }
+                if self.by_layout.get(&gone.layout) == Some(&old) {
+                    self.by_layout.remove(&gone.layout);
                 }
             }
         }
@@ -393,6 +446,62 @@ fn watches_of(records: &[Option<[u64; 4]>], mut watches: Vec<(u64, u64)>) -> Vec
     joined(watches)
 }
 
+/// What an entry-level compare of two tables of one layout found.
+#[derive(Default, Clone, Copy)]
+struct Compared {
+    /// Entries in the union of the two tables' slots.
+    compared: u64,
+    /// Those whose kind and host word are the same.
+    matched: u64,
+    /// Differing entries by the kind of the entry that is there now (or the
+    /// one that is only on the other side).
+    diff: [u64; KINDS],
+}
+
+impl Compared {
+    /// Whether something differed and no texture or other entry did: the
+    /// differences are only buffer windows or constant addresses.
+    fn only_buffer_constant(&self) -> bool {
+        self.diff.iter().sum::<u64>() != 0 && self.diff[TEXTURE as usize] == 0 && self.diff[OTHER as usize] == 0
+    }
+}
+
+/// `old` and `new` are [`pack_slot`] lists, sorted by slot.
+fn compare_slots(old: &[u64], new: &[u64]) -> Compared {
+    let mut c = Compared::default();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        let (o, n) = (old.get(i).copied(), new.get(j).copied());
+        let (ko, kn) = (o.map_or(u64::MAX, |x| x >> 48), n.map_or(u64::MAX, |x| x >> 48));
+        c.compared += 1;
+        match (o, n) {
+            (Some(o), Some(n)) if ko == kn => {
+                if o == n {
+                    c.matched += 1;
+                } else {
+                    c.diff[slot_kind(n)] += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+            (Some(o), _) if ko < kn => {
+                c.diff[slot_kind(o)] += 1;
+                i += 1;
+            }
+            (Some(o), None) => {
+                c.diff[slot_kind(o)] += 1;
+                i += 1;
+            }
+            (_, Some(n)) => {
+                c.diff[slot_kind(n)] += 1;
+                j += 1;
+            }
+            (None, None) => unreachable!("the loop ends before both sides are out"),
+        }
+    }
+    c
+}
+
 thread_local! {
     static MEMOS: RefCell<Memo> = RefCell::new(Memo::new(MOST));
     /// The memory ranges the entries of the build under way read (the ones a
@@ -447,6 +556,7 @@ pub(crate) fn finish(
     probe: Option<Probe>,
     records: &[Option<[u64; 4]>],
     records_sig: Option<u64>,
+    slots: &[u64],
     host: (usize, u64),
     ok: bool,
 ) {
@@ -478,6 +588,44 @@ pub(crate) fn finish(
                 classify(Some(e), e.layout, records_h, probe.now.writes, probe.now.counts, changes.as_deref(), ended.as_deref())
             })
         };
+        // Entry level: at a repeat, against the same address's last filled
+        // build; at a first sight with no content match, against the nearest
+        // filled entry of the same layout.
+        if memo.map.contains_key(&probe.table) {
+            if let Some(e) = memo.map.get(&probe.table).filter(|e| e.filled) {
+                let c = compare_slots(&e.slots, slots);
+                BIND_TABLES.fetch_add(1, Relaxed);
+                for (n, d) in BIND_DIFF.iter().zip(c.diff) {
+                    n.fetch_add(d, Relaxed);
+                }
+                BIND_ENTRIES[0].fetch_add(c.compared, Relaxed);
+                BIND_ENTRIES[1].fetch_add(c.matched, Relaxed);
+                if c.only_buffer_constant() {
+                    BIND_ONLY_BC.fetch_add(1, Relaxed);
+                }
+            }
+        } else if content.is_none() {
+            match memo.by_layout.get(&probe.layout).and_then(|address| memo.map.get(address)) {
+                Some(e) => {
+                    let c = compare_slots(&e.slots, slots);
+                    NEAREST_TABLES.fetch_add(1, Relaxed);
+                    for (n, d) in NEAREST_DIFF.iter().zip(c.diff) {
+                        n.fetch_add(d, Relaxed);
+                    }
+                    NEAREST_ENTRIES[0].fetch_add(c.compared, Relaxed);
+                    NEAREST_ENTRIES[1].fetch_add(c.matched, Relaxed);
+                    if c.only_buffer_constant() {
+                        NEAREST_ONLY_BC.fetch_add(1, Relaxed);
+                    }
+                }
+                None => {
+                    // Nothing of this layout yet: its entries are counted as
+                    // not known reusable (the conservative side).
+                    NEAREST_NONE.fetch_add(1, Relaxed);
+                    NEAREST_ENTRIES[0].fetch_add(slots.len() as u64, Relaxed);
+                }
+            }
+        }
         // The vectors are worked out on the second sight, or when the layout
         // or the records changed, and kept otherwise.
         let needs = memo
@@ -492,6 +640,8 @@ pub(crate) fn finish(
                 e.entries.extend_from_slice(&entries);
                 e.watches.clear();
                 e.watches.extend(watched);
+                e.slots.clear();
+                e.slots.extend_from_slice(slots);
                 e.filled = true;
             }
         }
@@ -539,13 +689,23 @@ pub(crate) fn report(frames: f64) {
         (tsc() - before) as f64 / at.elapsed().as_secs_f64()
     });
     let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+    let share = |a: f64, b: f64| if b > 0.0 { a / b * 100.0 } else { 0.0 };
     let seen = per_frame(&SEEN);
-    let why = |r: Reason| REASON[r as usize].swap(0, Relaxed) as f64 / frames;
-    let content = |r: Reason| CONTENT_WHY[r as usize].swap(0, Relaxed) as f64 / frames;
-    let reuse = why(Reason::Reuse);
-    let share = if seen > 0.0 { reuse / seen * 100.0 } else { 0.0 };
+    let reuse = per_frame(&REASON[Reason::Reuse as usize]);
+    let written = per_frame(&REASON[Reason::Written as usize]);
+    let released = per_frame(&REASON[Reason::Released as usize]);
+    let memory = per_frame(&REASON[Reason::Memory as usize]);
+    let overflow = per_frame(&REASON[Reason::Overflow as usize]);
+    let layout = per_frame(&REASON[Reason::Layout as usize]);
+    let first = per_frame(&REASON[Reason::First as usize]);
+    let count = per_frame(&REASON[Reason::CountMoved as usize]);
     let matches = per_frame(&CONTENT);
-    let match_share = if matches > 0.0 { content(Reason::Reuse) / matches * 100.0 } else { 0.0 };
+    let c_reuse = per_frame(&CONTENT_WHY[Reason::Reuse as usize]);
+    let c_count = per_frame(&CONTENT_WHY[Reason::CountMoved as usize]);
+    let c_released = per_frame(&CONTENT_WHY[Reason::Released as usize]);
+    let c_memory = per_frame(&CONTENT_WHY[Reason::Memory as usize]);
+    let c_overflow = per_frame(&CONTENT_WHY[Reason::Overflow as usize]);
+    let c_written = per_frame(&CONTENT_WHY[Reason::Written as usize]);
     let gaps = GAP
         .iter()
         .zip(GAP_NAMES)
@@ -559,32 +719,54 @@ pub(crate) fn report(frames: f64) {
     let calls = CALLS.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
         "table reuse (LARP_TABLE_REUSE) per frame, the last 5 s ({frames:.0} frames): {seen:.0} table builds and \
-         binds; {reuse:.0} would reuse ({share:.1}%), {other:.0} of them in another host list (per-list slots: not \
-         reusable there without long-lived ones); changed: {written:.0} the table was written, {released:.0} a \
+         binds; {reuse:.0} would reuse ({reuse_share:.1}%), {other:.0} of them in another host list (per-list slots: \
+         not reusable there without long-lived ones); changed: {written:.0} the table was written, {released:.0} a \
          resource was released, {memory:.0} a host copy changed, {overflow:.0} a change log overflowed, {layout:.0} \
          another layout, {first:.0} first sight, {count:.0} a count moved (the list is taken again); content matches \
-         at a new address: {matches:.0}, {unchanged:.0} with their resources unchanged ({match_share:.1}%), \
-         {only_count:.0} with only a count moved, {c_released:.0} released, {c_memory:.0} memory changed, \
+         at a new address: {matches:.0}, {c_reuse:.0} with their resources unchanged ({match_share:.1}%), \
+         {c_count:.0} with only a count moved, {c_released:.0} released, {c_memory:.0} memory changed, \
          {c_overflow:.0} overflowed, {c_written:.0} written; repeats by frame gap: {gaps}; {persistent:.0} of \
          persistent tables; memo {memo} entries (peak {peak}), {us:.2} us a call ({calls:.0} calls timed, one in \
          {SAMPLE})",
-        written = why(Reason::Written),
-        released = why(Reason::Released),
-        memory = why(Reason::Memory),
-        overflow = why(Reason::Overflow),
-        layout = why(Reason::Layout),
-        first = why(Reason::First),
+        reuse_share = share(reuse, seen),
+        match_share = share(c_reuse, matches),
         other = per_frame(&OTHER_LIST),
-        count = why(Reason::CountMoved),
-        unchanged = content(Reason::Reuse),
-        only_count = content(Reason::CountMoved),
-        c_released = content(Reason::Released),
-        c_memory = content(Reason::Memory),
-        c_overflow = content(Reason::Overflow),
-        c_written = content(Reason::Written),
         persistent = per_frame(&PERSISTENT),
         memo = MEMO.load(Relaxed),
         peak = PEAK.load(Relaxed),
+    );
+    // Entry level: which entries of a table of the same layout differ.
+    let nearest = per_frame(&NEAREST_TABLES);
+    let nearest_none = per_frame(&NEAREST_NONE);
+    let nearest_diff: [f64; KINDS] = std::array::from_fn(|k| per_frame(&NEAREST_DIFF[k]));
+    let nearest_bc = per_frame(&NEAREST_ONLY_BC);
+    let nearest_entries = [per_frame(&NEAREST_ENTRIES[0]), per_frame(&NEAREST_ENTRIES[1])];
+    let binds = per_frame(&BIND_TABLES);
+    let bind_diff: [f64; KINDS] = std::array::from_fn(|k| per_frame(&BIND_DIFF[k]));
+    let bind_bc = per_frame(&BIND_ONLY_BC);
+    let bind_entries = [per_frame(&BIND_ENTRIES[0]), per_frame(&BIND_ENTRIES[1])];
+    tracing::info!(
+        "table reuse entries (LARP_TABLE_REUSE) per frame: first sights with no content match: {nearest:.0} \
+         compared with the nearest entry of their layout ({nearest_none:.0} had none), differing entries: \
+         {nt:.0} texture/sampler, {nb:.0} buffer window, {nc:.0} constant address, {no:.0} other; {nearest_bc:.0} \
+         tables whose only differences are buffer or constant (their texture entries match); entries reusable at \
+         entry level: {nm:.0} of {nx:.0} ({nshare:.1}%). Standing binds: {binds:.0} tables compared, differing \
+         entries: {bt:.0} texture/sampler, {bb:.0} buffer window, {bc:.0} constant address, {bo:.0} other; \
+         {bind_bc:.0} tables only buffer or constant; entries reusable: {bm:.0} of {bx:.0} ({bshare:.1}%)",
+        nt = nearest_diff[TEXTURE as usize],
+        nb = nearest_diff[BUFFER as usize],
+        nc = nearest_diff[CONSTANT as usize],
+        no = nearest_diff[OTHER as usize],
+        nm = nearest_entries[1],
+        nx = nearest_entries[0],
+        nshare = share(nearest_entries[1], nearest_entries[0]),
+        bt = bind_diff[TEXTURE as usize],
+        bb = bind_diff[BUFFER as usize],
+        bc = bind_diff[CONSTANT as usize],
+        bo = bind_diff[OTHER as usize],
+        bm = bind_entries[1],
+        bx = bind_entries[0],
+        bshare = share(bind_entries[1], bind_entries[0]),
     );
 }
 
@@ -615,7 +797,28 @@ mod tests {
             filled: true,
             entries: entries.to_vec(),
             watches: watches.to_vec(),
+            slots: Vec::new(),
         }
+    }
+
+    #[test]
+    fn slots_compare_by_slot_kind_and_word() {
+        let old = [pack_slot(1, TEXTURE, 10), pack_slot(2, BUFFER, 20), pack_slot(3, CONSTANT, 30)];
+        // Slot 1 the same, slot 2 another buffer word, slot 3 gone, slot 4 new.
+        let new = [pack_slot(1, TEXTURE, 10), pack_slot(2, BUFFER, 21), pack_slot(4, BUFFER, 40)];
+        let c = compare_slots(&old, &new);
+        assert_eq!(c.compared, 4);
+        assert_eq!(c.matched, 1);
+        assert_eq!(c.diff, [0, 2, 1, 0]);
+        assert!(c.only_buffer_constant());
+        // A differing texture stops it.
+        let c = compare_slots(&[pack_slot(1, TEXTURE, 10)], &[pack_slot(1, TEXTURE, 11)]);
+        assert_eq!(c.diff[TEXTURE as usize], 1);
+        assert!(!c.only_buffer_constant());
+        // No difference at all is not "only buffer or constant".
+        let c = compare_slots(&old, &old);
+        assert_eq!((c.compared, c.matched), (3, 3));
+        assert!(!c.only_buffer_constant());
     }
 
     #[test]

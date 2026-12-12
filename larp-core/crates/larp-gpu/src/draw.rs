@@ -1776,6 +1776,9 @@ struct Built {
     records: Vec<Option<[u64; 4]>>,
     /// `crate::tablereuse`'s hash of `records`, kept until a record changes.
     records_sig: Option<u64>,
+    /// By table slot, the packed entry (`crate::tablereuse::pack_slot`) of
+    /// the report's entry-level compare.
+    slots: Vec<u64>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -2928,6 +2931,18 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// Root parameters set this draw (`LARP_TABLE_REUSE`'s host-call line).
+    roots: u32,
+    /// Hash of the root tables, of the root views and of the root constants
+    /// set since the list began: the run classifier's fixed and varying parts.
+    tables: u64,
+    views: u64,
+    constants: u64,
+}
+
+#[inline]
+fn root_mix(param: u32, value: u64) -> u64 {
+    (u64::from(param) | 1 << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ value.rotate_left(17)
 }
 
 impl Sent {
@@ -2965,10 +2980,19 @@ impl Sent {
         let had = self.at(compute, param);
         if (had.kind, had.value) == (kind as u8, value) {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+            crate::hostcalls::skip(if table { crate::hostcalls::Call::RootTable } else { crate::hostcalls::Call::RootView });
             return;
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
+        let mixed = root_mix(param, value);
+        if table {
+            self.tables = self.tables.rotate_left(9) ^ mixed;
+        } else {
+            self.views = self.views.rotate_left(9) ^ mixed;
+        }
+        self.roots += 1;
+        let _t = crate::hostcalls::issue(if table { crate::hostcalls::Call::RootTable } else { crate::hostcalls::Call::RootView });
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {
@@ -3015,10 +3039,15 @@ impl Sent {
         let range = self.update_constants(compute, param, values);
         if range.is_empty() {
             add(N::RootConstantsSame, 1);
+            crate::hostcalls::skip(crate::hostcalls::Call::RootConstants);
             return;
         }
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
+        let words: u64 = changed.iter().fold(u64::from(param), |h, &w| h.rotate_left(7) ^ u64::from(w));
+        self.constants = self.constants.rotate_left(9) ^ words;
+        self.roots += 1;
+        let _t = crate::hostcalls::issue(crate::hostcalls::Call::RootConstants);
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller's.
         unsafe {
@@ -3350,6 +3379,7 @@ impl State {
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.topology_set && self.topology == topology {
+            crate::hostcalls::skip(crate::hostcalls::Call::IaTopology);
             return;
         }
         self.topology = topology;
@@ -3712,6 +3742,7 @@ impl State {
             self.scratch.rtvs = rtvs;
             return;
         }
+        let _t = crate::hostcalls::issue(crate::hostcalls::Call::OmTargets);
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -3774,6 +3805,7 @@ impl State {
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if !self.viewports.is_empty() && viewports_eq(&self.viewports, viewports) {
+            crate::hostcalls::skip(crate::hostcalls::Call::RsViewport);
             return;
         }
         self.viewports.clear();
@@ -3783,6 +3815,7 @@ impl State {
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         if !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
+            crate::hostcalls::skip(crate::hostcalls::Call::RsScissor);
             return;
         }
         self.scissors.clear();
@@ -3794,6 +3827,7 @@ impl State {
         if let (Some(prev), Some(next)) = (self.blend, factor)
             && f32_array_eq(&prev, next)
         {
+            crate::hostcalls::skip(crate::hostcalls::Call::OmBlend);
             return;
         }
         self.blend = factor.copied();
@@ -3802,6 +3836,7 @@ impl State {
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         if self.stencil == Some(reference) {
+            crate::hostcalls::skip(crate::hostcalls::Call::OmStencil);
             return;
         }
         self.stencil = Some(reference);
@@ -4172,12 +4207,15 @@ impl State {
                 let same = count <= self.host_vb_count
                     && (0..count).all(|i| (slots & (1 << i)) == 0 || self.host_vb[i] == views[i]);
                 if !same {
+                    let _t = crate::hostcalls::issue(crate::hostcalls::Call::IaVertex);
                     // SAFETY: an open list; the views name live host buffers.
                     unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
                     self.host_vb[..count].copy_from_slice(&views[..count]);
                     if count > self.host_vb_count {
                         self.host_vb_count = count;
                     }
+                } else {
+                    crate::hostcalls::skip(crate::hostcalls::Call::IaVertex);
                 }
             }
             if whole {
@@ -4204,9 +4242,12 @@ impl State {
                 self.host_ib = None;
             }
             if self.host_ib != Some(view) {
+                let _t = crate::hostcalls::issue(crate::hostcalls::Call::IaIndex);
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
                 self.host_ib = Some(view);
+            } else {
+                crate::hostcalls::skip(crate::hostcalls::Call::IaIndex);
             }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
@@ -4332,11 +4373,19 @@ impl State {
                 }
             }
             heaps[..count].iter().flatten().for_each(|h| list.keep(h));
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::SetDescriptorHeaps);
             list.bind_descriptor_heaps(&heaps[..count]);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+        } else {
+            crate::hostcalls::skip(crate::hostcalls::Call::SetDescriptorHeaps);
         }
         if self.host_roots[c] != root {
+            let _t = crate::hostcalls::issue(if compute {
+                crate::hostcalls::Call::SetComputeRootSignature
+            } else {
+                crate::hostcalls::Call::SetGraphicsRootSignature
+            });
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -4347,10 +4396,17 @@ impl State {
             }
             self.host_roots[c] = root;
             self.sent.begin(compute);
+        } else {
+            crate::hostcalls::skip(if compute {
+                crate::hostcalls::Call::SetComputeRootSignature
+            } else {
+                crate::hostcalls::Call::SetGraphicsRootSignature
+            });
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::SetPipelineState);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
@@ -4362,6 +4418,8 @@ impl State {
                         .get_or_init(|| crate::host::intern_pipeline_name(&p.name)),
                 );
             }
+        } else {
+            crate::hostcalls::skip(crate::hostcalls::Call::SetPipelineState);
         }
         if let Some(bias) = p.depth_bias
             && self.host_depth_bias != Some(bias)
@@ -4735,6 +4793,8 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        crate::hostcalls::roots(self.sent.roots);
+        self.sent.roots = 0;
         true
     }
 
@@ -5547,6 +5607,7 @@ impl State {
                     let mut base = 0;
                     while base < x {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        let _t = crate::hostcalls::issue(crate::hostcalls::Call::Dispatch);
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
@@ -5555,7 +5616,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                let _t = crate::hostcalls::issue(crate::hostcalls::Call::Dispatch);
+                unsafe { list.list.Dispatch(x, y, z) }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -6363,6 +6427,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let _t = crate::hostcalls::issue(crate::hostcalls::Call::Dispatch);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -6874,7 +6939,11 @@ impl State {
         });
         let out = self.stand_inner(list, host, heap, heap_key, staged_here, (table, records, first, described), now, reads, built);
         let sig = probe.is_some().then(|| built.records_sig());
-        crate::tablereuse::finish(probe, &built.records, sig, (built.chunk, built.offset), out.is_some());
+        if probe.is_some() {
+            built.slots();
+        }
+        let slots: &[u64] = if probe.is_some() { &built.slots } else { &[] };
+        crate::tablereuse::finish(probe, &built.records, sig, slots, (built.chunk, built.offset), out.is_some());
         out
     }
 
@@ -8270,6 +8339,61 @@ impl State {
         out
     }
 
+    /// The run classifier's key and varying parts for a draw of this state
+    /// (`LARP_TABLE_REUSE`). The fixed part is what a run keeps; the varying
+    /// part what a command signature can carry. `args` are the draw's own
+    /// arguments.
+    fn run_state(&self, list: &HostList, args: [u64; 5]) -> (crate::drawruns::Key, crate::drawruns::Vary) {
+        let mut viewport = self.viewports.len() as u64;
+        for v in &self.viewports {
+            viewport = viewport.rotate_left(7)
+                ^ v.TopLeftX.to_bits() as u64
+                ^ (v.TopLeftY.to_bits() as u64) << 16
+                ^ (v.Width.to_bits() as u64) << 32
+                ^ (v.Height.to_bits() as u64) << 48;
+        }
+        let mut scissor = self.scissors.len() as u64;
+        for r in &self.scissors {
+            scissor = scissor.rotate_left(7) ^ (r.left as u64) ^ (r.top as u64) << 16 ^ (r.right as u64) << 32 ^ (r.bottom as u64) << 48;
+        }
+        let blend = self.blend.map_or(0, |b| {
+            b.iter().enumerate().fold(0u64, |h, (i, &v)| h ^ (u64::from(v.to_bits())) << (i * 11))
+        });
+        let mut vb = self.host_vb_count as u64;
+        for v in &self.host_vb[..self.host_vb_count] {
+            vb = vb.rotate_left(7)
+                ^ v.BufferLocation
+                ^ (u64::from(v.SizeInBytes) << 32)
+                ^ u64::from(v.StrideInBytes);
+        }
+        let ib = self.host_ib.map_or(0, |v| {
+            v.BufferLocation ^ (u64::from(v.SizeInBytes) << 32) ^ u64::from(v.Format.0 as u32)
+        });
+        let args = args.iter().fold(0x1234_5678u64, |h, &x| h.rotate_left(9) ^ x);
+        (
+            crate::drawruns::Key {
+                list: list.id(),
+                pipeline: self.pipeline as u64,
+                root: self.host_roots[0] as u64,
+                heaps: (self.heaps[0] as u64) << 32 | self.heaps[1] as u64,
+                tables: self.sent.tables,
+                targets: self.targets_key,
+                viewport,
+                scissor,
+                topology: self.topology,
+                blend,
+                stencil: self.stencil.map_or(u64::MAX, u64::from),
+            },
+            crate::drawruns::Vary {
+                vb,
+                ib,
+                constants: self.sent.constants,
+                views: self.sent.views,
+                args,
+            },
+        )
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -8313,6 +8437,17 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            if crate::tablereuse::on() {
+                let (key, vary) = self.run_state(
+                    list,
+                    [u64::from(count), u64::from(instances), u64::from(from), u64::from(first_instance), 0],
+                );
+                let pipeline = self.pipeline;
+                crate::drawruns::draw(key, vary, || {
+                    crate::pipeline::host_pipeline(pipeline as This).map(|p| crate::host::intern_pipeline_name(&p.name))
+                });
+            }
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::Draw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -8445,6 +8580,7 @@ impl State {
                 SizeInBytes: (rects * 6 * stride as u64) as u32,
                 StrideInBytes: v.stride,
             };
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::IaVertex);
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
         }
@@ -8485,6 +8621,23 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            if crate::tablereuse::on() {
+                let (key, vary) = self.run_state(
+                    list,
+                    [
+                        u64::from(indices),
+                        u64::from(instances),
+                        u64::from(first),
+                        base as u32 as u64,
+                        u64::from(first_instance),
+                    ],
+                );
+                let pipeline = self.pipeline;
+                crate::drawruns::draw(key, vary, || {
+                    crate::pipeline::host_pipeline(pipeline as This).map(|p| crate::host::intern_pipeline_name(&p.name))
+                });
+            }
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::Draw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -8711,11 +8864,13 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    let _t = crate::hostcalls::issue(crate::hostcalls::Call::ExecuteIndirect);
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
+                let _t = crate::hostcalls::issue(crate::hostcalls::Call::ExecuteIndirect);
                 list.list.ExecuteIndirect(
                     &signature,
                     max,
@@ -8964,6 +9119,28 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// The entries by table slot, packed for `crate::tablereuse`'s
+    /// entry-level compare (its kind and host word), into the reused buffer.
+    fn slots(&mut self) -> &[u64] {
+        self.slots.clear();
+        for &e in &self.entries {
+            let k = e & crate::tablefill::INDEX;
+            let word = self.words.get(k as usize).copied().unwrap_or(0);
+            let kind = if e & IS_TEX != 0 {
+                crate::tablereuse::TEXTURE
+            } else {
+                match Own::of(e) {
+                    Own::Place => crate::tablereuse::CONSTANT,
+                    Own::Refused => crate::tablereuse::OTHER,
+                    Own::None | Own::View => crate::tablereuse::BUFFER,
+                }
+            };
+            self.slots.push(crate::tablereuse::pack_slot(k, kind, word));
+        }
+        self.slots.sort_unstable();
+        &self.slots
+    }
+
     /// `crate::tablereuse`'s hash of `records`, worked out once and kept
     /// until a record changes.
     fn records_sig(&mut self) -> u64 {
@@ -9393,6 +9570,7 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     if !crate::computegate::helper_takes(list) {
         return;
     }
+    let _t = crate::hostcalls::issue(crate::hostcalls::Call::RsViewport);
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
@@ -9401,6 +9579,7 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     if !crate::computegate::helper_takes(list) {
         return;
     }
+    let _t = crate::hostcalls::issue(crate::hostcalls::Call::RsScissor);
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
@@ -9409,6 +9588,7 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     if !crate::computegate::helper_takes(list) {
         return;
     }
+    let _t = crate::hostcalls::issue(crate::hostcalls::Call::OmBlend);
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
@@ -9419,6 +9599,7 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
+    let _t = crate::hostcalls::issue(crate::hostcalls::Call::OmStencil);
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
@@ -9448,6 +9629,7 @@ fn emit_topology(list: &HostList, topology: u32) {
     if !crate::computegate::helper_takes(list) {
         return;
     }
+    let _t = crate::hostcalls::issue(crate::hostcalls::Call::IaTopology);
     // SAFETY: an open list.
     unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32)) };
 }

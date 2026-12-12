@@ -162,6 +162,10 @@ pub mod streamed;
 pub mod tablefill;
 /// `LARP_TABLE_REUSE=report`: table builds and binds against a memo of their last build (off when unset).
 mod tablereuse;
+/// `LARP_TABLE_REUSE=report`: host calls issued and left out, by type.
+mod hostcalls;
+/// `LARP_TABLE_REUSE=report`: runs of consecutive draws one indirect execution could carry.
+mod drawruns;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
