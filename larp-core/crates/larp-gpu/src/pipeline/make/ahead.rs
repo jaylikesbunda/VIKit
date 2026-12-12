@@ -92,7 +92,7 @@ fn parse_ahead(text: &str) -> Option<Mode> {
 fn parse_stalls(text: &str) -> Option<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Some(false),
-        "report" | "1" | "on" => Some(true),
+        "report" | "verify" | "1" | "on" => Some(true),
         _ => None,
     }
 }
@@ -105,7 +105,7 @@ fn resolve() -> Mode {
     });
     let stalls_text = std::env::var("LARP_PIPE_STALLS").unwrap_or_default();
     let stalls = parse_stalls(&stalls_text).unwrap_or_else(|| {
-        tracing::warn!("pipeline stalls: LARP_PIPE_STALLS={stalls_text} is none of report and 1; off");
+        tracing::warn!("pipeline stalls: LARP_PIPE_STALLS={stalls_text} is none of report, verify and 1; off");
         false
     });
     let mode = match ahead {
@@ -730,9 +730,9 @@ mod tests {
         assert_eq!(parse_ahead("verify"), Some(Mode::Verify));
         assert_eq!(parse_ahead("report"), None);
         assert_eq!(parse_stalls("report"), Some(true));
+        assert_eq!(parse_stalls("verify"), Some(true));
         assert_eq!(parse_stalls("1"), Some(true));
         assert_eq!(parse_stalls("off"), Some(false));
-        assert_eq!(parse_stalls("verify"), None);
     }
 
     #[test]
