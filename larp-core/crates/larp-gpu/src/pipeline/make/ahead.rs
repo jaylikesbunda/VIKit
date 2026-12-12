@@ -98,6 +98,18 @@ fn parse_stalls(text: &str) -> Option<bool> {
     }
 }
 
+/// The mode of the two independent switches together: `LARP_PIPE_AHEAD=1`
+/// with `LARP_PIPE_STALLS` is the same combination as `LARP_PIPE_AHEAD=verify`.
+fn combine(ahead: Mode, stalls: bool) -> Mode {
+    match ahead {
+        Mode::Ahead if stalls => Mode::Verify,
+        Mode::Ahead | Mode::Verify => ahead,
+        Mode::Off if stalls => Mode::Census,
+        Mode::Off => Mode::Off,
+        Mode::Census => Mode::Census,
+    }
+}
+
 fn resolve() -> Mode {
     let ahead_text = std::env::var("LARP_PIPE_AHEAD").unwrap_or_default();
     let ahead = parse_ahead(&ahead_text).unwrap_or_else(|| {
@@ -109,15 +121,7 @@ fn resolve() -> Mode {
         tracing::warn!("pipeline stalls: LARP_PIPE_STALLS={stalls_text} is none of report, verify and 1; off");
         false
     });
-    let mode = match ahead {
-        // The behaviour and the census are independent switches: `1` with
-        // `LARP_PIPE_STALLS` is the same combination as `verify`.
-        Mode::Ahead if stalls => Mode::Verify,
-        Mode::Ahead | Mode::Verify => ahead,
-        Mode::Off if stalls => Mode::Census,
-        Mode::Off => Mode::Off,
-        Mode::Census => Mode::Census,
-    };
+    let mode = combine(ahead, stalls);
     if mode != Mode::Off {
         tracing::info!(
             ahead = %if ahead_text.trim().is_empty() { "unset".to_owned() } else { ahead_text.trim().to_owned() },
@@ -737,6 +741,15 @@ mod tests {
         assert_eq!(parse_stalls("verify"), Some(true));
         assert_eq!(parse_stalls("1"), Some(true));
         assert_eq!(parse_stalls("off"), Some(false));
+    }
+
+    #[test]
+    fn ahead_and_stalls_combine() {
+        assert_eq!(combine(Mode::Ahead, true), Mode::Verify);
+        assert_eq!(combine(Mode::Ahead, false), Mode::Ahead);
+        assert_eq!(combine(Mode::Verify, true), Mode::Verify);
+        assert_eq!(combine(Mode::Off, true), Mode::Census);
+        assert_eq!(combine(Mode::Off, false), Mode::Off);
     }
 
     #[test]
