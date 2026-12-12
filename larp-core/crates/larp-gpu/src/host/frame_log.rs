@@ -165,6 +165,9 @@ impl FrameLog {
         };
         self.last = now;
         self.drawn = drawn;
+        if crate::reflex::split::hitch_on() && row.frame_ms > 50.0 {
+            hitch_line(&row);
+        }
         if let Some(tx) = &self.tx {
             if tx.send(row).is_err() {
                 // The writer stopped (said in the log); no more rows.
@@ -184,6 +187,48 @@ impl Drop for FrameLog {
             let _ = writer.join();
         }
     }
+}
+
+/// (`LARP_HITCH_REPORT=1`) One line for a frame over 50 ms: every column the
+/// row carries, by name, so a hitch's longest wait, its place, the thread
+/// class that held it and the card's time can be read without the CSV.
+fn hitch_line(row: &Row) {
+    fn add(parts: &mut Vec<String>, header: &str, values: &[f32]) {
+        for (name, v) in header.split(',').filter(|s| !s.is_empty()).zip(values) {
+            if v.is_finite() && *v != 0.0 {
+                parts.push(format!("{name} {v:.2}"));
+            }
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(stages) = &row.stages {
+        for (name, v) in stages.named() {
+            if v.is_finite() && v != 0.0 {
+                parts.push(format!("{name} {v:.2}"));
+            }
+        }
+        if let Some(at) = stages.wait_at() {
+            parts.push(format!("title_wait_at {:#x}", at.saturating_sub(1)));
+        }
+    }
+    if let Some(tex) = &row.tex {
+        add(&mut parts, crate::texheap::make::HEADER, tex);
+    }
+    if let Some(card) = &row.card {
+        add(&mut parts, crate::cardmem::frametime::HEADER, card);
+    }
+    if let Some(waits) = &row.waits {
+        add(&mut parts, crate::stallstacks::HEADER, waits);
+    }
+    tracing::warn!(
+        target: "larp_gpu::hitch",
+        "hitch frame {} at {:.1} ms: {:.1} ms, {} draws, {}",
+        row.frame,
+        row.elapsed_ms,
+        row.frame_ms,
+        row.draws,
+        parts.join(", ")
+    );
 }
 
 /// Rows sent to the writer, and rows it has flushed to the file (for the
