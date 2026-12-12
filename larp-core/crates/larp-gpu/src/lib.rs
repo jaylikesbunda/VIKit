@@ -25,6 +25,8 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod barrierhold;
+/// `LARP_BINDLESS_VIEWS`: content-keyed permanent descriptors (report mode).
+mod bindless;
 mod byteviews;
 mod pix;
 mod made;
@@ -76,6 +78,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drawtime;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -246,3 +249,5 @@ pub use watch::{
 
 #[cfg(test)]
 mod structural;
+#[cfg(test)]
+mod perdrawbench;

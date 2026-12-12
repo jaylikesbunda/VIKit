@@ -2957,6 +2957,7 @@ impl Sent {
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Roots);
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
         let had = self.at(compute, param);
@@ -3007,6 +3008,7 @@ impl Sent {
     /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Roots);
         use crate::tablefill::{N, add};
         let range = self.update_constants(compute, param, values);
         if range.is_empty() {
@@ -4113,6 +4115,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Input);
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -4214,6 +4217,7 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Targets);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -4279,6 +4283,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Bind);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Every draw, mesh dispatch, dispatch and indirect execution binds first:
         // the stage it runs is noted for the list's barriers (`HostList::dirty_stages`).
@@ -6518,6 +6523,7 @@ impl State {
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Tables);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let h = self.heaps[0];
@@ -6846,6 +6852,7 @@ impl State {
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Stand);
         use crate::tablefill::{self, N};
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
@@ -7732,6 +7739,7 @@ impl State {
         predecoded: Option<crate::descriptor::DecodedRecord>,
         #[cfg(not(feature = "diagnostics"))] cached_out: Option<&mut crate::descriptor::stage::CachedSlot>,
     ) -> Option<Entry> {
+        let _dt = crate::drawtime::start(crate::drawtime::Section::Entry);
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -7822,6 +7830,13 @@ impl State {
         let view = match record {
             Some(r) if staged_here => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
+                    // `LARP_BINDLESS_VIEWS` (report mode): what a bind that
+                    // passed this record's permanent index would find. The
+                    // bind reads nothing of it, so a run with the switch on
+                    // draws as one with it off.
+                    if crate::bindless::on() {
+                        crate::bindless::noted(crate::descriptor::record_bytes(&r), crate::bindless::Kind::of(taken.view()));
+                    }
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
                     let why = taken.why();
@@ -9723,5 +9738,113 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 pub(crate) fn forget_heap(at: usize) {
     if let Some(kept) = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         kept.remove(&at);
+    }
+}
+
+/// Offline pricing of the table entry walk for `perdrawbench` (no device):
+/// what `State::stand` does per entry of a table built from the list before,
+/// the tight carry run on the unchanged ones and the per-entry path (a
+/// 32-byte record read, its decode, a kept-view probe and the word's write)
+/// on the rest. The probe stands in for `stage::take`'s kept entry: a hash of
+/// the record's bytes, exactly as the real one is found by them.
+#[cfg(test)]
+pub(crate) mod bench_walk {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn tsc() -> u64 {
+        // SAFETY: reads the counter, no memory.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    fn hz() -> f64 {
+        let at = std::time::Instant::now();
+        let before = tsc();
+        while at.elapsed() < std::time::Duration::from_millis(100) {
+            std::hint::spin_loop();
+        }
+        (tsc() - before) as f64 / at.elapsed().as_secs_f64()
+    }
+
+    /// A record of a staged view, the tag and kind the title's heap gives it
+    /// (`i` and `generation`; kind 0, a table entry).
+    fn rec(i: u64) -> [u64; 4] {
+        let tag = u64::from(u32::from_le_bytes(*b"vVIE"));
+        [tag | (i << 32), 1, 0x1234_5678_9abc_def0, 0x0f0f_0f0f_0f0f_0f0f]
+    }
+
+    /// A build from a list before of `n` entries: entry `i` is table slot `i`,
+    /// its record `rec(i)`.
+    fn built(n: usize) -> Built {
+        let mut b = Built::default();
+        b.made = true;
+        b.count = n as u32;
+        b.words = (0..n as u32).map(|k| 0x100 + k).collect();
+        b.at = (0..n).map(|i| i as u16 + 1).collect();
+        b.records = (0..n as u64).map(|i| Some(rec(i))).collect();
+        b.entries = (0..n as u32).collect();
+        b.before = (0..n as u32).map(|k| (Lasts::List as u32) << LASTS_SHIFT | k).collect();
+        b.bytes_bits = vec![0; n.div_ceil(64).max(1)];
+        b
+    }
+
+    /// One build's walk: the tight run on unchanged entries, the per-entry
+    /// path on the rest; `now` are the records read from the table's slots.
+    fn one(b: &mut Built, now: &[[u64; 4]], kept: &mut HashMap<[u64; 4], u32>, sink: &mut u64) {
+        let n = b.entries.len();
+        let mut next_bytes = 0usize;
+        let mut carried = 0u64;
+        let mut i = 0usize;
+        while i < n {
+            i = carry_run(i, n as u32, &mut next_bytes, &mut carried, b, |k| now[k as usize], |_, _, _, _| {});
+            if i >= n {
+                break;
+            }
+            // The per-entry path: the record is read again from the heap, the
+            // view it names found by its bytes, the word written.
+            let k = (b.entries[i] & crate::tablefill::INDEX) as usize;
+            // SAFETY: the record's slot in the synthetic heap image, live for
+            // the call.
+            let raw = crate::descriptor::read_raw_record(now.as_ptr().wrapping_add(k) as u64, false);
+            match crate::descriptor::decode_raw_record(raw) {
+                crate::descriptor::DecodedRecord::Staged(_) => {}
+                _ => unreachable!("a synthetic record names a staged view"),
+            }
+            let word = match kept.get(&raw) {
+                Some(&w) => w,
+                None => {
+                    let w = 0x100 + k as u32;
+                    kept.insert(raw, w);
+                    w
+                }
+            };
+            b.words[k] = word;
+            b.records[i] = Some(raw);
+            *sink = sink.wrapping_add(u64::from(word));
+            i += 1;
+        }
+    }
+
+    /// `rounds` builds of an `n`-entry table, `changed` of its entries new
+    /// since the list before (so the run stops at each): (ns an entry over
+    /// the walk, ns one build).
+    pub(crate) fn walk(n: usize, changed: usize, rounds: usize) -> (f64, f64) {
+        let hz = hz();
+        let now: Vec<[u64; 4]> = (0..n).map(|i| if i < changed { rec(9000 + i as u64) } else { rec(i as u64) }).collect();
+        let fresh = built(n);
+        let mut kept: HashMap<[u64; 4], u32> = HashMap::new();
+        let mut sink = 0u64;
+        let mut per_entry = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut b = built(n);
+            let t0 = tsc();
+            one(&mut b, &now, &mut kept, &mut sink);
+            let ticks = (tsc() - t0) as u64;
+            per_entry.push(ticks as f64 * 1e9 / hz / n as f64);
+        }
+        per_entry.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
+        std::hint::black_box((fresh, sink));
+        (per_entry[per_entry.len() / 2], per_entry[per_entry.len() / 2] * n as f64)
     }
 }

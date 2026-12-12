@@ -1811,6 +1811,18 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// The 32 bytes of `r`, as its slot holds them: what a content-keyed
+/// descriptor is found by (`crate::bindless`). The tag and the index, the
+/// generation and the five carried words, two to a word.
+pub(crate) fn record_bytes(r: &Record) -> [u64; 4] {
+    [
+        u64::from(VIEW_TAG) | (u64::from(r.i) << 32),
+        u64::from(r.generation) | (u64::from(r.carried[0]) << 32),
+        u64::from(r.carried[1]) | (u64::from(r.carried[2]) << 32),
+        u64::from(r.carried[3]) | (u64::from(r.carried[4]) << 32),
+    ]
+}
+
 /// Decoded contents of a 32-byte view-heap descriptor slot read once.
 pub(crate) enum DecodedRecord {
     Empty,
