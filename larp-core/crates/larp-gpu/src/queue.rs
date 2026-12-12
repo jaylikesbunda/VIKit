@@ -316,6 +316,54 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(false, Releaser::Queue);
 }
 
+/// Runs a submission whose lists' host sides were taken on their lanes
+/// (`LARP_ASYNC_SUBMIT`), on the ordered thread: the line of [`submit_cut`],
+/// from the parts already taken (a part starts at every wait; the parts
+/// before the first wait run at once if the queue holds nothing).
+pub(crate) fn run_captured_submission(queue_ref: &QueueRef, kind: u32, parts: crate::list::Parts) {
+    let this = queue_ref.get();
+    let Some(host) = crate::host::host() else { return };
+    let mut parts = parts;
+    if this.is_null() {
+        // No queue to hold it: run it all now, in order.
+        for (_, taken, order) in parts {
+            let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| taken[i].host()).collect();
+            host.execute(&runs);
+            crate::list::recycle(taken, &order);
+        }
+        return;
+    }
+    let run_first = lock(&queue(this).held).is_empty()
+        && parts
+            .first()
+            .is_some_and(|(waits, taken, _)| waits.is_empty() && !taken.is_empty());
+    if run_first {
+        let (_, taken, order) = parts.remove(0);
+        if crate::host::late() {
+            let to = crate::queues::for_kind(kind);
+            host.execute_late(taken, order, to, [0; 2]);
+        } else {
+            let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| taken[i].host()).collect();
+            host.execute(&runs);
+            crate::list::recycle(taken, &order);
+        }
+    }
+    if !parts.is_empty() {
+        {
+            let mut held = lock(&queue(this).held);
+            for (waits, taken, order) in parts {
+                held.extend(waits.into_iter().map(Held::Value));
+                held.push(Held::Run(taken, order, [0; 2]));
+            }
+        }
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+    }
+    release_held(false, Releaser::Queue);
+}
+
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
 /// for a fence): whether it was added.
 fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
@@ -624,6 +672,33 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// A queue kept alive for a job of the ordered thread (`LARP_ASYNC_SUBMIT`):
+/// the title may release its own reference before the job runs. Null is kept
+/// as it is (a submission with no queue).
+pub(crate) struct QueueRef(usize);
+
+impl QueueRef {
+    pub(crate) fn retain(this: This) -> Self {
+        if this.is_null() {
+            return Self(0);
+        }
+        crate::object::add_ref(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn get(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for QueueRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            release(self.get());
+        }
+    }
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,
@@ -718,11 +793,27 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let kind = if this.is_null() { u32::MAX } else { queue(this).kind };
     if crate::lane::on() {
-        // The lists' calls run behind the title's threads: all of them have
-        // run before a submission looks at what they recorded.
+        // The lists' calls run behind the title's threads. `LARP_ASYNC_SUBMIT`
+        // hands the submission, after them, to the ordered thread; otherwise
+        // all of them have run before a submission looks at what they
+        // recorded.
         // SAFETY: the title passes `count` lists.
-        for &list in unsafe { std::slice::from_raw_parts(lists, count as usize) } {
+        let given = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if crate::asyncsubmit::submit(given, this, kind) {
+            let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+            if crate::host::host().is_some() {
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                if !this.is_null() {
+                    crate::queues::title_submitted(kind, given.len());
+                    crate::dlssfg::submitted(given);
+                }
+            }
+            return;
+        }
+        for &list in given {
             crate::list::settle(list, crate::lane::Why::Submit);
         }
     }
@@ -825,25 +916,34 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     crate::host::sendprep::title_signal(this as usize);
+    if crate::asyncsubmit::queue_signal(this, fence, value) {
+        return S_OK;
+    }
+    run_signal_body(this, fence, value);
+    S_OK
+}
+
+/// The part of a queue signal after the title-thread bookkeeping: it goes
+/// behind what the queue holds, behind the flights in the air, or is set.
+pub(crate) fn run_signal_body(this: This, fence: This, value: u64) {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
-        return S_OK;
+        return;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     if crate::host::late_signal(fence, value) {
-        return S_OK;
+        return;
     }
     let _ = this;
     // `LARP_FRAME_AHEAD`: nothing in the air, the fence is set at once.
     if ahead::on() {
         ahead::fence_set(fence as usize, value);
     }
-    let result = crate::fence::signal(fence, value);
+    let _ = crate::fence::signal(fence, value);
     if ahead::on() {
         ahead::relay_landed();
     }
-    result
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -858,6 +958,16 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if crate::asyncsubmit::queue_wait(this, fence, value) {
+        return S_OK;
+    }
+    run_wait_body(this, fence, value);
+    S_OK
+}
+
+/// The part of a queue wait after the title-thread bookkeeping: it keeps the
+/// queue's following work behind the fence if it has not been reached.
+pub(crate) fn run_wait_body(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -900,7 +1010,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
     }
     let _ = (this, value);
-    S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -1030,6 +1139,10 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // A present is the frame's boundary: every submission the title made
+    // before it has reached its queue (the ordered thread of
+    // `LARP_ASYNC_SUBMIT`), so what is forced below is all of it.
+    crate::asyncsubmit::flush_to_tail();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

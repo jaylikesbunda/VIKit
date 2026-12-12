@@ -96,6 +96,8 @@ impl Drop for FenceRef {
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
+    // A submission of ours may hold the signal of it: run that first.
+    crate::asyncsubmit::flush_for_fence(this, None);
     fence(this).value.load(Ordering::Acquire)
 }
 /// The value, for the layer's own looks.
@@ -104,6 +106,8 @@ pub(crate) fn value(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
+    // The signal of it may be behind a submission of ours: run that first.
+    crate::asyncsubmit::flush_for_fence(this, Some(value));
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -152,6 +156,10 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    // A submission of ours before it must have run: no later job may set a
+    // lower value after this one. (The ordered thread's own calls do not
+    // come here.)
+    crate::asyncsubmit::flush_to_tail();
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);

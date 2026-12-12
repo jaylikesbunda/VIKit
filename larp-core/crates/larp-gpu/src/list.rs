@@ -138,6 +138,10 @@ struct List {
     /// from `host` on is owned by the lane thread until [`settle`];
     /// `uploads` stays on the title's thread.
     lane: crate::lane::Side,
+    /// Submissions that will take this list's host side on its lane
+    /// (`LARP_ASYNC_SUBMIT`): while one is still to run, a reset leaves the
+    /// upload memory to it instead of clearing it here.
+    async_pending: std::sync::atomic::AtomicUsize,
 }
 
 /// The lane's side of the title's list `this` (`crate::lane`), if non-null.
@@ -159,6 +163,29 @@ pub(crate) fn settle(this: This, why: crate::lane::Why) {
     {
         crate::lane::settle(side, why);
     }
+}
+
+/// A submission will take list `this`'s host side on its lane
+/// (`LARP_ASYNC_SUBMIT`): a reset before that leaves the upload memory to it
+/// ([`drop_uploads`]).
+pub(crate) fn async_begin(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: one of our lists (the caller checked its lane side).
+    let list = unsafe { &*this.cast::<List>() };
+    list.async_pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// That submission's capture has run: the list's reset may clear what is
+/// left of its upload memory.
+pub(crate) fn async_end(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: as [`async_begin`].
+    let list = unsafe { &*this.cast::<List>() };
+    list.async_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -1302,6 +1329,7 @@ fn new_list(
         syncs: std::sync::atomic::AtomicU32::new(0),
         shading_rate: None,
         lane: Default::default(),
+        async_pending: std::sync::atomic::AtomicUsize::new(0),
     });
     if let Some(host) = &list.host {
         host.gate.set_bound(kind == 2);
@@ -1358,6 +1386,11 @@ fn drop_uploads(this: This) {
     }
     // SAFETY: one of our lists.
     let list = unsafe { &*this.cast::<List>() };
+    // A submission's capture on the lane may still take them: it runs
+    // before this list's queued reset, and carries them with the commands.
+    if list.async_pending.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        return;
+    }
     if list.has_uploads.swap(false, std::sync::atomic::Ordering::AcqRel) {
         list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }

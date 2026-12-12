@@ -80,6 +80,8 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 pub mod lane;
+// `LARP_ASYNC_SUBMIT`: submissions on an ordered thread behind the lanes.
+mod asyncsubmit;
 // `LARP_PACE_MS`: a least time between presents.
 mod pace;
 mod finals;

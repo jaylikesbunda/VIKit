@@ -648,7 +648,7 @@ fn full(lane: &Lane, tail: usize) {
 }
 
 /// Who waits for a list's calls ([`settle`]), for the report ([`line`]).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Why {
     /// `ExecuteCommandLists`, for each list it is given.
     Submit,
@@ -673,6 +673,19 @@ const WHYS: [&str; 6] = [
     "releases",
     "steps",
 ];
+
+/// The reasons of [`Why`], for the verify line.
+pub(crate) const WHY_NAMES: [&str; 6] = WHYS;
+
+/// Per [`Why`], since the process started: waits that found calls still to
+/// run, their microseconds, the longest (the verify line's, which zeroes
+/// them; the frame line's [`WAITED`] is separate).
+static SETTLED_TOTAL: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
+/// [`SETTLED_TOTAL`] since it was last read, and zeroed.
+pub(crate) fn settled_totals() -> [[u64; 3]; 6] {
+    SETTLED_TOTAL.each_ref().map(|waited| [0, 1, 2].map(|i| waited[i].swap(0, Ordering::Relaxed)))
+}
 
 /// Per [`Why`], since the last report: waits that found calls still to run,
 /// their microseconds, the longest.
@@ -721,6 +734,7 @@ pub(crate) fn frame_tick() {
     if !on() {
         return;
     }
+    crate::asyncsubmit::frame();
     let mut sum = 0u64;
     for slot in &ALL {
         let lane = slot.load(Ordering::Acquire);
@@ -785,6 +799,11 @@ fn counters_line() {
     );
 }
 
+/// Whether the calling thread is a lane's (running list calls).
+pub(crate) fn on_lane() -> bool {
+    RUNS.get()
+}
+
 /// Waits until every call queued for the list has run. For a thread that is
 /// about to touch what the list's methods touch (its host list, its draw
 /// state), or to hand the list on.
@@ -804,6 +823,10 @@ pub(crate) fn settle(side: &Side, why: Why) {
     waited[0].fetch_add(1, Ordering::Relaxed);
     waited[1].fetch_add(us, Ordering::Relaxed);
     waited[2].fetch_max(us, Ordering::Relaxed);
+    let total = &SETTLED_TOTAL[why as usize];
+    total[0].fetch_add(1, Ordering::Relaxed);
+    total[1].fetch_add(us, Ordering::Relaxed);
+    total[2].fetch_max(us, Ordering::Relaxed);
 }
 
 /// While a thread waits for a lane's calls to have run ([`settle`]), the
