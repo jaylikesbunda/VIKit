@@ -50,7 +50,8 @@
 //! `LARP_PIPE_AHEAD=verify`: the same behaviour, and the report above plus
 //! the counts of pipelines started ahead (at a creation, at a bind), found
 //! ready at their first ask, still waited for (making, queued), and added to
-//! the warm list.
+//! the warm list. `LARP_PIPE_AHEAD=1` with `LARP_PIPE_STALLS=report` or
+//! `verify` is the same combination.
 //!
 //! Switch unset: nothing here runs, no line is said, and every path is as it
 //! was.
@@ -109,6 +110,9 @@ fn resolve() -> Mode {
         false
     });
     let mode = match ahead {
+        // The behaviour and the census are independent switches: `1` with
+        // `LARP_PIPE_STALLS` is the same combination as `verify`.
+        Mode::Ahead if stalls => Mode::Verify,
         Mode::Ahead | Mode::Verify => ahead,
         Mode::Off if stalls => Mode::Census,
         Mode::Off => Mode::Off,
