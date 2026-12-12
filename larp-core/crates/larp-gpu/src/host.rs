@@ -1689,9 +1689,7 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let device = chosen_device()?;
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1819,6 +1817,95 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The host device, on the adapter the layer chooses. Windows' default
+/// adapter is the one the desktop is on, which on a laptop with two GPUs is
+/// often the integrated one, whatever a driver panel says for the program.
+/// So the adapters are walked in DXGI's high-performance order, software
+/// adapters skipped, and the first whose device has what the layer needs
+/// ([`enhanced_barriers`]) is taken. `LARP_ADAPTER=<n>` takes the n-th of
+/// that order (from 0) and `LARP_ADAPTER=<text>` the first whose name holds
+/// the text (case ignored), unchecked. When no adapter fits, the first
+/// hardware adapter's device is given, so the check after it names what is
+/// missing; with none listed, Windows' default.
+fn chosen_device() -> windows::core::Result<ID3D12Device> {
+    let pick = std::env::var("LARP_ADAPTER")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    device_by(pick.as_deref())
+}
+
+/// [`chosen_device`] with the pick given (`LARP_ADAPTER`'s value, if any).
+fn device_by(pick: Option<&str>) -> windows::core::Result<ID3D12Device> {
+    let mut first: Option<ID3D12Device> = None;
+    // SAFETY: factory creation with no flags.
+    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        for i in 0u32.. {
+            // SAFETY: enumeration by index; an error ends the list.
+            let Ok(adapter) = (unsafe {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            }) else {
+                break;
+            };
+            // SAFETY: reads the adapter's description.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            // DXGI_ADAPTER_FLAG_SOFTWARE (Microsoft's basic render driver).
+            let software = desc.Flags & 2 != 0;
+            match pick {
+                Some(p) => {
+                    let wanted = match p.parse::<u32>() {
+                        Ok(n) => n == i,
+                        Err(_) => name.to_lowercase().contains(&p.to_lowercase()),
+                    };
+                    if !wanted {
+                        continue;
+                    }
+                }
+                None if software => continue,
+                None => {}
+            }
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: a device on a listed adapter, out pointer valid.
+            if let Err(e) = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) } {
+                tracing::warn!(adapter = i, %name, error = %e, "host device: no D3D12 device on this adapter");
+                continue;
+            }
+            let Some(device) = device else {
+                continue;
+            };
+            if let Some(p) = pick {
+                tracing::info!(adapter = i, %name, "host device: adapter chosen by LARP_ADAPTER={p}");
+                return Ok(device);
+            }
+            match enhanced_barriers(&device) {
+                Ok(()) => {
+                    tracing::info!(adapter = i, %name, "host device: adapter chosen (high-performance order)");
+                    return Ok(device);
+                }
+                Err(e) => {
+                    tracing::warn!(adapter = i, %name, error = %e, "host device: adapter skipped");
+                    first.get_or_insert(device);
+                }
+            }
+        }
+    }
+    if let Some(p) = pick {
+        tracing::warn!("LARP_ADAPTER={p}: no adapter matched; the layer chooses");
+        return device_by(None);
+    }
+    if let Some(device) = first {
+        return Ok(device);
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: the default adapter's device, out pointer valid.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    device.ok_or_else(windows::core::Error::empty)
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced

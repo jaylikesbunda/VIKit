@@ -84,7 +84,28 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                // The first hardware adapter in high-performance order (on a
+                // laptop with two GPUs, the discrete one, as the runtime's
+                // host device), else Windows' default.
+                if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+                    for i in 0u32.. {
+                        let Ok(adapter) = factory
+                            .EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                        else {
+                            break;
+                        };
+                        if adapter.GetDesc1().is_ok_and(|d| d.Flags & 2 == 0)
+                            && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+                            && device.is_some()
+                        {
+                            break;
+                        }
+                        device = None;
+                    }
+                }
+                if device.is_none() {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                }
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.

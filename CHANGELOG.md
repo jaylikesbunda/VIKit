@@ -5,6 +5,7 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 ## Unreleased
 
 ### Runtime
+- The host device is made on the first adapter in high-performance order that has what the layer needs (D3D12 enhanced barriers), skipping software adapters, instead of on Windows' default adapter, which on a laptop with two GPUs is often the integrated one; the startup log names the adapter chosen and any skipped. New `LARP_ADAPTER=<n>` or `LARP_ADAPTER=<name text>` picks an adapter by its place in that order or by name. Offline shader translation uses the same order.
 - A destroyed descriptor heap's entries in the buffer-view pass cache and the memory copy-slot runs are dropped with it, so a heap made later at the same address no longer takes their stale slots and base (a possible out-of-range descriptor write in long sessions).
 - An in-place ray-tracing structure update is built without compaction and without a compacted-size query, which can hang NVIDIA's driver; the structure keeps the compactability of the build it updates.
 - The write-combined commit count subtracts saturating, so a commit the host refused no longer makes it wrap.
