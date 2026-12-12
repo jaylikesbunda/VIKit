@@ -45,6 +45,7 @@ See `NOTICE` for the summary.
 
 ## Additional adaptations
 
+- Compatible-aliased-texture direct copies: `skuza-oss/vodka` commit `fb9c548d`, especially `crates/larp-gpu/src/texture.rs`, GPL-3.0.
 - Static sampler priming: DelusionFix 1.5.2, TrustNo1/Darner, and
   larpcity/larp #1008, GPL-3.0-or-later.
 - Settings policy floors: larp-dilih 1.2 and larp-nerr v2,

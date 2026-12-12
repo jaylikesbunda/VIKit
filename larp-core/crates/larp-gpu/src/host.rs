@@ -14200,6 +14200,7 @@ impl Meter {
             crate::drawruns::report(window); // `LARP_TABLE_REUSE`
             crate::busacct::report(); // `LARP_BUS_ACCOUNT`
             crate::hoststall::report(); // `LARP_HOST_STALL`
+            crate::texture::alias_direct_report(); // `LARP_ALIAS_DIRECT`
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             if let Some(report) = ON_EVERY_REPORT.get() {
