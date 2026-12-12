@@ -1594,6 +1594,13 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
 /// The table entry the record at `handle` names, if it names one: a view of
 /// a resource object, which that resource's release ends ([`forget`]). A
 /// view its record holds whole is of no resource object.
+/// The table entry a raw 32-byte record names, if it names one (as
+/// [`entry_at`] for a record already read).
+pub(crate) fn raw_record_entry(raw: [u64; 4]) -> Option<u32> {
+    let [tag, i, generation] = [raw[0] as u32, (raw[0] >> 32) as u32, raw[1] as u32];
+    (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
+}
+
 pub(crate) fn entry_at(handle: u64) -> Option<u32> {
     if handle == 0 {
         return None;

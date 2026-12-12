@@ -1,5 +1,5 @@
-//! Offline pricing of the per-draw recording path, for
-//! `I:\GTA6\reference\notes\per-draw-cost-20261212.md`.
+//! Offline pricing of the per-draw recording path, for the per-draw cost
+//! note.
 //!
 //! Two halves, both `#[ignore]`d so CI never runs them:
 //!

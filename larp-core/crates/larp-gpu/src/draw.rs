@@ -6852,6 +6852,42 @@ impl State {
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
+        // `LARP_TABLE_REUSE=report`: the memo of this table's last build is
+        // asked whether anything it covers changed since (nothing is reused).
+        let probe = crate::tablereuse::on().then(|| {
+            crate::tablereuse::start(
+                table,
+                crate::tablefill::described_layout(described),
+                list.id(),
+                crate::tablereuse::Now {
+                    seq: crate::descriptor::stage::seq(),
+                    ended: crate::descriptor::ended_count(),
+                    writes: match described {
+                        Described::Persistent(i) => crate::tablefill::writes(i),
+                        _ => 0,
+                    },
+                    counts: [now.moved, now.buffers, now.textures, now.objects],
+                },
+            )
+        });
+        let out = self.stand_inner(list, host, heap, heap_key, staged_here, (table, records, first, described), now, reads, built);
+        crate::tablereuse::finish(probe, &built.records, (built.chunk, built.offset), out.is_some());
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stand_inner(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: bool,
+        (table, records, first, described): (u64, u64, u32, Described),
+        now: Counts,
+        reads: Reads<'_>,
+        built: &mut Built,
+    ) -> Option<()> {
         let _dt = crate::drawtime::start(crate::drawtime::Section::Stand);
         use crate::tablefill::{self, N};
         let writes = match described {
@@ -7830,6 +7866,13 @@ impl State {
         let view = match record {
             Some(r) if staged_here => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
+                    // `LARP_TABLE_REUSE=report`: the memory range this entry's
+                    // resolved copy reads, for the memo of the table's build.
+                    if crate::tablereuse::on()
+                        && let Some((_, _, range)) = taken.answer()
+                    {
+                        crate::tablereuse::watch(range.0, range.1);
+                    }
                     // `LARP_BINDLESS_VIEWS` (report mode): what a bind that
                     // passed this record's permanent index would find. The
                     // bind reads nothing of it, so a run with the switch on

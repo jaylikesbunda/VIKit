@@ -160,6 +160,8 @@ mod stall;
 pub mod stallstacks;
 pub mod streamed;
 pub mod tablefill;
+/// `LARP_TABLE_REUSE=report`: table builds and binds against a memo of their last build (off when unset).
+mod tablereuse;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
