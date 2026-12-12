@@ -21,6 +21,13 @@
 //! line of the 5 s report carries the counts, the memo's size and the part of
 //! a call the memo itself costs (one call in [`SAMPLE`] timed).
 //!
+//! A first sight at a new address is also matched by content: the memo's
+//! entries are indexed by (layout, hash of the records), so a table the title
+//! wrote into a new place of a per-frame ring is counted as a content match,
+//! and how many of those name unchanged resources is counted too. Repeats of
+//! one address are counted by the gap in frames between them (the ring's
+//! size).
+//!
 //! The memo is thread-local (no lock on the recording path). A would-be
 //! reuse whose last build was in another host list is counted too: its list
 //! lives in that list's scratch memory, which is recycled when the list ends,
@@ -122,11 +129,32 @@ static PERSISTENT: AtomicU64 = AtomicU64::new(0);
 /// another host list: its list is in that list's scratch memory, recycled
 /// when the list ends, so it cannot be bound here without long-lived slots.
 static OTHER_LIST: AtomicU64 = AtomicU64::new(0);
+/// First sights at a new address whose layout and records hash match a memo
+/// entry, and how those classify against it (whether the resources it names
+/// are unchanged).
+static CONTENT: AtomicU64 = AtomicU64::new(0);
+static CONTENT_WHY: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
+/// Repeats of one title address by the gap in frames, in [`GAP_NAMES`].
+static GAP: [AtomicU64; GAP_NAMES.len()] = [const { AtomicU64::new(0) }; GAP_NAMES.len()];
+const GAP_NAMES: [&str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9-16", "17-32", "33-64", "65-128", ">128"];
 /// Entries the thread memos hold now, and the most they have held.
 static MEMO: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The bucket of [`GAP`] a repeat after `frames` frames falls in.
+fn gap_bucket(frames: u64) -> usize {
+    match frames {
+        0 | 1 => 0,
+        2..=8 => frames as usize - 1,
+        9..=16 => 8,
+        17..=32 => 9,
+        33..=64 => 10,
+        65..=128 => 11,
+        _ => 12,
+    }
+}
 
 /// What a memo entry is compared against at the next build or bind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,16 +183,24 @@ pub(crate) struct Entry {
     /// A hash of the 32-byte records the walk read, in entry order.
     records: u64,
     counts: [u64; 4],
+    /// The frame it was last met in (0: never), for the repeat gaps.
+    last: u64,
+    /// Whether `entries` and `watches` are worked out (they are on the
+    /// second sight, so a table met once costs none of that).
+    filled: bool,
     /// The view table entries its records name, sorted.
     entries: Vec<u32>,
     /// The title memory ranges its entries read, sorted and joined.
     watches: Vec<(u64, u64)>,
 }
 
-/// The per-thread memo and its eviction order.
+/// The per-thread memo, its eviction order and its content index.
 #[derive(Default)]
 pub(crate) struct Memo {
     map: crate::host::FastMap<u64, Entry>,
+    /// (layout, records hash) of a filled entry to its address: a first sight
+    /// at a new address finds the same table's earlier place.
+    content: crate::host::FastMap<(u64, u64), u64>,
     order: VecDeque<u64>,
     cap: usize,
 }
@@ -177,22 +213,74 @@ impl Drop for Memo {
 
 impl Memo {
     fn new(cap: usize) -> Self {
-        Memo { map: crate::host::FastMap::default(), order: VecDeque::new(), cap }
+        Memo { map: crate::host::FastMap::default(), content: crate::host::FastMap::default(), order: VecDeque::new(), cap }
     }
 
-    /// Keeps `entry` for `table`, evicting the oldest past the cap.
-    fn record(&mut self, table: u64, entry: Entry) {
-        if self.map.insert(table, entry).is_none() {
-            self.order.push_back(table);
-            let n = MEMO.fetch_add(1, Relaxed) + 1;
-            PEAK.fetch_max(n, Relaxed);
+    /// The filled entry with this layout and records hash, if one stands.
+    fn content_at(&self, layout: u64, records: u64) -> Option<&Entry> {
+        let address = *self.content.get(&(layout, records))?;
+        let entry = self.map.get(&address)?;
+        (entry.layout == layout && entry.records == records).then_some(entry)
+    }
+
+    /// Notes a sighting of `table` under `layout` and the records hash, with
+    /// its change-log positions `now`, its host list and table, in `frame`.
+    /// An entry already there is updated in place (no allocation); the oldest
+    /// is evicted past the cap.
+    fn note(&mut self, table: u64, layout: u64, records: u64, now: Now, list: u64, host: (usize, u64), frame: u64) {
+        let old = self.map.get(&table).map(|e| (e.layout, e.records, e.filled, e.last));
+        if let Some((was_layout, was_records, _, was_last)) = old {
+            if was_last != 0 && frame > was_last {
+                GAP[gap_bucket(frame - was_last)].fetch_add(1, Relaxed);
+            }
+            if (was_layout, was_records) != (layout, records)
+                && self.content.get(&(was_layout, was_records)) == Some(&table)
+            {
+                self.content.remove(&(was_layout, was_records));
+            }
+            let filled = self.map[&table].filled;
+            if filled {
+                self.content.insert((layout, records), table);
+            }
+            let e = self.map.get_mut(&table).unwrap();
+            e.layout = layout;
+            e.list = list;
+            e.host = host;
+            e.seq = now.seq;
+            e.ended = now.ended;
+            e.writes = now.writes;
+            e.records = records;
+            e.counts = now.counts;
+            e.last = frame.max(was_last);
+            return;
         }
+        self.order.push_back(table);
+        let n = MEMO.fetch_add(1, Relaxed) + 1;
+        PEAK.fetch_max(n, Relaxed);
+        self.map.insert(
+            table,
+            Entry {
+                layout,
+                list,
+                host,
+                seq: now.seq,
+                ended: now.ended,
+                writes: now.writes,
+                records,
+                counts: now.counts,
+                last: frame,
+                filled: false,
+                entries: Vec::new(),
+                watches: Vec::new(),
+            },
+        );
         while self.map.len() > self.cap {
             let Some(old) = self.order.pop_front() else { break };
-            // (A key reinserted after its eviction is not in `order` twice:
-            // the eviction removed its one place.)
-            if self.map.remove(&old).is_some() {
+            if let Some(gone) = self.map.remove(&old) {
                 MEMO.fetch_sub(1, Relaxed);
+                if self.content.get(&(gone.layout, gone.records)) == Some(&old) {
+                    self.content.remove(&(gone.layout, gone.records));
+                }
             }
         }
     }
@@ -218,10 +306,10 @@ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// Why `entry` (the memo of this table, none if first sight) could not be
-/// reused now: the layout, host list and records it was built with against
-/// what stands now, and the change and release logs since its positions
-/// (`None`: overflowed), against the entries and memory ranges it covers.
-/// The pure part, driven by the tests.
+/// reused now: the layout, records and writes it was built with against what
+/// stands now, and the change and release logs since its positions (`None`:
+/// overflowed), against the entries and memory ranges it covers. The pure
+/// part, driven by the tests.
 fn classify(
     entry: Option<&Entry>,
     layout: u64,
@@ -251,22 +339,18 @@ fn classify(
     Reason::Reuse
 }
 
-/// A hash of the records read, in entry order (FNV-1a; the inside of the memo
-/// only, a difference is a changed table).
-fn records_hash(records: &[Option<[u64; 4]>]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+/// A hash of the records read, in entry order (a word mix, not SipHash: it
+/// is the memo's own key, and a difference is a changed table).
+pub(crate) fn records_hash(records: &[Option<[u64; 4]>]) -> u64 {
+    let mut h = records.len() as u64;
     let mut word = |x: u64| {
-        for b in x.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
     };
-    word(records.len() as u64);
     for r in records {
         match r {
             None => word(0),
             Some(raw) => {
-                word(1);
                 for &w in raw {
                     word(w);
                 }
@@ -319,7 +403,7 @@ thread_local! {
 }
 
 /// One build or bind of a table, from its start to its end: what the memo is
-/// compared against and, if it is timed, when it began.
+/// compared against and, if it is timed, whether it is.
 pub(crate) struct Probe {
     table: u64,
     layout: u64,
@@ -330,8 +414,7 @@ pub(crate) struct Probe {
 }
 
 /// Starts a probe of the table at `table`, `layout` describing it, bound in
-/// the host list `list`, under the counts `now` (the walk's `Counts`, as its
-/// four numbers) and the persistent table's device `writes`.
+/// the host list `list`, under `now`.
 pub(crate) fn start(table: u64, layout: u64, list: u64, now: Now) -> Probe {
     if !on() {
         return Probe { table, layout, list, now, at: None, active: false };
@@ -360,64 +443,84 @@ pub(crate) fn watch(start: u64, end: u64) {
 /// Ends the probe of a build that produced `records` (the 32-byte records it
 /// walked) and the host table at `host` (`(chunk, offset)`), `ok` false if
 /// the build failed. Counts the outcome and keeps the memo for the next.
-pub(crate) fn finish(probe: Option<Probe>, records: &[Option<[u64; 4]>], host: (usize, u64), ok: bool) {
+pub(crate) fn finish(
+    probe: Option<Probe>,
+    records: &[Option<[u64; 4]>],
+    records_sig: Option<u64>,
+    host: (usize, u64),
+    ok: bool,
+) {
     let Some(probe) = probe else { return };
     if !probe.active {
         return;
     }
     let mut watches: Vec<(u64, u64)> = WATCHES.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    let full = WATCHES_FULL.with(|f| f.replace(false));
     if !ok {
         return;
     }
-    if WATCHES_FULL.with(|f| f.replace(false)) {
+    let t0 = probe.at.map(|_| tsc());
+    if full {
         // More ranges read than kept: any change may meet one of them.
         watches.push((0, u64::MAX));
     }
-    let records_h = records_hash(records);
-    let entries = entries_of(records);
-    let watches = watches_of(records, watches);
-    let positions = MEMOS.with(|m| m.borrow().map.get(&probe.table).map(|e| (e.seq, e.ended, e.list)));
-    let changes = positions.and_then(|(seq, _, _)| stage::changes_in(seq, probe.now.seq));
-    let ended = positions.and_then(|(_, ended, _)| crate::descriptor::ended_in(ended, probe.now.ended));
-    let reason = MEMOS.with(|m| {
-        classify(
-            m.borrow().map.get(&probe.table),
-            probe.layout,
-            records_h,
-            probe.now.writes,
-            probe.now.counts,
-            changes.as_deref(),
-            ended.as_deref(),
-        )
+    let records_h = records_sig.unwrap_or_else(|| records_hash(records));
+    let content = MEMOS.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        // A first sight at a new address: the same content may stand at an
+        // earlier one (the title's per-frame ring).
+        let content = if memo.map.contains_key(&probe.table) {
+            None
+        } else {
+            memo.content_at(probe.layout, records_h).map(|e| {
+                let changes = stage::changes_in(e.seq, probe.now.seq);
+                let ended = crate::descriptor::ended_in(e.ended, probe.now.ended);
+                classify(Some(e), e.layout, records_h, probe.now.writes, probe.now.counts, changes.as_deref(), ended.as_deref())
+            })
+        };
+        // The vectors are worked out on the second sight, or when the layout
+        // or the records changed, and kept otherwise.
+        let needs = memo
+            .map
+            .get(&probe.table)
+            .is_some_and(|e| !e.filled || e.layout != probe.layout || e.records != records_h);
+        if needs {
+            let entries = entries_of(records);
+            let watched = watches_of(records, std::mem::take(&mut watches));
+            if let Some(e) = memo.map.get_mut(&probe.table) {
+                e.entries.clear();
+                e.entries.extend_from_slice(&entries);
+                e.watches.clear();
+                e.watches.extend(watched);
+                e.filled = true;
+            }
+        }
+        let reason = match memo.map.get(&probe.table) {
+            None => Reason::First,
+            Some(e) => {
+                let changes = stage::changes_in(e.seq, probe.now.seq);
+                let ended = crate::descriptor::ended_in(e.ended, probe.now.ended);
+                classify(Some(e), probe.layout, records_h, probe.now.writes, probe.now.counts, changes.as_deref(), ended.as_deref())
+            }
+        };
+        SEEN.fetch_add(1, Relaxed);
+        REASON[reason as usize].fetch_add(1, Relaxed);
+        if probe.layout >> 63 != 0 {
+            PERSISTENT.fetch_add(1, Relaxed);
+        } else if reason == Reason::Reuse && memo.map.get(&probe.table).is_some_and(|e| e.list != probe.list) {
+            OTHER_LIST.fetch_add(1, Relaxed);
+        }
+        memo.note(probe.table, probe.layout, records_h, probe.now, probe.list, host, crate::frame::current());
+        content
     });
-    SEEN.fetch_add(1, Relaxed);
-    REASON[reason as usize].fetch_add(1, Relaxed);
-    if probe.layout >> 63 != 0 {
-        PERSISTENT.fetch_add(1, Relaxed);
-    } else if reason == Reason::Reuse && positions.is_some_and(|(_, _, list)| list != probe.list) {
-        OTHER_LIST.fetch_add(1, Relaxed);
+    if let Some(outcome) = content {
+        CONTENT.fetch_add(1, Relaxed);
+        CONTENT_WHY[outcome as usize].fetch_add(1, Relaxed);
     }
-    if let Some(at) = probe.at {
-        TICKS.fetch_add(tsc().wrapping_sub(at), Relaxed);
+    if let Some(t0) = t0 {
+        TICKS.fetch_add(tsc().wrapping_sub(t0), Relaxed);
         CALLS.fetch_add(1, Relaxed);
     }
-    MEMOS.with(|m| {
-        m.borrow_mut().record(
-            probe.table,
-            Entry {
-                layout: probe.layout,
-                list: probe.list,
-                host,
-                seq: probe.now.seq,
-                ended: probe.now.ended,
-                writes: probe.now.writes,
-                records: records_h,
-                counts: probe.now.counts,
-                entries,
-                watches,
-            },
-        )
-    });
 }
 
 /// The `table reuse:` line of the 5 s report, and a new window. Nothing is
@@ -438,8 +541,20 @@ pub(crate) fn report(frames: f64) {
     let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
     let seen = per_frame(&SEEN);
     let why = |r: Reason| REASON[r as usize].swap(0, Relaxed) as f64 / frames;
+    let content = |r: Reason| CONTENT_WHY[r as usize].swap(0, Relaxed) as f64 / frames;
     let reuse = why(Reason::Reuse);
     let share = if seen > 0.0 { reuse / seen * 100.0 } else { 0.0 };
+    let matches = per_frame(&CONTENT);
+    let match_share = if matches > 0.0 { content(Reason::Reuse) / matches * 100.0 } else { 0.0 };
+    let gaps = GAP
+        .iter()
+        .zip(GAP_NAMES)
+        .filter_map(|(n, name)| {
+            let n = n.swap(0, Relaxed) as f64 / frames;
+            (n > 0.0).then(|| format!("{name}: {n:.0}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let us = TICKS.swap(0, Relaxed) as f64 * 1e6 / hz / frames;
     let calls = CALLS.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
@@ -447,7 +562,10 @@ pub(crate) fn report(frames: f64) {
          binds; {reuse:.0} would reuse ({share:.1}%), {other:.0} of them in another host list (per-list slots: not \
          reusable there without long-lived ones); changed: {written:.0} the table was written, {released:.0} a \
          resource was released, {memory:.0} a host copy changed, {overflow:.0} a change log overflowed, {layout:.0} \
-         another layout, {first:.0} first sight, {count:.0} a count moved (the list is taken again); {persistent:.0} of \
+         another layout, {first:.0} first sight, {count:.0} a count moved (the list is taken again); content matches \
+         at a new address: {matches:.0}, {unchanged:.0} with their resources unchanged ({match_share:.1}%), \
+         {only_count:.0} with only a count moved, {c_released:.0} released, {c_memory:.0} memory changed, \
+         {c_overflow:.0} overflowed, {c_written:.0} written; repeats by frame gap: {gaps}; {persistent:.0} of \
          persistent tables; memo {memo} entries (peak {peak}), {us:.2} us a call ({calls:.0} calls timed, one in \
          {SAMPLE})",
         written = why(Reason::Written),
@@ -458,12 +576,17 @@ pub(crate) fn report(frames: f64) {
         first = why(Reason::First),
         other = per_frame(&OTHER_LIST),
         count = why(Reason::CountMoved),
+        unchanged = content(Reason::Reuse),
+        only_count = content(Reason::CountMoved),
+        c_released = content(Reason::Released),
+        c_memory = content(Reason::Memory),
+        c_overflow = content(Reason::Overflow),
+        c_written = content(Reason::Written),
         persistent = per_frame(&PERSISTENT),
         memo = MEMO.load(Relaxed),
         peak = PEAK.load(Relaxed),
     );
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -488,6 +611,8 @@ mod tests {
             writes: 0,
             records,
             counts,
+            last: 0,
+            filled: true,
             entries: entries.to_vec(),
             watches: watches.to_vec(),
         }
@@ -550,16 +675,47 @@ mod tests {
     #[test]
     fn the_memo_keeps_the_newest_and_bounds_itself() {
         let mut memo = Memo::new(2);
+        let now = Now { seq: 0, ended: 0, writes: 0, counts: [0; 4] };
         for table in 0..3u64 {
-            memo.record(table, entry(1, 1, table, 0, 0, [0; 4], &[], &[]));
+            memo.note(table, 1, table, now, 1, (1, 0), 0);
         }
         assert_eq!(memo.map.len(), 2);
         assert!(!memo.map.contains_key(&0));
         assert!(memo.map.contains_key(&1) && memo.map.contains_key(&2));
-        // A key recorded again takes no second place in the order.
-        memo.record(2, entry(1, 1, 9, 0, 0, [0; 4], &[], &[]));
+        // A key noted again takes no second place in the order.
+        memo.note(2, 1, 9, now, 1, (1, 0), 0);
         assert_eq!(memo.order.len(), 2);
         assert_eq!(memo.map[&2].records, 9);
+    }
+
+    #[test]
+    fn the_content_index_finds_a_filled_entry_and_drops_a_stale_key() {
+        let mut memo = Memo::new(4);
+        let now = Now { seq: 0, ended: 0, writes: 0, counts: [0; 4] };
+        memo.note(10, 7, 0xabc, now, 1, (1, 0), 0);
+        // Not filled: no content key yet.
+        assert!(memo.content_at(7, 0xabc).is_none());
+        memo.content.insert((7, 0xabc), 10);
+        memo.map.get_mut(&10).unwrap().filled = true;
+        assert!(memo.content_at(7, 0xabc).is_some());
+        // Another layout is another key.
+        assert!(memo.content_at(8, 0xabc).is_none());
+        // A new records hash at the same address drops the old key.
+        memo.note(10, 7, 0xdef, now, 1, (1, 0), 0);
+        assert!(memo.content_at(7, 0xabc).is_none());
+        assert!(memo.content_at(7, 0xdef).is_some());
+    }
+
+    #[test]
+    fn a_repeat_gap_is_bucketed_by_frames() {
+        assert_eq!(gap_bucket(1), 0);
+        assert_eq!(gap_bucket(8), 7);
+        assert_eq!(gap_bucket(9), 8);
+        assert_eq!(gap_bucket(16), 8);
+        assert_eq!(gap_bucket(17), 9);
+        assert_eq!(gap_bucket(64), 10);
+        assert_eq!(gap_bucket(100), 11);
+        assert_eq!(gap_bucket(1_000), 12);
     }
 
     #[test]

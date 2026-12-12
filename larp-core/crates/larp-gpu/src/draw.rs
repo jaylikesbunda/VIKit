@@ -1774,6 +1774,8 @@ struct Built {
     prior: bool,
     layout: u64,
     records: Vec<Option<[u64; 4]>>,
+    /// `crate::tablereuse`'s hash of `records`, kept until a record changes.
+    records_sig: Option<u64>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -6871,7 +6873,8 @@ impl State {
             )
         });
         let out = self.stand_inner(list, host, heap, heap_key, staged_here, (table, records, first, described), now, reads, built);
-        crate::tablereuse::finish(probe, &built.records, (built.chunk, built.offset), out.is_some());
+        let sig = probe.is_some().then(|| built.records_sig());
+        crate::tablereuse::finish(probe, &built.records, sig, (built.chunk, built.offset), out.is_some());
         out
     }
 
@@ -6948,6 +6951,7 @@ impl State {
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
+                built.records_sig = None;
                 built.tex_bloom = 0;
             }
             let tw_now = list.texture_writes();
@@ -7272,6 +7276,7 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
+                built.records_sig = None;
                 built.entries[i] = walked(e, &entry);
             }
             built.tex_writes = tw_now;
@@ -8959,6 +8964,17 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// `crate::tablereuse`'s hash of `records`, worked out once and kept
+    /// until a record changes.
+    fn records_sig(&mut self) -> u64 {
+        if let Some(sig) = self.records_sig {
+            return sig;
+        }
+        let sig = crate::tablereuse::records_hash(&self.records);
+        self.records_sig = Some(sig);
+        sig
+    }
+
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
@@ -9864,6 +9880,7 @@ pub(crate) mod bench_walk {
             };
             b.words[k] = word;
             b.records[i] = Some(raw);
+            b.records_sig = None;
             *sink = sink.wrapping_add(u64::from(word));
             i += 1;
         }
