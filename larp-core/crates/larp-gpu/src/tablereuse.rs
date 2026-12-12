@@ -187,6 +187,13 @@ static BIND_ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static VERIFY_TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 const VERIFY_NAMES: [&str; 5] = ["word", "owed", "kind", "only in the memo", "only now"];
 static VERIFY_WHY: [AtomicU64; VERIFY_NAMES.len()] = [const { AtomicU64::new(0) }; VERIFY_NAMES.len()];
+/// The word mismatches by the kind now there, and the kind mismatches by the
+/// memo's kind and the now kind.
+static VERIFY_WORD_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static VERIFY_KIND: [[AtomicU64; KINDS]; 2] = [
+    [const { AtomicU64::new(0) }; KINDS],
+    [const { AtomicU64::new(0) }; KINDS],
+];
 
 /// Repeats of one title address by the gap in frames, in [`GAP_NAMES`].
 static GAP: [AtomicU64; GAP_NAMES.len()] = [const { AtomicU64::new(0) }; GAP_NAMES.len()];
@@ -507,43 +514,84 @@ fn verify_sampled() -> bool {
     })
 }
 
-/// Compares the memo's slots with the walk's for verify mode: the mismatches
-/// by [`VERIFY_NAMES`], and whether the two agree.
-fn verify_slots(old: &[u64], new: &[u64]) -> ([u64; VERIFY_NAMES.len()], bool) {
-    let mut why = [0u64; VERIFY_NAMES.len()];
+/// What verify found of one memo and one walk.
+#[derive(Default)]
+struct Verified {
+    /// Mismatches by [`VERIFY_NAMES`].
+    why: [u64; VERIFY_NAMES.len()],
+    /// The word mismatches by the kind now there.
+    word_kind: [u64; KINDS],
+    /// The kind mismatches by the memo's kind and by the now kind.
+    kind_old: [u64; KINDS],
+    kind_new: [u64; KINDS],
+    /// Up to eight mismatches: the slot, the memo and now packed entries and
+    /// which of [`VERIFY_NAMES`] it was.
+    samples: Vec<(u32, u64, u64, usize)>,
+}
+
+/// Compares the memo's slots with the walk's for verify mode, and whether
+/// the two agree.
+fn verify_slots(old: &[u64], new: &[u64]) -> (Verified, bool) {
+    let mut v = Verified::default();
     let (mut i, mut j) = (0, 0);
+    let mut note = |slot: u32, o: u64, n: u64, why: usize| {
+        if v.samples.len() < 8 {
+            v.samples.push((slot, o, n, why));
+        }
+    };
     while i < old.len() || j < new.len() {
         let (o, n) = (old.get(i).copied(), new.get(j).copied());
         let (ko, kn) = (o.map_or(u64::MAX, |x| x >> 48), n.map_or(u64::MAX, |x| x >> 48));
         match (o, n) {
             (Some(o), Some(n)) if ko == kn => {
-                if slot_kind(o) != slot_kind(n) {
-                    why[2] += 1;
+                let (sk, sn) = (slot_kind(o), slot_kind(n));
+                if sk != sn {
+                    v.why[2] += 1;
+                    v.kind_old[sk] += 1;
+                    v.kind_new[sn] += 1;
+                    note(ko as u32, o, n, 2);
                 } else if slot_word(o) != slot_word(n) {
-                    why[0] += 1;
+                    v.why[0] += 1;
+                    v.word_kind[sn] += 1;
+                    note(ko as u32, o, n, 0);
                 } else if slot_owed(o) != slot_owed(n) {
-                    why[1] += 1;
+                    v.why[1] += 1;
                 }
                 i += 1;
                 j += 1;
             }
             (Some(_), _) if ko < kn => {
-                why[3] += 1;
+                v.why[3] += 1;
                 i += 1;
             }
             (_, Some(_)) => {
-                why[4] += 1;
+                v.why[4] += 1;
                 j += 1;
             }
             (Some(_), None) => {
-                why[3] += 1;
+                v.why[3] += 1;
                 i += 1;
             }
             (None, None) => break,
         }
     }
-    (why, why.iter().all(|&n| n == 0))
+    let same = v.why.iter().all(|&n| n == 0);
+    (v, same)
 }
+
+/// What a host word encodes, for a verify sample.
+fn word_text(word: u32) -> String {
+    let constants = larp_shader::emit::CONSTANTS_IN_HEAP;
+    let bytes = larp_shader::emit::BYTES_IN_HEAP;
+    if word & constants != 0 {
+        format!("{word:#010x} (in-place constants, unit {})", u64::from(word & !constants))
+    } else if word & bytes != 0 {
+        format!("{word:#010x} (fed-heap bytes, unit {})", u64::from(word & !bytes))
+    } else {
+        format!("{word:#010x} (heap slot)")
+    }
+}
+const KIND_NAMES: [&str; KINDS] = ["texture/sampler", "buffer window", "constant address", "other"];
 
 /// What an entry-level compare of two tables of one layout found.
 #[derive(Default, Clone, Copy)]
@@ -759,13 +807,31 @@ pub(crate) fn finish(
             && verify_sampled()
             && let Some(e) = memo.map.get(&probe.table).filter(|e| e.filled)
         {
-            let (why, same) = verify_slots(&e.slots, slots);
+            let (v, same) = verify_slots(&e.slots, slots);
             VERIFY_TABLES[0].fetch_add(1, Relaxed);
             if same {
                 VERIFY_TABLES[1].fetch_add(1, Relaxed);
             }
-            for (n, d) in VERIFY_WHY.iter().zip(why) {
+            for (n, d) in VERIFY_WHY.iter().zip(v.why) {
                 n.fetch_add(d, Relaxed);
+            }
+            for k in 0..KINDS {
+                VERIFY_WORD_KIND[k].fetch_add(v.word_kind[k], Relaxed);
+                VERIFY_KIND[0][k].fetch_add(v.kind_old[k], Relaxed);
+                VERIFY_KIND[1][k].fetch_add(v.kind_new[k], Relaxed);
+            }
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            for (slot, old, now, why) in v.samples {
+                if SAID.fetch_add(1, Relaxed) < 20 {
+                    tracing::info!(
+                        slot,
+                        memo = %word_text(slot_word(old)),
+                        now = %word_text(slot_word(now)),
+                        kind = KIND_NAMES[slot_kind(now)],
+                        what = VERIFY_NAMES[why],
+                        "table reuse verify sample (the first 20)"
+                    );
+                }
             }
         }
         SEEN.fetch_add(1, Relaxed);
@@ -894,10 +960,29 @@ pub(crate) fn report(seconds: f64) {
                 (n > 0.0).then(|| format!("{name} {n:.0}"))
             })
             .collect();
+        let word_kind = VERIFY_WORD_KIND
+            .iter()
+            .zip(KIND_NAMES)
+            .filter_map(|(n, name)| {
+                let n = per_frame(n);
+                (n > 0.0).then(|| format!("{name} {n:.0}"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let kind = (0..KINDS)
+            .filter_map(|k| {
+                let (o, n) = (per_frame(&VERIFY_KIND[0][k]), per_frame(&VERIFY_KIND[1][k]));
+                (o + n > 0.0).then(|| format!("{} {} -> {} {}", KIND_NAMES[k], o, KIND_NAMES[k], n))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         tracing::info!(
             "table reuse verify (LARP_TABLE_REUSE) per second (wall clock): {checked:.0} binds the memo would reuse \
-             checked, one in {VERIFY_SAMPLE}; {matched:.0} matched; mismatched: {}",
-            if why.is_empty() { "none".to_owned() } else { why.join(", ") }
+             checked, one in {VERIFY_SAMPLE}; {matched:.0} matched; mismatched: {}; word mismatches by kind: {}; kind \
+             mismatches (memo -> now): {}",
+            if why.is_empty() { "none".to_owned() } else { why.join(", ") },
+            if word_kind.is_empty() { "none".to_owned() } else { word_kind },
+            if kind.is_empty() { "none".to_owned() } else { kind }
         );
     }
 }
@@ -1045,13 +1130,18 @@ mod tests {
     fn verify_names_what_the_memo_and_the_walk_disagree_on() {
         let old = [pack_slot(1, TEXTURE, false, 10), pack_slot(2, BUFFER, false, 20), pack_slot(3, TEXTURE, false, 30)];
         let new = [pack_slot(1, TEXTURE, false, 10), pack_slot(2, BUFFER, true, 20), pack_slot(4, TEXTURE, false, 40)];
-        let (why, same) = verify_slots(&old, &new);
+        let (v, same) = verify_slots(&old, &new);
         assert!(!same);
-        assert_eq!(why, [0, 1, 0, 1, 1]);
+        assert_eq!(v.why, [0, 1, 0, 1, 1]);
+        assert_eq!(v.word_kind, [0; KINDS]);
         // The same slots agree.
-        let (why, same) = verify_slots(&old, &old);
+        let (v, same) = verify_slots(&old, &old);
         assert!(same);
-        assert_eq!(why, [0; 5]);
+        assert_eq!(v.why, [0; 5]);
+        // A differing word is counted by the kind now there.
+        let (v, _) = verify_slots(&[pack_slot(1, TEXTURE, false, 10)], &[pack_slot(1, TEXTURE, false, 11)]);
+        assert_eq!(v.word_kind[TEXTURE as usize], 1);
+        assert_eq!(v.samples.len(), 1);
     }
 
     #[test]
