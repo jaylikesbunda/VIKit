@@ -72,18 +72,23 @@ fn tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Whether this call is one the sampler times (a per-thread count: no
-/// shared atomic on the recording path).
+/// Whether this call is one the sampler times (a per-thread count per
+/// section: no shared atomic on the recording path). Each section has its own
+/// counter because sections nest: a shared one would make a `bind` sample
+/// also advance `entry`, `stand` and the rest, so their call counts and
+/// per-frame totals would depend on how often their parent was sampled.
 #[inline]
-fn sampled() -> bool {
+fn sampled(section: Section) -> bool {
     use std::cell::Cell;
     thread_local! {
-        static N: Cell<u64> = const { Cell::new(0) };
+        static N: Cell<[u64; SECTIONS]> = const { Cell::new([0; SECTIONS]) };
     }
     N.with(|n| {
-        let next = n.get() + 1;
-        n.set(next);
-        next % SAMPLE == 0
+        let mut counts = n.get();
+        let i = section as usize;
+        counts[i] = counts[i].wrapping_add(1);
+        n.set(counts);
+        counts[i] % SAMPLE == 0
     })
 }
 
@@ -107,7 +112,7 @@ impl Drop for Timed {
 /// Starts timing `section` if this call is a sample.
 #[inline]
 pub(crate) fn start(section: Section) -> Timed {
-    if !on() || !sampled() {
+    if !on() || !sampled(section) {
         return Timed(None);
     }
     Timed(Some((section, tsc())))
@@ -173,10 +178,28 @@ mod tests {
     fn one_call_in_sixty_four_is_sampled() {
         // The sampler counts on the calling thread, so a run of SAMPLE calls
         // holds exactly one sample wherever the count starts.
-        let hits = (0..SAMPLE).filter(|_| sampled()).count();
+        let hits = (0..SAMPLE).filter(|_| sampled(Section::Bind)).count();
         assert_eq!(hits, 1);
         // ... and SAMPLE * SAMPLE of them, SAMPLE samples.
-        let hits = (0..SAMPLE * SAMPLE).filter(|_| sampled()).count();
+        let hits = (0..SAMPLE * SAMPLE).filter(|_| sampled(Section::Bind)).count();
         assert_eq!(hits as u64, SAMPLE);
+    }
+
+    #[test]
+    fn nested_sections_do_not_share_a_count() {
+        // A `bind` sample in the middle of 63 `entry` calls must not change
+        // how often `entry` is sampled: each section counts its own calls.
+        let mut entries = 0;
+        for _ in 0..SAMPLE {
+            let _ = sampled(Section::Bind);
+            if sampled(Section::Entry) {
+                entries += 1;
+            }
+        }
+        assert_eq!(entries, 1);
+        // And the parent's own count is unaffected by the children: the loop
+        // made SAMPLE bind calls, so the next SAMPLE of them hold one sample.
+        let hits = (0..SAMPLE).filter(|_| sampled(Section::Bind)).count();
+        assert_eq!(hits, 1);
     }
 }
