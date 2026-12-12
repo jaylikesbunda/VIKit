@@ -84,6 +84,16 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("RANGE_PATCH", "1"),
     ("ROWS_KEEP", "1"),
     ("JOIN_WAKE", "1"),
+    // v0.2.1 flight candidates, one line each: a loser is removed by
+    // deleting its line when the results are in.
+    ("ASYNC_SUBMIT", "1"),
+    ("TABLE_REUSE", "1"),
+    ("COMPUTE_QUEUE", "compute"),
+    ("BARRIER_MERGE", "1"),
+    ("RT_SCOPED_UAV", "1"),
+    ("GPU_DETILE", "1"),
+    ("ALIAS_DIRECT", "1"),
+    ("PIPE_AHEAD", "1"),
 ];
 
 /// Names whose parser takes `0` or `off` as off with a warning ("none of
