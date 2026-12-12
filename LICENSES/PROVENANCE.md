@@ -67,6 +67,10 @@ See `NOTICE` for the summary.
   `1903165`, `eae4837`, `11db1ac`, `d6fd4bf`, `7fbcda4`, `4fc21bd`,
   `235cae5`, `3782be1`, `d30dae3`, `e94d3ce`, `6e1c82a`, `365b248`,
   `0cf2a35`, `9adc437`, `101e63b` and `5cb4487`, GPL-3.0-or-later.
+- GPU compute BC texture detiling in `larp-core/crates/larp-gpu/src/detile_gpu.rs`
+  (with integration in `host.rs`, `lib.rs` and `mips.rs`): skuza-oss/vodka commit
+  `682ed12c`, itself described as ported from upstream larpcity/larp `#5479`,
+  GPL-3.0-or-later.
 
 ## Modification notice (GPL-3.0 section 5(a))
 
