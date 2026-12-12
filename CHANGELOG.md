@@ -5,6 +5,9 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 ## Unreleased
 
 ### Runtime
+- A destroyed descriptor heap's entries in the buffer-view pass cache and the memory copy-slot runs are dropped with it, so a heap made later at the same address no longer takes their stale slots and base (a possible out-of-range descriptor write in long sessions).
+- An in-place ray-tracing structure update is built without compaction and without a compacted-size query, which can hang NVIDIA's driver; the structure keeps the compactability of the build it updates.
+- The write-combined commit count subtracts saturating, so a commit the host refused no longer makes it wrap.
 - A pipeline created from its saved blob that takes as long as a compile (50 ms or more) now asks the host for its blob and replaces the entry if it differs; the pipeline-blob counts line, said at info level at the end of a run and of a prepare, counts slow loads and replaced entries.
 - The pipeline blobs' key index is tagged without the package version, so a release that changes no translation keeps it.
 - `LARP_DLSSG_SM86=<dir>` loads the pinned RTX 20/30 DLSS-G proxy by full path before NGX; one startup line records the mode, versions, loaded-file SHA-256s, NGX support and any fallback reason, and with the switch unset nothing is loaded.

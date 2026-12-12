@@ -321,6 +321,14 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Caches kept per host heap by its address: a heap made later at
+        // the same address would take its stale slots and base, and a
+        // descriptor could be written out of range.
+        if let Some(Some(host)) = self.host.get() {
+            let host = std::ptr::from_ref(host) as usize;
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 

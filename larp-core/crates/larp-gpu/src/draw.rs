@@ -4982,8 +4982,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -9711,5 +9710,18 @@ mod fast_stand_tests {
         b.before[1] = (Lasts::Counts as u32) << LASTS_SHIFT | 1;
         assert!(slow(&mut b, 1, &now, &mut 0, (true, false, false)));
         assert_ne!(b.entries[1] & OWED, 0);
+    }
+}
+
+/// Per host view heap (by its address): the [`Picks`] the buffer-view pass
+/// keeps from pass to pass.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::Mutex::new(None);
+
+/// Forgets what the buffer-view pass kept for the host heap at `at`, as the
+/// heap goes: a heap made later at the same address must not take its slots.
+pub(crate) fn forget_heap(at: usize) {
+    if let Some(kept) = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        kept.remove(&at);
     }
 }

@@ -549,6 +549,14 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Forgets the run of copy slots kept for the host heap at `at`, as the
+/// heap goes: a heap made later at the same address must not take its base.
+pub(crate) fn forget_heap(at: usize) {
+    if let Some(m) = memory().as_mut() {
+        m.heaps.remove(&at);
+    }
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name gets its copies (`addresses`: its root views;
 /// `constants`: its root constants, see the module), every numbered copy
