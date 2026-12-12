@@ -28,7 +28,8 @@ pub struct HardwareInfo {
     /// The first adapter's display driver version (`32.0.16.3505`).
     #[serde(default)]
     pub driver_version: Option<String>,
-    /// Windows hardware-accelerated GPU scheduling (`HwSchMode=2`).
+    /// Windows hardware-accelerated GPU scheduling, as the display driver
+    /// reports it (`HwSchMode` only when the driver does not answer).
     #[serde(default)]
     pub hags_enabled: bool,
     pub cpu_name: String,
@@ -492,13 +493,104 @@ fn detect_cpu() -> (String, u32, u32) {
 /// A missing value counts as off, since the backend refuses without it.
 #[cfg(windows)]
 fn hags_enabled() -> bool {
+    // The driver's own report first: Windows 11 turns HAGS on by default
+    // for supported GPUs without writing `HwSchMode`, so a missing value is
+    // not "off".
+    if let Some(enabled) = hags_from_driver() {
+        return enabled;
+    }
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
 
-    RegKey::predef(HKEY_LOCAL_MACHINE)
+    match RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers")
         .and_then(|key| key.get_value::<u32, _>("HwSchMode"))
-        .is_ok_and(|mode| mode == 2)
+    {
+        Ok(mode) => mode == 2,
+        // No value and no driver answer: the Windows default, which the
+        // launcher cannot read; do not block on it (the runtime falls back
+        // to FSR FG if the backend cannot start).
+        Err(_) => true,
+    }
+}
+
+/// Whether any adapter reports hardware-accelerated GPU scheduling on, from
+/// the kernel display interface (`KMTQAITYPE_WDDM_2_7_CAPS`). None when the
+/// query is unavailable or no adapter answers.
+#[cfg(windows)]
+fn hags_from_driver() -> Option<bool> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AdapterInfo {
+        adapter: u32,
+        luid_low: u32,
+        luid_high: i32,
+        sources: u32,
+        precise_present_regions: i32,
+    }
+    #[repr(C)]
+    struct EnumAdapters2 {
+        count: u32,
+        adapters: *mut AdapterInfo,
+    }
+    #[repr(C)]
+    struct QueryAdapterInfo {
+        adapter: u32,
+        kind: u32,
+        data: *mut core::ffi::c_void,
+        size: u32,
+    }
+    #[repr(C)]
+    struct CloseAdapter {
+        adapter: u32,
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn D3DKMTEnumAdapters2(args: *mut EnumAdapters2) -> i32;
+        fn D3DKMTQueryAdapterInfo(args: *mut QueryAdapterInfo) -> i32;
+        fn D3DKMTCloseAdapter(args: *const CloseAdapter) -> i32;
+    }
+    const KMTQAITYPE_WDDM_2_7_CAPS: u32 = 70;
+
+    let mut list = EnumAdapters2 { count: 0, adapters: std::ptr::null_mut() };
+    // SAFETY: a count query with no buffer.
+    if unsafe { D3DKMTEnumAdapters2(&mut list) } < 0 || list.count == 0 {
+        return None;
+    }
+    let mut adapters = vec![AdapterInfo::default(); list.count as usize];
+    list.adapters = adapters.as_mut_ptr();
+    // SAFETY: the buffer holds `count` records, as the first call asked.
+    if unsafe { D3DKMTEnumAdapters2(&mut list) } < 0 {
+        return None;
+    }
+    adapters.truncate(list.count as usize);
+    let mut answer = None;
+    for a in &adapters {
+        let mut caps = 0u32;
+        let mut query = QueryAdapterInfo {
+            adapter: a.adapter,
+            kind: KMTQAITYPE_WDDM_2_7_CAPS,
+            data: (&mut caps as *mut u32).cast(),
+            size: 4,
+        };
+        // SAFETY: `caps` is the 4-byte D3DKMT_WDDM_2_7_CAPS the query fills.
+        if unsafe { D3DKMTQueryAdapterInfo(&mut query) } >= 0 {
+            let (supported, enabled) = hags_bits(caps);
+            if supported {
+                answer = Some(answer.unwrap_or(false) || enabled);
+            }
+        }
+    }
+    for a in &adapters {
+        // SAFETY: each handle came from the enumeration and is closed once.
+        unsafe { D3DKMTCloseAdapter(&CloseAdapter { adapter: a.adapter }) };
+    }
+    answer
+}
+
+/// `D3DKMT_WDDM_2_7_CAPS`: bit 0 HwSchSupported, bit 1 HwSchEnabled.
+fn hags_bits(caps: u32) -> (bool, bool) {
+    (caps & 1 != 0, caps & 2 != 0)
 }
 
 #[cfg(not(windows))]
@@ -537,6 +629,21 @@ pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads this machine's adapters"]
+    fn hags_from_driver_on_this_machine() {
+        println!("hags from driver: {:?}, hags_enabled: {}", hags_from_driver(), hags_enabled());
+    }
+
+    #[test]
+    fn hags_bits_read_supported_and_enabled() {
+        assert_eq!(hags_bits(0), (false, false));
+        assert_eq!(hags_bits(1), (true, false));
+        assert_eq!(hags_bits(3), (true, true));
+        assert_eq!(hags_bits(0b111), (true, true));
+    }
+
     use super::*;
 
     #[test]
