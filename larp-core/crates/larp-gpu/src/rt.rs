@@ -114,10 +114,12 @@ pub(crate) mod buildq;
 /// `LARP_RT_STRUCT_CACHE` (rehydrated structures kept by their inputs).
 mod cache;
 
-/// The per-frame lines of [`buildq`] and [`cache`] (every build; each only with its switch).
+/// The per-frame lines of [`buildq`] and [`cache`] (every build; each only with its switch),
+/// and of the scoped ray-tracing barriers in their report mode.
 pub(crate) fn log_switches(frames: f64) {
     buildq::log(frames);
     cache::log(frames);
+    scoped_uav_log(frames);
 }
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -135,6 +137,70 @@ fn pool_bytes() -> u64 {
 /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
+
+// ---- `LARP_RT_SCOPED_UAV` ----
+
+const SCOPED_UAV_OFF: u8 = 0;
+const SCOPED_UAV_ON: u8 = 1;
+const SCOPED_UAV_REPORT: u8 = 2;
+
+/// The `LARP_RT_SCOPED_UAV` setting of a raw value: unset, empty, `0` and
+/// `off` are today's global barriers; `1` (or `on`) scopes them to the
+/// resources the ray-tracing work writes and reads; `report` (or `verify`)
+/// is the scoped mode with its barrier batches counted in the switches log.
+fn scoped_uav_setting(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "0" | "off") => SCOPED_UAV_OFF,
+        Some("1" | "on") => SCOPED_UAV_ON,
+        Some("report" | "verify") => SCOPED_UAV_REPORT,
+        Some(other) => {
+            tracing::warn!("LARP_RT_SCOPED_UAV={other} is not 1 or report; off");
+            SCOPED_UAV_OFF
+        }
+    }
+}
+
+/// The switch, read once.
+fn scoped_uav_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| scoped_uav_setting(std::env::var("LARP_RT_SCOPED_UAV").ok().as_deref()))
+}
+
+fn scoped_uav_on() -> bool {
+    scoped_uav_mode() != SCOPED_UAV_OFF
+}
+
+const SU_BATCHES: usize = 0;
+const SU_RESOURCES: usize = 1;
+const SU_GLOBALS: usize = 2;
+static SU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn scoped_uav_count(at: usize, n: u64) {
+    if scoped_uav_mode() == SCOPED_UAV_REPORT {
+        SU[at].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The report mode's line: scoped batches recorded, the buffer barriers in
+/// them, and the times no resource was known and the global barrier stayed.
+fn scoped_uav_log(frames: f64) {
+    if scoped_uav_mode() != SCOPED_UAV_REPORT {
+        return;
+    }
+    let n = SU.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let f = |i: usize| n[i] as f64 / frames.max(1.0);
+    tracing::info!(
+        "LARP_RT_SCOPED_UAV=report per frame: scoped barrier batches {:.2} ({:.2} buffer barriers, {:.2} a batch), global fallback batches {:.2}",
+        f(SU_BATCHES),
+        f(SU_RESOURCES),
+        if n[SU_BATCHES] > 0 {
+            n[SU_RESOURCES] as f64 / n[SU_BATCHES] as f64
+        } else {
+            0.0
+        },
+        f(SU_GLOBALS),
+    );
+}
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -2809,13 +2875,42 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.noted_barrier();
-        rt_barrier(
-            l,
-            RT_SYNC_BUILD | RT_SYNC_COMPUTE,
-            RT_SYNC_COPY | RT_SYNC_COMPUTE,
-            RT_ACCESS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
-            RT_ACCESS_READ | crate::barriers::ACCESS_UNORDERED_ACCESS,
-        );
+        let copy_positions = from_range.is_some() && range.is_some();
+        if scoped_uav_on() {
+            // Scoped to the source and destination structures, and to the positions
+            // pool when its copy dispatch runs; duplicates share one barrier.
+            let from_id = from_resource.as_raw() as usize;
+            let dest_id = resource.as_raw() as usize;
+            let pool_id = ready.copies._pool.as_raw() as usize;
+            let (ids, len) = pre_copy_uav_targets(from_id, dest_id, copy_positions.then_some(pool_id));
+            let mut targets = Vec::with_capacity(len);
+            for id in ids[..len].iter().copied() {
+                targets.push(if id == from_id {
+                    &from_resource
+                } else if id == dest_id {
+                    &resource
+                } else {
+                    &ready.copies._pool
+                });
+            }
+            scoped_rt_barrier(
+                l,
+                &targets,
+                &[from_id, dest_id],
+                RT_SYNC_BUILD | RT_SYNC_COMPUTE,
+                RT_SYNC_COPY | RT_SYNC_COMPUTE,
+                RT_ACCESS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                RT_ACCESS_READ | crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        } else {
+            rt_barrier(
+                l,
+                RT_SYNC_BUILD | RT_SYNC_COMPUTE,
+                RT_SYNC_COPY | RT_SYNC_COMPUTE,
+                RT_ACCESS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                RT_ACCESS_READ | crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        }
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -2838,13 +2933,32 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        rt_barrier(
-            l,
-            RT_SYNC_COPY | RT_SYNC_COMPUTE,
-            RT_SYNC_RAY | RT_SYNC_COMPUTE,
-            RT_ACCESS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
-            RT_ACCESS_READ | crate::barriers::ACCESS_UNORDERED_ACCESS,
-        );
+        if scoped_uav_on() {
+            // Only the copy's writes need the post-copy barrier: the destination
+            // structure, and the positions pool when its copy dispatch ran.
+            let targets = if copy_positions {
+                vec![&resource, &ready.copies._pool]
+            } else {
+                vec![&resource]
+            };
+            scoped_rt_barrier(
+                l,
+                &targets,
+                &[resource.as_raw() as usize],
+                RT_SYNC_COPY | RT_SYNC_COMPUTE,
+                RT_SYNC_RAY | RT_SYNC_COMPUTE,
+                RT_ACCESS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                RT_ACCESS_READ | crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        } else {
+            rt_barrier(
+                l,
+                RT_SYNC_COPY | RT_SYNC_COMPUTE,
+                RT_SYNC_RAY | RT_SYNC_COMPUTE,
+                RT_ACCESS_WRITE | crate::barriers::ACCESS_UNORDERED_ACCESS,
+                RT_ACCESS_READ | crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        }
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3681,7 +3795,7 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
                         .collect::<Vec<_>>(),
                 ));
                 buildq::moved(jobs.len() as u64);
-                record_jobs(ready, c, t, jobs, rehydrate, true);
+                record_jobs(ready, c, t, jobs, rehydrate, true, &copies);
                 if let Some(then) = then.take() {
                     then(t);
                 }
@@ -3701,7 +3815,7 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, l, jobs, rehydrate, false);
+        let passes = record_jobs(ready, l, l, jobs, rehydrate, false, &copies);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3857,14 +3971,16 @@ fn record_jobs(
     mut jobs: Vec<Job>,
     rehydrate: bool,
     compute: bool,
+    input_copies: &[(Arc<crate::shadow::Shadow>, u64, u64)],
 ) -> bool {
     if jobs.iter().any(|job| job.top) && jobs.iter().any(|job| !job.top) {
         let (bottoms, tops) = partition_builds(jobs, |job| job.top);
-        let bottom_passes = record_jobs(ready, l, t, bottoms, rehydrate, compute);
-        let top_passes = record_jobs(ready, l, t, tops, rehydrate, compute);
+        let bottom_passes = record_jobs(ready, l, t, bottoms, rehydrate, compute, input_copies);
+        let top_passes = record_jobs(ready, l, t, tops, rehydrate, compute, input_copies);
         return bottom_passes || top_passes;
     }
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+    let scoped_uav = scoped_uav_on();
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
         return false;
     };
@@ -4002,13 +4118,28 @@ fn record_jobs(
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
-        rt_barrier(
-            l,
-            RT_SYNC_COMPUTE | RT_SYNC_RAY,
-            RT_SYNC_COMPUTE,
-            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_SHADER_RESOURCE,
-            crate::barriers::ACCESS_UNORDERED_ACCESS,
-        );
+        if scoped_uav {
+            // Scoped to this dispatch's writes: the instance buffer, the pool
+            // range's array, and the counts.
+            let targets = scoped_resources([&out, &ready.copies._pool, &ready.counts]);
+            scoped_rt_barrier(
+                l,
+                &targets,
+                &[],
+                RT_SYNC_COMPUTE | RT_SYNC_RAY,
+                RT_SYNC_COMPUTE,
+                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_SHADER_RESOURCE,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        } else {
+            rt_barrier(
+                l,
+                RT_SYNC_COMPUTE | RT_SYNC_RAY,
+                RT_SYNC_COMPUTE,
+                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_SHADER_RESOURCE,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        }
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
@@ -4063,6 +4194,9 @@ fn record_jobs(
     }
     // The builds.
     let mut descs = Vec::new();
+    // The distinct destination resources of `descs`, for the scoped barriers
+    // around them (several builds may share one block resource).
+    let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
@@ -4214,6 +4348,9 @@ fn record_jobs(
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
+            if scoped_uav {
+                collect_barrier_resource(&mut build_resources, &resource);
+            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -4398,9 +4535,10 @@ fn record_jobs(
         .map_or(0, |s| unsafe { s.0.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    rt_barrier(
-        l,
+    // have been read by a dispatch before it. Scoped: the same ordering on the input copies,
+    // the structures' destinations, the scratch and post-build buffers, and the positions
+    // pool, rather than on every resource in the list.
+    let build_before = (
         (if compute {
             RT_SYNC_COMPUTE
         } else {
@@ -4412,6 +4550,24 @@ fn record_jobs(
             | crate::barriers::ACCESS_UNORDERED_ACCESS
             | RT_ACCESS_WRITE,
     );
+    if scoped_uav {
+        let targets = scoped_resources(
+            input_copies
+                .iter()
+                .map(|(copy, ..)| &copy.buffer)
+                .chain(build_resources.iter())
+                .chain(scratch.as_ref().map(|s| &s.0))
+                .chain(post.as_ref().map(|p| &p.resource))
+                .chain((!writes.is_empty()).then_some(&ready.copies._pool)),
+        );
+        let rtas: Vec<usize> = build_resources
+            .iter()
+            .map(|resource| resource.as_raw() as usize)
+            .collect();
+        scoped_rt_barrier(l, &targets, &rtas, build_before.0, build_before.1, build_before.2, build_before.3);
+    } else {
+        rt_barrier(l, build_before.0, build_before.1, build_before.2, build_before.3);
+    }
     if let Some(p) = &post {
         l.keep(&p.resource);
         l.hold(Box::new(p.clone()));
@@ -4470,7 +4626,32 @@ fn record_jobs(
         } else {
             0
         };
-    rt_barrier(l, sync_before, sync_after, access_before, access_after);
+    if scoped_uav {
+        // Scoped to everything the builds and accompanying passes write or
+        // read: their input copies and decoded buffers, instance-pass outputs,
+        // destinations, scratch, the positions pool and counts, and the
+        // post-build buffer.
+        let positions_touched = !writes.is_empty() || !instance_written.is_empty();
+        let targets = scoped_resources(
+            input_copies
+                .iter()
+                .map(|(copy, ..)| &copy.buffer)
+                .chain(decoded_written.iter())
+                .chain(instance_written.iter())
+                .chain(build_resources.iter())
+                .chain(scratch.as_ref().map(|s| &s.0))
+                .chain(post.as_ref().map(|p| &p.resource))
+                .chain(positions_touched.then_some(&ready.copies._pool))
+                .chain((!instance_written.is_empty()).then_some(&ready.counts)),
+        );
+        let rtas: Vec<usize> = build_resources
+            .iter()
+            .map(|resource| resource.as_raw() as usize)
+            .collect();
+        scoped_rt_barrier(l, &targets, &rtas, sync_before, sync_after, access_before, access_after);
+    } else {
+        rt_barrier(l, sync_before, sync_after, access_before, access_after);
+    }
     // (what is done at the submission or after it: on the title's host list)
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(t, *dest, resource, *gpu, span, holds);
@@ -4884,6 +5065,161 @@ fn rt_buffer_barrier(
     unsafe {
         l.list7.Barrier(&[group]);
         std::mem::ManuallyDrop::drop(&mut barrier.pResource);
+    }
+}
+
+/// [`rt_buffer_barrier`] for several resources in one `Barrier` call. Every
+/// barrier borrows a clone of its resource only for the call, as above.
+fn rt_buffer_barriers(
+    l: &HostList,
+    resources: &[&ID3D12Resource],
+    rtas_resources: &[usize],
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    if resources.is_empty() {
+        return;
+    }
+    let rtas_access = RT_ACCESS_READ | RT_ACCESS_WRITE;
+    let mut barriers: Vec<D3D12_BUFFER_BARRIER> = resources
+        .iter()
+        .map(|resource| {
+            // The access masks callers pass are the global barrier's union. The
+            // acceleration-structure bits are valid only on the buffers that hold
+            // structures; ordinary input, scratch, pool and counter buffers keep
+            // the rest of the mask.
+            let ordinary = !rtas_resources.contains(&(resource.as_raw() as usize));
+            let strip = if ordinary { rtas_access } else { 0 };
+            D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(rt_sync(l, sync_before) as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(rt_sync(l, sync_after) as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS((access_before & !strip) as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS((access_after & !strip) as i32),
+                pResource: std::mem::ManuallyDrop::new(Some((*resource).clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            }
+        })
+        .collect();
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: barriers.as_ptr(),
+        },
+    };
+    // SAFETY: an open list; the resources and barriers live throughout the
+    // call, after which the temporary clones are released once each.
+    unsafe {
+        l.list7.Barrier(&[group]);
+        for barrier in &mut barriers {
+            std::mem::ManuallyDrop::drop(&mut barrier.pResource);
+        }
+    }
+}
+
+/// One entry per distinct resource in `resources` (several structures may
+/// share one block resource), in first-seen order.
+fn scoped_resources<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<&'a ID3D12Resource> {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    for resource in resources {
+        let raw = resource.as_raw() as usize;
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            out.push(resource);
+        }
+    }
+    out
+}
+
+/// Adds `resource` to the distinct barrier targets `resources`.
+fn collect_barrier_resource(resources: &mut Vec<ID3D12Resource>, resource: &ID3D12Resource) {
+    if resources.iter().all(|r| r.as_raw() != resource.as_raw()) {
+        resources.push(resource.clone());
+    }
+}
+
+/// A resource-scoped form of [`rt_barrier`], or exactly that global barrier
+/// when no resource is known. The scoped form keeps the sync and access
+/// masks of the global one; only its memory scope is narrowed.
+fn scoped_rt_barrier(
+    l: &HostList,
+    resources: &[&ID3D12Resource],
+    rtas_resources: &[usize],
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    if resources.is_empty() {
+        scoped_uav_count(SU_GLOBALS, 1);
+        rt_barrier(l, sync_before, sync_after, access_before, access_after);
+        return;
+    }
+    scoped_uav_count(SU_BATCHES, 1);
+    scoped_uav_count(SU_RESOURCES, resources.len() as u64);
+    rt_buffer_barriers(
+        l,
+        resources,
+        rtas_resources,
+        sync_before,
+        sync_after,
+        access_before,
+        access_after,
+    );
+}
+
+/// Deduplicated resources that need a barrier ahead of
+/// `CopyRaytracingAccelerationStructure` and its positions-pool copy:
+/// always `from`, `dest` when distinct from `from`, and `pool` when the
+/// positions copy runs. Generic over the caller's resource identity so the
+/// deduplication is testable without a device.
+fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
+    let mut out = [from; 3];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
+}
+
+#[cfg(test)]
+mod scoped_uav_tests {
+    use super::{SCOPED_UAV_OFF, SCOPED_UAV_ON, SCOPED_UAV_REPORT, pre_copy_uav_targets, scoped_uav_setting};
+
+    #[test]
+    fn scoped_uav_switch_is_off_unless_enabled() {
+        assert_eq!(scoped_uav_setting(None), SCOPED_UAV_OFF);
+        assert_eq!(scoped_uav_setting(Some("")), SCOPED_UAV_OFF);
+        assert_eq!(scoped_uav_setting(Some("0")), SCOPED_UAV_OFF);
+        assert_eq!(scoped_uav_setting(Some("off")), SCOPED_UAV_OFF);
+        assert_eq!(scoped_uav_setting(Some("something")), SCOPED_UAV_OFF);
+        assert_eq!(scoped_uav_setting(Some("1")), SCOPED_UAV_ON);
+        assert_eq!(scoped_uav_setting(Some("on")), SCOPED_UAV_ON);
+        assert_eq!(scoped_uav_setting(Some("report")), SCOPED_UAV_REPORT);
+        assert_eq!(scoped_uav_setting(Some("verify")), SCOPED_UAV_REPORT);
+    }
+
+    #[test]
+    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
+        assert_eq!(&targets[..len], &[1, 2]);
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
+        assert_eq!(&targets[..len], &[1]);
     }
 }
 
