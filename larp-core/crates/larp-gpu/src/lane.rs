@@ -1160,6 +1160,65 @@ pub(crate) fn before_block() {
     }
 }
 
+/// Offline (`perdrawbench`): what handing calls to a lane costs on the
+/// publishing thread, in nanoseconds a call, `batch` calls a published tail.
+/// A test lane runs them; nothing else is recorded. `batch` 1 goes through
+/// [`queue`] itself; larger batches write the ring and publish the tail once
+/// a batch, as a batched hand-off would.
+#[cfg(test)]
+pub(crate) fn bench_publish(hz: f64, batch: usize) -> (f64, f64, f64) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    fn tsc() -> u64 {
+        // SAFETY: reads the counter, no memory.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    extern "system" fn nothing(_: This, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) {}
+    assert!(batch >= 1);
+    const PER_ROUND: usize = 16384;
+    const ROUNDS: usize = 12;
+    let side = Side::default();
+    let list = 0xC000 as This;
+    // Makes the lane and its thread.
+    queue(&side, Run::Plain, nothing as *const (), list, [0; 7]);
+    settle(&side, Why::Submit);
+    // SAFETY: the lane is leaked and was made above.
+    let lane = unsafe { &*side.lane.load(Relaxed) };
+    let mut per = Vec::with_capacity(ROUNDS);
+    let mut sent = 0u64;
+    for _ in 0..ROUNDS {
+        let n = batch * (PER_ROUND / batch);
+        let t0 = tsc();
+        if batch == 1 {
+            for _ in 0..n {
+                queue(&side, Run::Plain, nothing as *const (), list, [0; 7]);
+            }
+        } else {
+            let base = lane.tail.0.load(Relaxed);
+            for k in 0..n {
+                let at = base + k;
+                while at.wrapping_sub(lane.head.0.load(Acquire)) >= SLOTS {
+                    std::hint::spin_loop();
+                }
+                let call = Call { run: Run::Plain, f: nothing as *const (), this: list, a: [0; 7], side: &side };
+                // SAFETY: the slot at `at` is this thread's until the tail moves.
+                unsafe { lane.ring[at & (SLOTS - 1)].get().write(call) };
+                if (k + 1) % batch == 0 || k + 1 == n {
+                    lane.tail.0.store(at + 1, Release);
+                    if ((at + 1) & (WAKE_BATCH - 1)) == 0 {
+                        maybe_wake(lane);
+                    }
+                }
+            }
+        }
+        per.push((tsc() - t0) as f64 * 1e9 / hz / n as f64);
+        sent += n as u64;
+        side.queued.0.store(sent, Release);
+        settle(&side, Why::Submit);
+    }
+    per.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
+    (per[per.len() / 2], per[(per.len() * 95 / 100).min(per.len() - 1)], per.iter().sum::<f64>() / per.len() as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

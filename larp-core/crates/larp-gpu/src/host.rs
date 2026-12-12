@@ -9180,6 +9180,7 @@ impl Host {
         use crate::queues::{COMPUTE, GRAPHICS};
         crate::queues::lists_sent(queue, lists.len());
         if queue != COMPUTE || !crate::queues::compute_queue() {
+            let _t = crate::hostcalls::issue(crate::hostcalls::Call::ExecuteCommandLists);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
             return Ok(());
@@ -9259,6 +9260,7 @@ impl Host {
                 .cloned()
                 .collect();
             if !run.is_empty() {
+                let _t = crate::hostcalls::issue(crate::hostcalls::Call::ExecuteCommandLists);
                 // SAFETY: closed lists of the queue's type and our queue.
                 unsafe { self.queues[to].ExecuteCommandLists(&run) };
             }
@@ -10859,6 +10861,7 @@ impl HostList {
                 }
             }
         }
+        let _close = crate::hostcalls::issue(crate::hostcalls::Call::ListClose);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             if self.compute_typed() {
@@ -13905,6 +13908,11 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        // The report's own window: the counters of the lines below are per
+        // this, not per the presents of the last second (`self.frames` is
+        // reset by a present every second).
+        let window = elapsed.as_secs_f64();
+        let drawn_delta = (drawn - self.drawn) as f64;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         if let Some(times) = &mut self.second_times {
             frame_log::frame_times_line(times);
@@ -14185,6 +14193,11 @@ impl Meter {
                 frame_log::scorer_frame_line(fps, ms, draws);
             }
             crate::cardzones::report();
+            crate::bindless::report(frames); // `LARP_BINDLESS_VIEWS`
+            crate::drawtime::report(frames); // `LARP_DRAW_TIMES`
+            crate::tablereuse::report(window); // `LARP_TABLE_REUSE`
+            crate::hostcalls::report(window, drawn_delta); // `LARP_TABLE_REUSE`
+            crate::drawruns::report(window); // `LARP_TABLE_REUSE`
             crate::busacct::report(); // `LARP_BUS_ACCOUNT`
             crate::hoststall::report(); // `LARP_HOST_STALL`
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`

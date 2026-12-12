@@ -104,6 +104,20 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     })
 }
 
+/// The layout of `described`, for a memo that keys a table by it
+/// (`crate::tablereuse`): a transient table's layout as its fill gave it, a
+/// persistent table's read from the title's objects with the high bit set (no
+/// layout pointer has it), 0 for none.
+pub(crate) fn described_layout(described: Described) -> u64 {
+    match described {
+        Described::None => 0,
+        Described::Transient(layout) => layout,
+        Described::Persistent(i) => persistent()
+            .and_then(|p| p.layouts.get(i as usize).copied())
+            .map_or(1 << 63, |layout| layout | 1 << 63),
+    }
+}
+
 /// The slots a table of `layout` has, each a record of 32 bytes: the 16 bits
 /// at +8 of the layout ([`entries`] reads the same). Used by `crate::list`'s
 /// lane table thunk (`crate::lane`) to snapshot a filled transient table.

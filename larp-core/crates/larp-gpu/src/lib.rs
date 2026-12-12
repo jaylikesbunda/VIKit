@@ -25,6 +25,8 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod barrierhold;
+/// `LARP_BINDLESS_VIEWS`: content-keyed permanent descriptors (report mode).
+mod bindless;
 mod byteviews;
 mod pix;
 mod made;
@@ -76,6 +78,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drawtime;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -159,6 +162,12 @@ mod stall;
 pub mod stallstacks;
 pub mod streamed;
 pub mod tablefill;
+/// `LARP_TABLE_REUSE=report`: table builds and binds against a memo of their last build (off when unset).
+mod tablereuse;
+/// `LARP_TABLE_REUSE=report`: host calls issued and left out, by type.
+mod hostcalls;
+/// `LARP_TABLE_REUSE=report`: runs of consecutive draws one indirect execution could carry.
+mod drawruns;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -248,3 +257,5 @@ pub use watch::{
 
 #[cfg(test)]
 mod structural;
+#[cfg(test)]
+mod perdrawbench;
