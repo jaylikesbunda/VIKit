@@ -1,6 +1,10 @@
 //! The RTX 20/30 DLSS frame-generation backend, when the launcher asks for
 //! it (`LARP_DLSSG_SM86`): one proxy DLL loaded by its full path before NGX
-//! starts, and the files whose hashes go into the startup line.
+//! starts, and the files whose SHA-256s go into the startup line.
+//!
+//! Every file the proxy loads is checked against the same pinned digests the
+//! launcher verified before it is mapped. A mismatch loads nothing and the
+//! caller falls back to FSR frame generation.
 //!
 //! The proxy is a loader, not a renderer: its `LoadLibrary*` hook acts on
 //! NVIDIA DLSS module names only and forwards every other load unchanged.
@@ -18,17 +22,38 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+#[derive(Debug)]
 pub struct Loaded {
     pub dir: PathBuf,
     pub proxy: PathBuf,
     pub files: Vec<(&'static str, u64, String)>,
 }
 
-const FILES: &[&str] = &[
-    "version.dll",
-    "dlssg_sm86/backend/sm86_backend.dll",
-    "dlssg_sm86/kernels/fg_kernels.dll",
-    "dlssg_sm86/runtime/nvngx_dlssg.dll",
+/// The four DLLs loaded by the proxy, with the release's exact bytes and
+/// SHA-256. Keep this table equal to the launcher's `dlssg_sm86_setup::DLLS`.
+pub const FILES: &[(&str, u64, &str)] = &[
+    (
+        "version.dll",
+        881_952,
+        "898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56",
+    ),
+    (
+        "dlssg_sm86/backend/sm86_backend.dll",
+        2_794_784,
+        "2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb",
+    ),
+    (
+        "dlssg_sm86/kernels/fg_kernels.dll",
+        19_995_936,
+        "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
+    ),
+    (
+        "dlssg_sm86/runtime/nvngx_dlssg.dll",
+        7_506_544,
+        "cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72",
+    ),
 ];
 
 /// Loads the proxy named by `LARP_DLSSG_SM86`, if it is set. `None`: the
@@ -46,12 +71,8 @@ fn load(dir: &Path) -> Result<Loaded, String> {
     let dir = std::fs::canonicalize(dir)
         .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
     let proxy = dir.join("version.dll");
-    let mut files = Vec::new();
-    for name in FILES {
-        let path = dir.join(name);
-        let (bytes, hash) = hash_file(&path)?;
-        files.push((*name, bytes, hash));
-    }
+    // Hashes first: on a mismatch LoadLibraryW is never reached.
+    let files = verify_files(&dir)?;
     let loaded = load_module(&proxy)?;
     if !same_path(&loaded, &proxy) {
         return Err(format!(
@@ -63,13 +84,50 @@ fn load(dir: &Path) -> Result<Loaded, String> {
     Ok(Loaded { dir, proxy, files })
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String), String> {
+fn verify_files(dir: &Path) -> Result<Vec<(&'static str, u64, String)>, String> {
+    let mut files = Vec::with_capacity(FILES.len());
+    for (name, expected_bytes, expected_sha) in FILES {
+        let path = dir.join(name);
+        let info = std::fs::metadata(&path)
+            .map_err(|e| format!("DLSSG SM86 file {name} is missing or unreadable: {e}"))?;
+        if info.len() != *expected_bytes {
+            return Err(format!(
+                "DLSSG SM86 file {name} is {} bytes, expected {expected_bytes}",
+                info.len()
+            ));
+        }
+        let sha = sha256_file(&path)?;
+        if !sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(format!(
+                "DLSSG SM86 file {name} has SHA-256 {sha}, expected {expected_sha}"
+            ));
+        }
+        files.push((*name, info.len(), sha));
+    }
+    Ok(files)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let bytes = std::io::copy(&mut file, &mut hasher)
-        .map_err(|e| format!("cannot hash {}: {e}", path.display()))?;
-    Ok((bytes, hasher.finalize().to_hex().to_string()))
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 2 * 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| format!("cannot hash {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -116,16 +174,41 @@ impl Loaded {
         let files = self
             .files
             .iter()
-            .map(|(name, bytes, hash)| format!("{name}={hash} ({bytes} bytes)"))
+            .map(|(name, bytes, sha)| format!("{name}={sha} ({bytes} bytes)"))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "mode=on, proxy={} v{}, dlssg runtime 310.9.16, files: {files}, proxy log {} (redirects at info level)",
+            "mode=on, proxy={} v{}, dlssg runtime 310.9.16 (bundled), files: {files}, proxy log {} (redirects at info level)",
             self.proxy.display(),
             self.dir
                 .file_name()
                 .map_or_else(|| "?".into(), |v| v.to_string_lossy()),
             self.dir.join("dlssg_sm86").join("logs").join("dlssg_sm86.log").display()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_mismatch_stops_before_any_module_is_loaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-dlssg-hash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("dlssg_sm86/backend")).unwrap();
+        std::fs::create_dir_all(dir.join("dlssg_sm86/kernels")).unwrap();
+        std::fs::create_dir_all(dir.join("dlssg_sm86/runtime")).unwrap();
+        // Correct size, wrong bytes: the check that fails is the SHA-256.
+        std::fs::write(dir.join("version.dll"), vec![0u8; 881_952]).unwrap();
+        let error = load(&dir).unwrap_err();
+        assert!(error.contains("SHA-256"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

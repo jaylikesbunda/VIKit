@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,7 +9,7 @@ use crate::{hardware, sha256::sha256_file};
 // Official DLSSG for SM86 release. Keep the URL, size and digest together:
 // the digest is the release page's own SHA-256 for this asset.
 pub const VERSION: &str = "0.4.3-bugfix2";
-const DOWNLOAD: &str =
+pub const DOWNLOAD_URL: &str =
     "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip";
 pub const EXPECTED_BYTES: u64 = 145_644_848;
 pub const EXPECTED_SHA256: &str =
@@ -92,6 +92,17 @@ pub fn managed_dir_if_complete(config_dir: &Path) -> Option<PathBuf> {
     installation_complete(&dir).then_some(dir)
 }
 
+/// Removes only the launcher's own versioned folder, never a user path.
+pub fn remove(config_dir: &Path) -> Result<(), String> {
+    let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = install_dir(config_dir);
+    if !dir.exists() {
+        return Ok(());
+    }
+    fs::remove_dir_all(&dir)
+        .map_err(|e| format!("removing DLSSG for SM86 at {}: {e}", dir.display()))
+}
+
 pub fn installation_complete(directory: &Path) -> bool {
     DLLS.iter().all(|(name, _, _)| {
         fs::metadata(directory.join(name)).is_ok_and(|info| info.is_file() && info.len() > 0)
@@ -108,6 +119,13 @@ pub fn verify_installed(directory: &Path) -> Result<(), String> {
 }
 
 pub fn install(config_dir: &Path) -> Result<PathBuf, String> {
+    install_with_progress(config_dir, |_, _| {})
+}
+
+pub fn install_with_progress(
+    config_dir: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let root = config_dir.join("dlssg-sm86");
     fs::create_dir_all(&root)
@@ -135,7 +153,7 @@ pub fn install(config_dir: &Path) -> Result<PathBuf, String> {
         .tempdir_in(&root)
         .map_err(|e| format!("creating DLSSG SM86 staging directory: {e}"))?;
     let archive = workspace.path().join("dlssg-sm86.zip");
-    download_archive(&archive)?;
+    download_archive(&archive, &mut progress)?;
     let extracted = workspace.path().join("extracted");
     fs::create_dir(&extracted)
         .map_err(|e| format!("creating DLSSG SM86 extraction folder: {e}"))?;
@@ -281,22 +299,42 @@ pub fn write_ini(directory: &Path, generated: u32) -> Result<(), String> {
         .map_err(|e| format!("writing {}: {e}", directory.join("dlssg_sm86.ini").display()))
 }
 
-fn download_archive(dest: &Path) -> Result<(), String> {
+fn download_archive(
+    dest: &Path,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
         .timeout(Duration::from_secs(900))
         .build();
     let response = agent
-        .get(DOWNLOAD)
+        .get(DOWNLOAD_URL)
         .call()
         .map_err(|e| format!("downloading DLSSG for SM86: {e}"))?;
     let mut reader = response.into_reader().take(EXPECTED_BYTES + 1);
     let mut out = fs::File::create(dest)
         .map_err(|e| format!("creating DLSSG SM86 download: {e}"))?;
-    let received = io::copy(&mut reader, &mut out)
-        .map_err(|e| format!("saving DLSSG SM86 download: {e}"))?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut received = 0u64;
+    let mut reported = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("reading DLSSG SM86 download: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buffer[..n])
+            .map_err(|e| format!("saving DLSSG SM86 download: {e}"))?;
+        received += n as u64;
+        if received - reported >= 1024 * 1024 || received == EXPECTED_BYTES {
+            progress(received, EXPECTED_BYTES);
+            reported = received;
+        }
+    }
     drop(out);
+    progress(received, EXPECTED_BYTES);
     if received != EXPECTED_BYTES || sha256_file(dest)? != EXPECTED_SHA256 {
         return Err(
             "The download did not match the published DLSSG for SM86 package. No runtime files were installed."
@@ -361,6 +399,19 @@ mod tests {
         assert!(DLLS
             .iter()
             .any(|(name, _, _)| *name == "dlssg_sm86/runtime/nvngx_dlssg.dll"));
+    }
+
+    #[test]
+    fn remove_touches_only_the_managed_versioned_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = install_dir(temp.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("leftover.txt"), b"x").unwrap();
+        let beside = temp.path().join("dlssg-sm86").join("keep.txt");
+        fs::write(&beside, b"keep").unwrap();
+        remove(temp.path()).unwrap();
+        assert!(!dir.exists());
+        assert!(beside.exists());
     }
 
     #[test]

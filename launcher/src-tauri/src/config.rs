@@ -248,10 +248,10 @@ pub enum UpscalerBackend {
 pub enum FrameGenMode {
     #[default]
     Off,
+    /// DLSS frame generation. The launcher picks native DLSS on RTX 40/50 and
+    /// the SM86 backend on RTX 20/30.
+    #[serde(alias = "dlss-sm86")]
     Dlss,
-    /// DLSS frame generation through the RTX 20/30 backend.
-    #[serde(rename = "dlss-sm86")]
-    DlssSm86,
     Fsr,
 }
 
@@ -1364,6 +1364,19 @@ mod tests {
         assert_eq!(game.motion_blur_override, None);
         assert_eq!(game.dualsense_override, None);
         assert_eq!(game.fast_warm_override, None);
+    }
+
+    #[test]
+    fn an_old_dlss_sm86_choice_loads_as_the_single_dlss_choice() {
+        let mut value = serde_json::to_value(GlobalSettings::default()).unwrap();
+        value["frameGenMode"] = serde_json::json!("dlss-sm86");
+        let settings: GlobalSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(settings.frame_gen_mode, FrameGenMode::Dlss);
+
+        let mut value = serde_json::to_value(GameEntry::new("Example".into(), PathBuf::from("example.exe"), 1)).unwrap();
+        value["frameGenModeOverride"] = serde_json::json!("dlss-sm86");
+        let game: GameEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(game.frame_gen_mode_override, Some(FrameGenMode::Dlss));
     }
 
     #[test]

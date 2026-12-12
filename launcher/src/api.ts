@@ -69,6 +69,8 @@ const realApi = {
   getDlssgSm86Status: () => invoke<DlssgSm86Status>('get_dlssg_sm86_status'),
   installNvidiaStreamline: () => invoke<string>('install_nvidia_streamline'),
   installDlssgSm86: () => invoke<string>('install_dlssg_sm86'),
+  removeDlssgSm86: () => invoke<void>('remove_dlssg_sm86'),
+  openGraphicsSettings: () => invoke<void>('open_windows_graphics_settings'),
   installAmdFidelityFx: () => invoke<string>('install_amd_fidelityfx'),
   checkModPreflight: (gameId: string, action: ModPreflightAction) =>
     invoke<ModPreflight>('check_mod_preflight', { gameId, action }),
@@ -270,9 +272,11 @@ const browserApi: typeof realApi = {
   removeRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, runtimes: browserConfig.settings.runtimes.filter((r) => r.id !== runtimeId) } }),
   setActiveRuntime: async (runtimeId) => ({ ...browserConfig, settings: { ...browserConfig.settings, activeRuntimeId: runtimeId } }),
   getUpscalerStatus: async () => ({ fsrReady: false, fsrDir: null, dlssReady: false, dlssDir: null, isNvidia: false }),
-  getDlssgSm86Status: async () => ({ available: false, reason: 'Detection requires the desktop app.', installedDir: null, driverVersion: null, hagsEnabled: false, notice: '' }),
+  getDlssgSm86Status: async () => ({ available: false, reason: 'Detection requires the desktop app.', installedDir: null, driverVersion: null, hagsEnabled: false, notice: '', downloadBytes: 0, sourceUrl: '' }),
   installNvidiaStreamline: async () => { throw new Error('Installing Streamline requires the Windows desktop app.'); },
   installDlssgSm86: async () => { throw new Error('Installing DLSSG for SM86 requires the Windows desktop app.'); },
+  removeDlssgSm86: async () => { throw new Error('Removing DLSSG for SM86 requires the Windows desktop app.'); },
+  openGraphicsSettings: async () => { throw new Error('Opening Windows settings requires the desktop app.'); },
   installAmdFidelityFx: async () => { throw new Error('Installing AMD FidelityFX SDK requires the Windows desktop app.'); },
   checkModPreflight: async () => { throw new Error('Mod preflight requires the desktop app to read local game files.'); },
   getGameMods: async (gameId) => ({

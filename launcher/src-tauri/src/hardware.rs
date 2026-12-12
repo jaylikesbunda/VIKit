@@ -116,7 +116,13 @@ impl HardwareInfo {
             ),
             Some(branch) if branch < 580 => Err(format!(
                 "NVIDIA driver 580 or newer is required for DLSS FG on this card (found {}).",
-                self.driver_version.as_deref().unwrap_or("an older driver")
+                self.driver_version
+                    .as_deref()
+                    .and_then(driver_parts)
+                    .map_or_else(
+                        || self.driver_version.clone().unwrap_or_else(|| "an older driver".into()),
+                        |(major, minor)| format!("{major}.{minor:02}")
+                    )
             )),
             Some(_) if !self.hags_enabled => Err(
                 "Hardware-accelerated GPU scheduling (HAGS) must be on: Windows Settings > System > Display > Graphics > Change default graphics settings."
@@ -135,9 +141,14 @@ impl HardwareInfo {
 /// stores something like `32.0.16.3505`; the last five digits are the
 /// branch and minor version (`635.05`).
 pub fn driver_branch(version: &str) -> Option<u32> {
+    driver_parts(version).map(|(branch, _)| branch)
+}
+
+/// The branch and minor version (`(635, 5)` for `32.0.16.3505`).
+pub fn driver_parts(version: &str) -> Option<(u32, u32)> {
     let digits: String = version.chars().filter(char::is_ascii_digit).collect();
     let tail = digits.get(digits.len().checked_sub(5)?..)?;
-    tail[..3].parse().ok()
+    Some((tail[..3].parse().ok()?, tail[3..].parse().ok()?))
 }
 
 pub fn detect_hardware() -> HardwareInfo {
@@ -565,6 +576,7 @@ mod tests {
     #[test]
     fn reads_the_nvidia_driver_branch_from_the_registry_version() {
         assert_eq!(driver_branch("32.0.16.3505"), Some(635));
+        assert_eq!(driver_parts("32.0.16.3505"), Some((635, 5)));
         assert_eq!(driver_branch("32.0.15.8097"), Some(580));
         assert_eq!(driver_branch("31.0.15.3699"), Some(536));
         assert_eq!(driver_branch(""), None);
@@ -589,6 +601,48 @@ mod tests {
         assert!(card("32.0.16.3505", true).supports_dlss_sm86_frame_generation());
         assert!(!card("31.0.15.3699", true).supports_dlss_sm86_frame_generation());
         assert!(!card("32.0.16.3505", false).supports_dlss_sm86_frame_generation());
+        let old = card("31.0.15.3699", true).dlss_sm86_status().unwrap_err();
+        assert!(old.contains("580") && old.contains("536.99"), "{old}");
+        let hags = card("32.0.16.3505", false).dlss_sm86_status().unwrap_err();
+        assert!(hags.contains("HAGS") && hags.contains("Hardware-accelerated"), "{hags}");
+    }
+
+    #[test]
+    fn the_dlss_backend_choice_follows_generation_and_vendor() {
+        let card = |name: &str, vendor: &str| HardwareInfo {
+            ram_bytes: 32 * GIB,
+            vram_bytes: 12 * GIB,
+            gpu_names: vec![name.into()],
+            gpu_vendor: vendor.into(),
+            driver_version: Some("32.0.16.3505".into()),
+            hags_enabled: true,
+            cpu_name: "Example CPU".into(),
+            cpu_cores: 8,
+            cpu_threads: 16,
+            suggested_profile: ConsoleProfile::SeriesS,
+            suggestion_reason: "test".into(),
+        };
+        let rtx2080 = card("NVIDIA GeForce RTX 2080", "nvidia");
+        assert!(rtx2080.supports_dlss_sm86_frame_generation());
+        assert!(!rtx2080.supports_dlss_frame_generation());
+        let rtx3060 = card("NVIDIA GeForce RTX 3060", "nvidia");
+        assert!(rtx3060.supports_dlss_sm86_frame_generation());
+        assert!(!rtx3060.supports_dlss_frame_generation());
+        let rtx4070 = card("NVIDIA GeForce RTX 4070", "nvidia");
+        assert!(rtx4070.supports_dlss_frame_generation());
+        assert!(!rtx4070.supports_dlss_sm86_frame_generation());
+        let rtx5070 = card("NVIDIA GeForce RTX 5070", "nvidia");
+        assert!(rtx5070.supports_dlss_frame_generation());
+        assert!(!rtx5070.supports_dlss_sm86_frame_generation());
+        let gtx1660 = card("NVIDIA GeForce GTX 1660", "nvidia");
+        assert!(!gtx1660.supports_dlss_frame_generation());
+        assert!(!gtx1660.supports_dlss_sm86_frame_generation());
+        let amd = card("AMD Radeon RX 7900 XTX", "amd");
+        assert!(!amd.supports_dlss_frame_generation());
+        assert!(!amd.supports_dlss_sm86_frame_generation());
+        let intel = card("Intel Arc A770", "intel");
+        assert!(!intel.supports_dlss_frame_generation());
+        assert!(!intel.supports_dlss_sm86_frame_generation());
     }
 
     #[test]

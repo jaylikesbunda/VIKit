@@ -24,7 +24,7 @@ use config::{ConfigStore, GameEntry, GlobalSettings, LauncherConfig, ModFeed, Ru
 use jobs::JobSnapshot;
 use mods::{GameModsSnapshot, ModPreflight, ModPreflightAction, UltrawideOptions};
 use runtime::{CacheStats, RuntimeStatusEntry, ScanCandidate, VictoryStatus};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use util::{normalize_path_input, now_ts, title_from_executable};
 
 struct AppState {
@@ -575,25 +575,45 @@ struct DlssgSm86Status {
     driver_version: Option<String>,
     hags_enabled: bool,
     notice: &'static str,
+    download_bytes: u64,
+    source_url: &'static str,
 }
 
 #[tauri::command]
 fn get_dlssg_sm86_status(state: State<'_, AppState>) -> Result<DlssgSm86Status, String> {
     let dir = config_dir(&state)?;
-    let hardware = hardware::detect_hardware();
-    let status = hardware.dlss_sm86_status();
+    // Fresh, not cached: HAGS can change while the launcher is open, and the
+    // UI asks again when its window regains focus.
+    let hardware = hardware::detect_hardware_fresh();
+    let requirement = hardware.dlss_sm86_status();
+    let installed = dlssg_sm86_setup::managed_dir_if_complete(&dir);
+    let verified = installed.as_ref().map(|dir| dlssg_sm86_setup::verify_installed(dir));
+    let verify_error = verified.as_ref().and_then(|v| v.as_ref().err()).cloned();
     Ok(DlssgSm86Status {
-        available: status.is_ok(),
-        reason: status.err(),
-        installed_dir: dlssg_sm86_setup::managed_dir_if_complete(&dir),
+        available: requirement.is_ok() && verify_error.is_none(),
+        reason: requirement.err().or_else(|| {
+            verify_error.map(|why| format!("{why} Remove the backend and download it again."))
+        }),
+        installed_dir: installed.filter(|_| verified.as_ref().is_some_and(|v| v.is_ok())),
         driver_version: hardware.driver_version.clone(),
         hags_enabled: hardware.hags_enabled,
         notice: dlssg_sm86_setup::notice_text(),
+        download_bytes: dlssg_sm86_setup::EXPECTED_BYTES,
+        source_url: dlssg_sm86_setup::DOWNLOAD_URL,
     })
 }
 
+#[derive(Clone, serde::Serialize)]
+struct DlssgSm86Progress {
+    done: u64,
+    total: u64,
+}
+
 #[tauri::command]
-async fn install_dlssg_sm86(state: State<'_, AppState>) -> Result<PathBuf, String> {
+async fn install_dlssg_sm86(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PathBuf, String> {
     let dir = config_dir(&state)?;
     let generated = u32::from(
         state
@@ -605,12 +625,28 @@ async fn install_dlssg_sm86(state: State<'_, AppState>) -> Result<PathBuf, Strin
             .clamp(1, 5),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        let installed = dlssg_sm86_setup::install(&dir)?;
+        let installed = dlssg_sm86_setup::install_with_progress(&dir, |done, total| {
+            let _ = app.emit("dlssg-sm86-progress", DlssgSm86Progress { done, total });
+        })?;
         dlssg_sm86_setup::write_ini(&installed, generated)?;
         Ok::<PathBuf, String>(installed)
     })
     .await
     .map_err(|e| format!("DLSSG SM86 install failed: {e}"))?
+}
+
+#[tauri::command]
+fn remove_dlssg_sm86(state: State<'_, AppState>) -> Result<(), String> {
+    dlssg_sm86_setup::remove(&config_dir(&state)?)
+}
+
+#[tauri::command]
+fn open_windows_graphics_settings() -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("ms-settings:display-advancedgraphics")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("opening Windows graphics settings: {e}"))
 }
 
 #[tauri::command]
@@ -1229,6 +1265,8 @@ fn main() {
             get_dlssg_sm86_status,
             install_nvidia_streamline,
             install_dlssg_sm86,
+            remove_dlssg_sm86,
+            open_windows_graphics_settings,
             install_amd_fidelityfx,
             toggle_mod,
             reorder_mods,

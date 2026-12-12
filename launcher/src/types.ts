@@ -7,7 +7,7 @@ export type DlssPreset = 'auto' | 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' 
 export type TextureDetail = 'full' | 'one-level-down' | 'two-levels-down';
 export type MotionBlur = 'auto' | 'off' | 'on';
 export type UpscalerBackend = 'auto' | 'off' | 'dlss' | 'fsr';
-export type FrameGenMode = 'off' | 'dlss' | 'dlss-sm86' | 'fsr';
+export type FrameGenMode = 'off' | 'dlss' | 'fsr';
 export type ReflexMode = 'off' | 'on' | 'boost';
 export type JobKind = 'shaders' | 'warm-used' | 'warm-full' | 'prepare-playable' | 'prepare-full' | 'run';
 export type JobStatus = 'queued' | 'running' | 'cancelling' | 'paused' | 'completed' | 'failed' | 'cancelled';
@@ -460,4 +460,6 @@ export interface DlssgSm86Status {
   driverVersion: string | null;
   hagsEnabled: boolean;
   notice: string;
+  downloadBytes: number;
+  sourceUrl: string;
 }

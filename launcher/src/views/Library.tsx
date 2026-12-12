@@ -492,7 +492,6 @@ function upscalerLabel(backend: GlobalSettings['upscaler'], mode: GlobalSettings
 }
 function fgLabel(mode: GlobalSettings['frameGenMode'], legacy: boolean) {
   if (mode === 'fsr') return 'AMD FSR 3.1 FG';
-  if (mode === 'dlss-sm86') return 'NVIDIA DLSS FG (RTX 20/30)';
   if (mode === 'dlss' || legacy) return 'NVIDIA DLSS FG';
   return 'Off';
 }

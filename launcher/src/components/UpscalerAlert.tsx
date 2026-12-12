@@ -70,7 +70,7 @@ export function UpscalerAlert({ upscaler, frameGenMode, isLarp = false, onInstal
   const needsDlss =
     status.isNvidia &&
     !status.dlssReady &&
-    (upscaler === 'dlss' || frameGenMode === 'dlss' || frameGenMode === 'dlss-sm86' || upscaler === 'auto');
+    (upscaler === 'dlss' || frameGenMode === 'dlss' || upscaler === 'auto');
   const needsFsr =
     !status.fsrReady &&
     (upscaler === 'fsr' ||
