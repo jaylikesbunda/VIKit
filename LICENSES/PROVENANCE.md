@@ -45,6 +45,7 @@ See `NOTICE` for the summary.
 
 ## Additional adaptations
 
+- Global-barrier merge (same-sync union, subsumption, split/`NO_ACCESS` preservation) in `larp-core/crates/larp-gpu/src/barriers.rs`: skuza-oss/vodka commit `505b2e62`, `crates/larp-gpu/src/barriers.rs`, GPL-3.0-or-later.
 - Static sampler priming: DelusionFix 1.5.2, TrustNo1/Darner, and
   larpcity/larp #1008, GPL-3.0-or-later.
 - Settings policy floors: larp-dilih 1.2 and larp-nerr v2,
