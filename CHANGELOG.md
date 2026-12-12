@@ -5,6 +5,7 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 ## Unreleased
 
 ### Runtime
+- New `LARP_BARRIER_MERGE=1` (off by default): global barriers of one title call with identical sync masks merge by unioning their access pairs where neither side is no-access and the pair stays one D3D12 takes, an entry covered on both sync and both access slots by another drops out, split-barrier halves are never merged or dropped and survive a full-barrier collapse, and with the switch unset the coalescing is unchanged; `LARP_BARRIER_MERGE=verify` adds a `barriers: merge verify:` line counting globals in and out.
 - The host device is made on the first adapter in high-performance order that has what the layer needs (D3D12 enhanced barriers), skipping software adapters, instead of on Windows' default adapter, which on a laptop with two GPUs is often the integrated one; the startup log names the adapter chosen and any skipped. New `LARP_ADAPTER=<n>` or `LARP_ADAPTER=<name text>` picks an adapter by its place in that order or by name. Offline shader translation uses the same order.
 - A destroyed descriptor heap's entries in the buffer-view pass cache and the memory copy-slot runs are dropped with it, so a heap made later at the same address no longer takes their stale slots and base (a possible out-of-range descriptor write in long sessions).
 - An in-place ray-tracing structure update is built without compaction and without a compacted-size query, which can hang NVIDIA's driver; the structure keeps the compactability of the build it updates.

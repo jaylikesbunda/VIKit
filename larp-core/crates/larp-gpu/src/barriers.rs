@@ -252,6 +252,61 @@ fn lazy_setting(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1" | "on"))
 }
 
+/// How `LARP_BARRIER_MERGE` was set. Read once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Merge {
+    /// Unset, empty, `0` or `off`: the globals' coalescing is today's
+    /// exactly ([`coalesce_globals`]).
+    Off,
+    /// `1` or `on`: the ported same-sync merge and subsumption run
+    /// ([`merge_globals`]).
+    On,
+    /// `verify`: as `On`, and the globals in and out of each title barrier
+    /// call are counted into a line of [`periodic_scope`].
+    Verify,
+}
+
+/// The mode for a raw `LARP_BARRIER_MERGE` value: unset, empty, `0` and
+/// `off` (any casing) are today's exact behaviour, `1`/`on` the merge,
+/// `verify` the merge with the counts line.
+fn merge_setting(value: Option<&str>) -> Merge {
+    match value.map(str::trim) {
+        Some("verify") => Merge::Verify,
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") => Merge::On,
+        _ => Merge::Off,
+    }
+}
+
+fn merge_mode() -> Merge {
+    static MODE: std::sync::OnceLock<Merge> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref());
+        match mode {
+            Merge::Verify => {
+                tracing::warn!("LARP_BARRIER_MERGE=verify: global barriers merged, with input/output counts in the barriers line");
+            }
+            Merge::On => {
+                tracing::warn!("LARP_BARRIER_MERGE: global barriers merged (same-sync union, subsumption)");
+            }
+            Merge::Off => {}
+        }
+        mode
+    })
+}
+
+// Counters of the verify line: globals offered to and left by the merge,
+// and the title barrier calls it ran on (all relaxed).
+static MERGE_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MERGE_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MERGE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn count_merge(input: usize, output: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    MERGE_IN.fetch_add(input as u64, Relaxed);
+    MERGE_OUT.fetch_add(output as u64, Relaxed);
+    MERGE_CALLS.fetch_add(1, Relaxed);
+}
+
 /// Counters of what the narrowing and the deferral did, reported with the
 /// depth twins' line ([`periodic_scope`]).
 pub(crate) static SCOPE: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
@@ -324,7 +379,8 @@ fn count_globals(cause: usize, n: usize) {
 /// of it happened.
 pub(crate) fn periodic_scope() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !SCOPE.iter().chain(GLOBAL_CAUSES.iter()).any(|v| v.load(Relaxed) != 0) {
+    let merging = merge_mode() == Merge::Verify && MERGE_CALLS.load(Relaxed) != 0;
+    if !merging && !SCOPE.iter().chain(GLOBAL_CAUSES.iter()).any(|v| v.load(Relaxed) != 0) {
         return;
     }
     static LAST: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> = std::sync::OnceLock::new();
@@ -377,6 +433,14 @@ pub(crate) fn periodic_scope() {
         c(GC_UNREAD_GROUP),
         c(GC_OTHER),
     );
+    if merging {
+        let (calls, input, output) =
+            (MERGE_CALLS.load(Relaxed), MERGE_IN.load(Relaxed), MERGE_OUT.load(Relaxed));
+        tracing::info!(
+            "barriers: merge verify: {calls} title barrier calls, {input} global barriers in, {output} out ({} merged away)",
+            input.saturating_sub(output),
+        );
+    }
 }
 
 /// Set for good once any graphics or mesh pipeline whose shaders can store
@@ -1298,6 +1362,115 @@ fn global_subsumes(big: Global, small: Global) -> bool {
 }
 
 fn coalesce_globals(kept: &mut Vec<Global>) {
+    match merge_mode() {
+        Merge::Off => coalesce_globals_plain(kept),
+        mode => {
+            let input = kept.len();
+            merge_globals(kept);
+            if mode == Merge::Verify {
+                count_merge(input, kept.len());
+            }
+        }
+    }
+}
+
+/// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
+/// sync slot). Split halves must keep identical access pairs and stay
+/// paired (Microsoft's D3D12 Enhanced Barriers spec, "Split Barriers"), so
+/// they are never merged, never used to cover another entry, and never
+/// dropped by subsumption.
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
+/// The union of two access masks for a merged barrier, or `None` when
+/// either is `NO_ACCESS`: a `NO_ACCESS` side flushes and invalidates
+/// nothing, so unioning it with a real access would invent work the entry
+/// never asked for. `COMMON` absorbs any specific access.
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+/// `LARP_BARRIER_MERGE=1|on`: the globals' coalescing as ported from
+/// vodka `505b2e62` (the same-sync merge and subsumption pass of its
+/// `barriers.rs`), on this crate's own coverage tests ([`sync_covers`],
+/// [`access_covers`], [`global_subsumes`]). Entries with identical sync
+/// masks first merge by unioning both access slots -- only where neither
+/// side is `NO_ACCESS` and the combined pair is still one D3D12 takes in a
+/// global barrier ([`Global::global_takes`]) -- and an entry then drops
+/// when another entry in the same call covers it on both sync and both
+/// access slots. Split entries take no part in either step, and a `FULL`
+/// collapse keeps them beside it. Exact duplicates keep the first.
+fn merge_globals(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        // `FULL` covers every non-split entry; split halves keep their
+        // pairing beside it.
+        let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
+        kept.clear();
+        kept.push(FULL);
+        kept.extend(splits);
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<Global>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut merged = SCRATCH.with_borrow_mut(std::mem::take);
+    merged.clear();
+    // 1. Merge entries with identical sync masks when neither side is
+    //    `NO_ACCESS` and the combined access pair still satisfies
+    //    `Global::global_takes()`.
+    for &g in kept.iter() {
+        if has_split(g) {
+            merged.push(g);
+            continue;
+        }
+        let mut combined = false;
+        for prev in &mut merged {
+            if has_split(*prev) {
+                continue;
+            }
+            if prev.sync == g.sync
+                && let (Some(a0), Some(a1)) = (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+            {
+                let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                if candidate.global_takes() {
+                    *prev = candidate;
+                    combined = true;
+                    break;
+                }
+            }
+        }
+        if !combined {
+            merged.push(g);
+        }
+    }
+    // 2. Drop entries covered on both sync and both access slots by another
+    //    entry in the same call (exact duplicates keep the first). Split
+    //    entries are neither dropped nor coverers.
+    kept.clear();
+    for (i, &g) in merged.iter().enumerate() {
+        let covered = !has_split(g)
+            && merged.iter().enumerate().any(|(j, &other)| {
+                i != j && !(g == other && i < j) && !has_split(other) && global_subsumes(other, g)
+            });
+        if !covered {
+            kept.push(g);
+        }
+    }
+    merged.clear();
+    SCRATCH.with_borrow_mut(|s| *s = merged);
+}
+
+/// The coalescing as it ran before `LARP_BARRIER_MERGE` (its exact
+/// behaviour with the switch unset): same-sync union of the access bits,
+/// subsumption on both slots, `FULL` collapse.
+fn coalesce_globals_plain(kept: &mut Vec<Global>) {
     if kept.len() <= 1 {
         return;
     }
@@ -3268,5 +3441,108 @@ mod coalesce_tests {
         let mut kept = vec![narrow, copy];
         coalesce_globals(&mut kept);
         assert_eq!(kept, vec![narrow, copy]);
+    }
+
+    #[test]
+    fn barrier_merge_switch_values() {
+        assert_eq!(merge_setting(None), Merge::Off);
+        assert_eq!(merge_setting(Some("")), Merge::Off);
+        assert_eq!(merge_setting(Some("0")), Merge::Off);
+        assert_eq!(merge_setting(Some("off")), Merge::Off);
+        assert_eq!(merge_setting(Some(" 0 ")), Merge::Off);
+        assert_eq!(merge_setting(Some("1")), Merge::On);
+        assert_eq!(merge_setting(Some("on")), Merge::On);
+        assert_eq!(merge_setting(Some("verify")), Merge::Verify);
+    }
+
+    #[test]
+    fn merge_access_never_unions_no_access() {
+        assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE), None);
+        assert_eq!(merge_access(ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS), None);
+        assert_eq!(merge_access(ACCESS_COMMON, ACCESS_SHADER_RESOURCE), Some(ACCESS_COMMON));
+        assert_eq!(
+            merge_access(ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE),
+            Some(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE)
+        );
+    }
+
+    #[test]
+    fn merge_globals_merges_same_sync_and_prunes_subsumed() {
+        // Ported from vodka 505b2e62.
+        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let g2 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };
+        let g3 = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let no_acc = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let incompatible = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE] };
+
+        // Same-sync compatible accesses merge into one barrier.
+        let mut mergeable = vec![g1, g2];
+        merge_globals(&mut mergeable);
+        assert_eq!(
+            mergeable,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            }]
+        );
+
+        // `ACCESS_NO_ACCESS` and layout-incompatible pairs are preserved separately:
+        // nothing merges into them and nothing covers them.
+        let mut preserve = vec![g1, no_acc, incompatible];
+        merge_globals(&mut preserve);
+        assert_eq!(preserve, vec![g1, no_acc, incompatible]);
+
+        // Broader aggregate sync + same access subsumes the narrower entry.
+        let mut subsumed = vec![g1, g3];
+        merge_globals(&mut subsumed);
+        assert_eq!(subsumed, vec![g3]);
+    }
+
+    #[test]
+    fn merge_globals_preserves_no_access_and_split_entries() {
+        // Ported from vodka 505b2e62.
+        let no_acc = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let common = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] };
+        let mut keep_no_access = vec![no_acc, common];
+        merge_globals(&mut keep_no_access);
+        assert_eq!(keep_no_access, vec![no_acc, common]);
+
+        // Split halves are never merged (identical sync, unionable accesses)
+        // and never dropped, even beside a broader non-split entry; a split
+        // entry is also never a coverer for a narrower non-split entry.
+        let split_a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let split_b = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };
+        let broad = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let narrow = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut splits = vec![split_a, split_b];
+        merge_globals(&mut splits);
+        assert_eq!(splits, vec![split_a, split_b]);
+        let mut split_beside_broad = vec![split_a, broad];
+        merge_globals(&mut split_beside_broad);
+        assert_eq!(split_beside_broad, vec![split_a, broad]);
+        let mut split_not_coverer = vec![narrow, split_a];
+        merge_globals(&mut split_not_coverer);
+        assert_eq!(split_not_coverer, vec![narrow, split_a]);
+        // FULL collapses non-split entries but keeps split halves.
+        let mut full_with_split = vec![narrow, FULL, split_a];
+        merge_globals(&mut full_with_split);
+        assert_eq!(full_with_split, vec![FULL, split_a]);
+    }
+
+    #[test]
+    fn merge_globals_common_absorbs_and_half_coverage_keeps() {
+        // ACCESS_COMMON on the covering entry subsumes a specific access.
+        let specific = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let common = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let mut via_common = vec![specific, common];
+        merge_globals(&mut via_common);
+        assert_eq!(via_common, vec![common]);
+
+        // Coverage must hold on BOTH sync and BOTH access slots: a broader
+        // SyncBefore alone does not drop the narrower entry.
+        let half = Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let mut not_covered = vec![specific, half];
+        merge_globals(&mut not_covered);
+        assert_eq!(not_covered, vec![specific, half]);
     }
 }
