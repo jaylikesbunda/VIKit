@@ -417,6 +417,16 @@ impl StageRow {
     pub(crate) fn wait_at(&self) -> Option<u32> {
         self.split.then_some(self.wait_at)
     }
+    /// (`LARP_HITCH_REPORT`) The stage and split columns by name, for the
+    /// hitch report's one line; the split's only when it ran this frame.
+    pub(crate) fn named(&self) -> Vec<(&'static str, f32)> {
+        const STAGES: [&str; STAMPS] = ["sleep", "sim", "build", "handover", "submit", "present", "between"];
+        let mut out: Vec<(&'static str, f32)> = STAGES.iter().enumerate().map(|(i, name)| (*name, self.ms[i])).collect();
+        if self.split {
+            out.extend(split::NAMES.iter().enumerate().map(|(i, name)| (*name, self.ms[STAMPS + i])));
+        }
+        out
+    }
 }
 
 const RING: usize = 16;

@@ -93,12 +93,28 @@ fn sampling() -> bool {
     mode() == 2
 }
 
+/// Whether `LARP_HITCH_REPORT=1`: one line for every frame over 50 ms, with
+/// the split's counters kept behind it (as `LARP_SUBMIT_SPLIT=report` keeps
+/// them). Read once; unset changes nothing.
+pub(crate) fn hitch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HITCH_REPORT").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// 0 off, 1 `report`, 2 `sample`; read once.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let text = std::env::var("LARP_SUBMIT_SPLIT").unwrap_or_default().trim().to_ascii_lowercase();
         match text.as_str() {
+            "" if hitch_on() => {
+                tracing::info!(
+                    "LARP_HITCH_REPORT=1: a line for every frame over 50 ms, naming the split's longest waits and calls \
+                     by thread and place (the counters of LARP_SUBMIT_SPLIT=report run behind it); no change of behaviour"
+                );
+                crate::stall::on_exit(at_exit);
+                1
+            }
             "" | "0" | "off" => 0,
             "report" | "sample" => {
                 tracing::info!(
