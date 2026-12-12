@@ -36,8 +36,10 @@ pub(crate) enum Call {
     Draw,
     Dispatch,
     ExecuteIndirect,
+    ListClose,
+    ExecuteCommandLists,
 }
-const CALLS: usize = Call::ExecuteIndirect as usize + 1;
+const CALLS: usize = Call::ExecuteCommandLists as usize + 1;
 const NAMES: [&str; CALLS] = [
     "SetPipelineState",
     "SetGraphicsRootSignature",
@@ -58,6 +60,8 @@ const NAMES: [&str; CALLS] = [
     "draws",
     "dispatches",
     "ExecuteIndirect",
+    "list Close",
+    "ExecuteCommandLists",
 ];
 
 /// One call in this many of each type is timed.
@@ -130,8 +134,8 @@ pub(crate) fn roots(n: u32) {
 
 /// The `host calls:` line of the 5 s report. Nothing is printed with the
 /// switch off.
-pub(crate) fn report(frames: f64, draws: f64) {
-    if !on() || frames <= 0.0 {
+pub(crate) fn report(seconds: f64, draws: f64) {
+    if !on() || seconds <= 0.0 {
         return;
     }
     static HZ: OnceLock<f64> = OnceLock::new();
@@ -143,7 +147,7 @@ pub(crate) fn report(frames: f64, draws: f64) {
         }
         (tsc() - before) as f64 / at.elapsed().as_secs_f64()
     });
-    let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+    let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / seconds;
     let mut issued = Vec::with_capacity(CALLS);
     let mut skipped = Vec::with_capacity(CALLS);
     let mut us = Vec::with_capacity(CALLS);
@@ -152,7 +156,7 @@ pub(crate) fn report(frames: f64, draws: f64) {
         skipped.push(per_frame(&SKIPPED[call]));
         let ticks = TICKS[call].swap(0, Relaxed) as f64;
         let n = TIMED[call].swap(0, Relaxed) as f64;
-        us.push(if n > 0.0 { ticks / n * 1e6 / hz / frames } else { 0.0 });
+        us.push(if n > 0.0 { ticks / n * 1e6 / hz / seconds } else { 0.0 });
     }
     let total_us: f64 = us.iter().sum();
     let total_calls: f64 = issued.iter().sum();
@@ -184,10 +188,147 @@ pub(crate) fn report(frames: f64, draws: f64) {
         }
     }
     tracing::info!(
-        "host calls (LARP_TABLE_REUSE) per frame, the last 5 s ({frames:.0} frames): {:.1} calls a draw; root \
+        "host calls (LARP_TABLE_REUSE) per second (wall clock), the last {seconds:.1} s: {:.1} calls a draw; root \
          parameters set a draw: mean {mean:.1}, p90 {p90}; {text}",
         if draws > 0.0 { total_calls / draws } else { 0.0 }
     );
+    thread_cpu();
+}
+
+/// The groups of the thread CPU census.
+const CPU_GROUPS: [&str; 4] = ["NVIDIA driver", "ours (lanes/workers)", "title", "other"];
+
+/// Once in five seconds: the CPU time of every thread of the process, by the
+/// module its start address is in. GetThreadTimes is the time the OS charged
+/// to the thread (100 ns); the delta since the last census is the window's.
+pub(crate) fn thread_cpu() {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<Option<(Instant, [u64; CPU_GROUPS.len()])>>> = OnceLock::new();
+    let lock = LAST.get_or_init(|| Mutex::new(None));
+    {
+        let last = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, _)) = &*last
+            && at.elapsed().as_secs_f64() < 5.0
+        {
+            return;
+        }
+    }
+    let (total, threads) = thread_times();
+    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(before) = last.as_ref().map(|(_, t)| *t) else {
+        // The first census has nothing to subtract: keep it as the base.
+        *last = Some((Instant::now(), total));
+        return;
+    };
+    *last = Some((Instant::now(), total));
+    let text = (0..CPU_GROUPS.len())
+        .map(|i| {
+            format!(
+                "{} {:.1} ms ({} threads)",
+                CPU_GROUPS[i],
+                total[i].saturating_sub(before[i]) as f64 / 1e4,
+                threads[i]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!("thread cpu (LARP_TABLE_REUSE), since the last census: {text}");
+}
+
+/// CPU time per [`CPU_GROUPS`] group (100 ns units) and the thread count of
+/// each, from a snapshot of the process's threads.
+fn thread_times() -> ([u64; CPU_GROUPS.len()], [u64; CPU_GROUPS.len()]) {
+    use std::ffi::c_void;
+    use std::mem::zeroed;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HMODULE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION,
+    };
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
+    fn time(t: &FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+    fn group(start: usize) -> usize {
+        if start == 0 {
+            return 3;
+        }
+        // SAFETY: a query of this process's memory at a thread's start.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        if unsafe { VirtualQuery(start as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return 3;
+        }
+        let mut name = [0u16; 260];
+        // SAFETY: a module base of the process and room for 260 units.
+        let n = unsafe { GetModuleFileNameW(mbi.AllocationBase as HMODULE, name.as_mut_ptr(), name.len() as u32) };
+        let name = String::from_utf16_lossy(&name[..n as usize]).to_ascii_lowercase();
+        if name.contains("nvwgf2um") || name.contains("nvgpucomp") || name.contains("nvldum") || name.contains("nvoglv") {
+            0
+        } else if name.contains("larp") {
+            1
+        } else if name.contains("ntdll")
+            || name.contains("kernel32")
+            || name.contains("kernelbase")
+            || name.contains("win32u")
+            || name.contains("ucrt")
+            || name.contains("vcruntime")
+            || name.contains("msvc")
+        {
+            3
+        } else {
+            2
+        }
+    }
+    let mut cpu = [0u64; CPU_GROUPS.len()];
+    let mut threads = [0u64; CPU_GROUPS.len()];
+    // SAFETY: a snapshot of the process's threads.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return (cpu, threads);
+    }
+    // SAFETY: the struct is plain data, zeroed then sized as the API asks.
+    let mut entry: THREADENTRY32 = unsafe { zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    // SAFETY: the snapshot and a sized entry.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let pid = unsafe { GetCurrentProcessId() };
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: a thread id of this process.
+            let thread = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID) };
+            if !thread.is_null() {
+                // SAFETY: an open thread handle and plain out-parameters.
+                unsafe {
+                    let (mut made, mut gone, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+                        (zeroed(), zeroed(), zeroed(), zeroed());
+                    let mut start: usize = 0;
+                    NtQueryInformationThread(
+                        thread,
+                        ThreadQuerySetWin32StartAddress,
+                        &mut start as *mut usize as *mut c_void,
+                        std::mem::size_of::<usize>() as u32,
+                        std::ptr::null_mut(),
+                    );
+                    let g = group(start);
+                    threads[g] += 1;
+                    if GetThreadTimes(thread, &mut made, &mut gone, &mut kernel, &mut user) != 0 {
+                        cpu[g] += time(&kernel) + time(&user);
+                    }
+                    CloseHandle(thread);
+                }
+            }
+        }
+        // SAFETY: the snapshot and a sized entry.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the snapshot handle.
+    unsafe { CloseHandle(snapshot) };
+    (cpu, threads)
 }
 
 #[cfg(test)]

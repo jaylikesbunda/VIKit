@@ -220,11 +220,11 @@ pub(crate) fn draw(key: Key, vary: Vary, name: impl FnOnce() -> Option<&'static 
 
 /// The `draw runs:` line of the 5 s report. Nothing is printed with the
 /// switch off.
-pub(crate) fn report(frames: f64) {
-    if !on() || frames <= 0.0 {
+pub(crate) fn report(seconds: f64) {
+    if !on() || seconds <= 0.0 {
         return;
     }
-    let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+    let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / seconds;
     let draws = per_frame(&DRAWS);
     let runs = per_frame(&RUNS);
     let runs2 = per_frame(&RUNS2);
@@ -259,11 +259,11 @@ pub(crate) fn report(frames: f64) {
     let top = top
         .iter()
         .take(10)
-        .map(|(_, n, name)| format!("{} {:.0}", name, *n as f64 / frames))
+        .map(|(_, n, name)| format!("{} {:.0}", name, *n as f64 / seconds))
         .collect::<Vec<_>>()
         .join(", ");
     tracing::info!(
-        "draw runs (LARP_TABLE_REUSE) per frame, the last 5 s ({frames:.0} frames): {draws:.0} draws in \
+        "draw runs (LARP_TABLE_REUSE) per second (wall clock), the last {seconds:.1} s: {draws:.0} draws in \
          {runs:.0} runs; {draws2:.0} draws ({share:.1}%) in {runs2:.0} runs of 2 or more; run lengths: \
          {lengths}; mean run {mean:.2}; varying inside runs: {varies}; what breaks runs: {breaks}; host calls \
          saved if each run of 2+ were one ExecuteIndirect: {saved:.0}; top pipelines by draws in runs: {top}",

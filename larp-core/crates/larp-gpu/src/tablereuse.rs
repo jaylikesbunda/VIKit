@@ -675,8 +675,8 @@ pub(crate) fn finish(
 
 /// The `table reuse:` line of the 5 s report, and a new window. Nothing is
 /// printed with the switch off.
-pub(crate) fn report(frames: f64) {
-    if !on() || frames <= 0.0 {
+pub(crate) fn report(seconds: f64) {
+    if !on() || seconds <= 0.0 {
         return;
     }
     static HZ: OnceLock<f64> = OnceLock::new();
@@ -688,7 +688,7 @@ pub(crate) fn report(frames: f64) {
         }
         (tsc() - before) as f64 / at.elapsed().as_secs_f64()
     });
-    let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+    let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / seconds;
     let share = |a: f64, b: f64| if b > 0.0 { a / b * 100.0 } else { 0.0 };
     let seen = per_frame(&SEEN);
     let reuse = per_frame(&REASON[Reason::Reuse as usize]);
@@ -710,15 +710,15 @@ pub(crate) fn report(frames: f64) {
         .iter()
         .zip(GAP_NAMES)
         .filter_map(|(n, name)| {
-            let n = n.swap(0, Relaxed) as f64 / frames;
+            let n = n.swap(0, Relaxed) as f64 / seconds;
             (n > 0.0).then(|| format!("{name}: {n:.0}"))
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let us = TICKS.swap(0, Relaxed) as f64 * 1e6 / hz / frames;
-    let calls = CALLS.swap(0, Relaxed) as f64 / frames;
+    let us = TICKS.swap(0, Relaxed) as f64 * 1e6 / hz / seconds;
+    let calls = CALLS.swap(0, Relaxed) as f64 / seconds;
     tracing::info!(
-        "table reuse (LARP_TABLE_REUSE) per frame, the last 5 s ({frames:.0} frames): {seen:.0} table builds and \
+        "table reuse (LARP_TABLE_REUSE) per second (wall clock), the last {seconds:.1} s: {seen:.0} table builds and \
          binds; {reuse:.0} would reuse ({reuse_share:.1}%), {other:.0} of them in another host list (per-list slots: \
          not reusable there without long-lived ones); changed: {written:.0} the table was written, {released:.0} a \
          resource was released, {memory:.0} a host copy changed, {overflow:.0} a change log overflowed, {layout:.0} \
@@ -746,7 +746,7 @@ pub(crate) fn report(frames: f64) {
     let bind_bc = per_frame(&BIND_ONLY_BC);
     let bind_entries = [per_frame(&BIND_ENTRIES[0]), per_frame(&BIND_ENTRIES[1])];
     tracing::info!(
-        "table reuse entries (LARP_TABLE_REUSE) per frame: first sights with no content match: {nearest:.0} \
+        "table reuse entries (LARP_TABLE_REUSE) per second (wall clock): first sights with no content match: {nearest:.0} \
          compared with the nearest entry of their layout ({nearest_none:.0} had none), differing entries: \
          {nt:.0} texture/sampler, {nb:.0} buffer window, {nc:.0} constant address, {no:.0} other; {nearest_bc:.0} \
          tables whose only differences are buffer or constant (their texture entries match); entries reusable at \
