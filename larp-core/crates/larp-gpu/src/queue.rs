@@ -1124,8 +1124,57 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// What a present needs once it is queued behind the frame's submissions
+/// (`LARP_ASYNC_SUBMIT`): the host copies keep the pictures alive after the
+/// title's present call has returned. `resource` is only a diagnostic name.
+pub(crate) struct PresentInput {
+    shown: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    resource: usize,
+    over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+// SAFETY: the host copies are D3D12 objects (free-threaded); the title's
+// thread gives up the input when it queues it, and only the ordered thread
+// uses it afterwards.
+unsafe impl Send for PresentInput {}
+
+/// Reads the title's plane parameters while they are valid and keeps the
+/// host textures the present will need.
+fn capture_present(planes: u32, plane_parameters: *const Plane) -> PresentInput {
+    let mut input = PresentInput {
+        shown: None,
+        resource: 0,
+        over: Vec::new(),
+    };
+    if planes > 0
+        // SAFETY: the title passes `planes` plane descriptions.
+        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        && plane.count > 0
+        && !plane.resources.is_null()
+        // SAFETY: the plane lists `count` resources.
+        && let resource = unsafe { *plane.resources }
+        && let Some((texture, _)) = crate::resource::host_side(resource)
+    {
+        input.resource = resource as usize;
+        input.shown = Some(texture);
+        // The planes after the first, each by its first resource.
+        input.over = (1..planes as usize)
+            // SAFETY: the title passes `planes` plane descriptions; each
+            // lists `count` resources.
+            .filter_map(|i| unsafe {
+                let plane = &*plane_parameters.add(i);
+                (plane.count > 0 && !plane.resources.is_null())
+                    .then(|| crate::resource::host_copy(*plane.resources))
+                    .flatten()
+            })
+            .collect();
+    }
+    input
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
-/// over the first (`crate::planes`).
+/// over the first (`crate::planes`). With `LARP_ASYNC_SUBMIT` the present is
+/// queued in order behind the frame's submissions; otherwise it runs here.
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -1139,10 +1188,47 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    // A present is the frame's boundary: every submission the title made
-    // before it has reached its queue (the ordered thread of
-    // `LARP_ASYNC_SUBMIT`), so what is forced below is all of it.
-    crate::asyncsubmit::flush_to_tail();
+    let input = capture_present(planes, plane_parameters);
+    // Reflex, frame-ahead numbering and pacing belong to the title's present
+    // call (and its frame's number), whether the host present itself runs
+    // here or behind the ordered submissions.
+    let presenting = input.shown.is_some() && crate::host::host().is_some();
+    let reflex = if presenting {
+        // `LARP_PACE_MS`: waits for the floor between presents, holding no lock.
+        crate::pace::before_present();
+        crate::reflex::present_begin()
+    } else {
+        0
+    };
+    if presenting && ahead::on() {
+        ahead::present_number(reflex);
+    }
+    let input = match crate::asyncsubmit::present(input) {
+        Ok(()) => {
+            if presenting {
+                crate::reflex::present_end(reflex);
+            }
+            return S_OK;
+        }
+        Err(input) => input,
+    };
+    present_body(input);
+    if presenting {
+        crate::reflex::present_end(reflex);
+    }
+    S_OK
+}
+
+/// Runs a present the ordered thread took (`LARP_ASYNC_SUBMIT`).
+pub(crate) fn run_present(input: PresentInput) {
+    present_body(input);
+}
+
+/// The present after its inputs are captured. This is the frame's boundary:
+/// everything the title made before it is before it in the ordered queue
+/// (or has already run with the switch off), so what is forced below is all
+/// of it.
+fn present_body(input: PresentInput) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1206,42 +1292,16 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+    if let Some(texture) = input.shown.as_ref()
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]
         if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+            tracing::debug!(frame, resource = ?input.resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
-            .collect();
-        // `LARP_PACE_MS`: waits for the floor between presents, holding no lock.
-        crate::pace::before_present();
-        let reflex = crate::reflex::present_begin();
-        // `LARP_FRAME_AHEAD`: the numbers must still rise present by present.
-        if ahead::on() {
-            ahead::present_number(reflex);
-        }
-        let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
+        let shown = host.present(texture, &input.over, frame);
         #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, shown);
+        blinks(frame, input.resource as This, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
@@ -1253,8 +1313,8 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     larp_tracy::frame_mark();
-    S_OK
 }
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]

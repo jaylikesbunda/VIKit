@@ -14,9 +14,10 @@
 //! it returns (the ray-tracing hooks, the upscaler passes), a list handed to
 //! another thread, and a list's release. Those still settle and are counted
 //! ([`Path`]). A fence the title queries (`GetCompletedValue`,
-//! `SetEventOnCompletion`) or signals directly flushes the ordered thread up
-//! to what could have moved it ([`flush_for_fence`], [`flush_to_tail`]), not
-//! every submission.
+//! `SetEventOnCompletion`) flushes the ordered thread only to what could
+//! have moved it ([`flush_for_fence`]). A direct fence signal is immediate,
+//! with the fence's value kept monotonic. A present is queued behind the
+//! frame's submissions, at most one frame ahead.
 //!
 //! `LARP_ASYNC_SUBMIT=verify` behaves like `=1` and adds a line every five
 //! seconds: submissions, hooks and passes queued against those still
@@ -106,6 +107,9 @@ struct State<J> {
     done: u64,
     /// Signals not run yet: fence address, value, sequence number.
     pending: Vec<(usize, u64, u64)>,
+    /// The present not run yet, if one is queued or executing. At most one
+    /// is allowed: the next title present waits for it first.
+    present: Option<u64>,
     /// Times a job ran out of its sequence (must stay 0).
     violations: u64,
 }
@@ -117,6 +121,7 @@ impl<J> State<J> {
             next: 0,
             done: 0,
             pending: Vec::new(),
+            present: None,
             violations: 0,
         }
     }
@@ -142,16 +147,19 @@ impl<J> State<J> {
         }
         self.done = seq + 1;
         self.pending.retain(|&(_, _, at)| at > seq);
+        if self.present == Some(seq) {
+            self.present = None;
+        }
     }
 
     /// The sequence number to wait for so that every pending signal of
     /// `fence` that could reach `value` (any signal on it, if `None`) has
     /// run: the earliest such signal.
-    fn target(&self, fence: usize, value: Option<u64>) -> Option<u64> {
+    fn target(&self, fence: usize, value: Option<u64>, current: u64) -> Option<u64> {
         let matching = self
             .pending
             .iter()
-            .filter(|&&(f, v, _)| f == fence && value.is_none_or(|want| v >= want))
+            .filter(|&&(f, v, _)| f == fence && v > current && value.is_none_or(|want| v >= want))
             .map(|&(_, _, seq)| seq);
         match value {
             // A query for a value: the earliest signal that reaches it.
@@ -159,11 +167,6 @@ impl<J> State<J> {
             // A query for the value as it is: everything signalled before now.
             None => matching.max(),
         }
-    }
-
-    /// The last sequence number given out (for a flush to now), if any.
-    fn tail(&self) -> Option<u64> {
-        self.next.checked_sub(1)
     }
 }
 
@@ -187,6 +190,8 @@ enum Job {
         fence: crate::fence::FenceRef,
         value: u64,
     },
+    /// The frame's present, after the submissions the title made before it.
+    Present(crate::queue::PresentInput),
 }
 
 static LOCK: Mutex<State<Job>> = Mutex::new(State::new());
@@ -234,25 +239,38 @@ fn executor() {
         };
         let began = std::time::Instant::now();
         EXECUTOR.with(|at| at.set(true));
-        run(job);
+        let waited = run(job);
         EXECUTOR.with(|at| at.set(false));
-        EXEC_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let taken = began.elapsed().as_nanos() as u64;
+        EXEC_NS.fetch_add(taken.saturating_sub(waited), Ordering::Relaxed);
+        EXEC_WAIT_NS.fetch_add(waited, Ordering::Relaxed);
         lock().done(seq);
         MOVED.notify_all();
     }
 }
 
-fn run(job: Job) {
+/// Runs `job`; returns how much of its time was spent waiting for lane
+/// capture rather than doing ordered work.
+fn run(job: Job) -> u64 {
     match job {
         Job::Submit { queue, kind, group } => {
+            let began = std::time::Instant::now();
             let parts = group.wait();
+            let waited = began.elapsed().as_nanos() as u64;
             crate::queue::run_captured_submission(&queue, kind, combine(parts));
+            waited
         }
         Job::Signal { queue, fence, value } => {
             crate::queue::run_signal_body(queue.get(), fence.as_this(), value);
+            0
         }
         Job::Wait { queue, fence, value } => {
             crate::queue::run_wait_body(queue.get(), fence.as_this(), value);
+            0
+        }
+        Job::Present(input) => {
+            crate::queue::run_present(input);
+            0
         }
     }
 }
@@ -435,6 +453,33 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) -> bool {
     true
 }
 
+/// Queues the frame's present behind everything the title made before it.
+/// At most one present may be outstanding: if the last one is still queued
+/// or executing, the ordered thread is a whole frame behind and this call
+/// waits for it. Returns false with the switch off (the caller presents at
+/// once).
+pub(crate) fn present(input: crate::queue::PresentInput) -> Result<(), crate::queue::PresentInput> {
+    if !enabled() {
+        return Err(input);
+    }
+    let began = std::time::Instant::now();
+    let mut state = lock();
+    let behind = state.present.is_some();
+    PRESENT_DEPTH.fetch_add(u64::from(behind), Ordering::Relaxed);
+    PRESENT_DEPTH_N.fetch_add(1, Ordering::Relaxed);
+    if let Some(seq) = state.present {
+        PRESENT_WAITS.fetch_add(1, Ordering::Relaxed);
+        while state.done <= seq {
+            state = MOVED.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        PRESENT_WAIT_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let seq = state.push(Job::Present(input));
+    state.present = Some(seq);
+    MOVED.notify_one();
+    Ok(())
+}
+
 /// Waits until every pending signal of `fence` that could reach `value`
 /// (any, if `None`) has run. A query of the title's calls this first, so it
 /// sees no value before the work before it.
@@ -443,7 +488,11 @@ pub(crate) fn flush_for_fence(fence: This, value: Option<u64>) {
         return;
     }
     let began = std::time::Instant::now();
-    let target = lock().target(fence as usize, value);
+    let current = crate::fence::value(fence);
+    if value.is_some_and(|want| current >= want) {
+        return;
+    }
+    let target = lock().target(fence as usize, value, current);
     let Some(target) = target else { return };
     let mut state = lock();
     while state.done <= target {
@@ -451,24 +500,6 @@ pub(crate) fn flush_for_fence(fence: This, value: Option<u64>) {
     }
     FENCE_FLUSHES.fetch_add(1, Ordering::Relaxed);
     FENCE_FLUSH_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-}
-
-/// Waits until every job the title made before now has run. A direct fence
-/// signal of the title's calls this first: it must not set a value before
-/// the work before it (and no later job may set a lower one after it).
-pub(crate) fn flush_to_tail() {
-    if !enabled() || in_executor() || crate::lane::on_lane() {
-        return;
-    }
-    let began = std::time::Instant::now();
-    let target = lock().tail();
-    let Some(target) = target else { return };
-    let mut state = lock();
-    while state.done <= target {
-        state = MOVED.wait(state).unwrap_or_else(|e| e.into_inner());
-    }
-    FLUSHES.fetch_add(1, Ordering::Relaxed);
-    FLUSH_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 // Counters of the verify line (all relaxed; zeroed by it).
@@ -479,6 +510,11 @@ static QUEUED_WAITS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_NS: AtomicU64 = AtomicU64::new(0);
 static ENQUEUE_NS: AtomicU64 = AtomicU64::new(0);
 static EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static EXEC_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAITS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_DEPTH: AtomicU64 = AtomicU64::new(0);
+static PRESENT_DEPTH_N: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_NS: AtomicU64 = AtomicU64::new(0);
 static FENCE_FLUSHES: AtomicU64 = AtomicU64::new(0);
@@ -511,10 +547,18 @@ fn verify_line() {
         QUEUED_SIGNALS.swap(0, Ordering::Relaxed),
         QUEUED_WAITS.swap(0, Ordering::Relaxed),
     );
-    let (capture, exec) = (
+    let (capture, exec, exec_wait) = (
         CAPTURE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
         EXEC_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+        EXEC_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
     );
+    let (present_waits, present_wait_ms) = (
+        PRESENT_WAITS.swap(0, Ordering::Relaxed),
+        PRESENT_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+    );
+    let depth_n = PRESENT_DEPTH_N.swap(0, Ordering::Relaxed);
+    let depth_sum = PRESENT_DEPTH.swap(0, Ordering::Relaxed);
+    let present_depth = if depth_n == 0 { 0.0 } else { depth_sum as f64 / depth_n as f64 };
     let enqueue = ENQUEUE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
     let (flushes, flush_ms) = (
         FLUSHES.swap(0, Ordering::Relaxed),
@@ -546,7 +590,7 @@ fn verify_line() {
     tracing::info!(
         "async submit verify: submissions queued {submitted}; queue signals queued {signals}; queue waits queued {waits}; \
          title thread before {:.2} ms a frame (settled), after {:.2} ms a frame (enqueue); \
-         lane capture {:.2} ms a frame; execution {:.2} ms a frame; \
+         lane capture {:.2} ms a frame; execution {:.2} ms a frame plus {:.2} ms waiting for capture; present waits {present_waits} ({present_wait_ms:.2} ms, {:.2} ms a frame); queue depth {present_depth:.2} frames; \
          fence-query flushes {fence_flushes} ({fence_flush_ms:.2} ms); \
          other flushes {flushes} ({flush_ms:.2} ms); order violations {violations}; \
          settled by reason:{by_why}",
@@ -554,6 +598,8 @@ fn verify_line() {
         enqueue / frames,
         capture / frames,
         exec / frames,
+        exec_wait / frames,
+        present_wait_ms / frames,
     );
 }
 
@@ -584,17 +630,17 @@ mod tests {
         let signal = state.push("signal fence");
         state.note_signal(0xF0, 7, signal);
         // A query for 7 waits for the signal, not for the work alone.
-        assert_eq!(state.target(0xF0, Some(7)), Some(signal));
+        assert_eq!(state.target(0xF0, Some(7), 0), Some(signal));
         let (seq, _) = state.take().unwrap();
         assert_eq!(seq, work);
         state.done(seq);
         // The signal has not run: the query still waits.
-        assert_eq!(state.target(0xF0, Some(7)), Some(signal));
+        assert_eq!(state.target(0xF0, Some(7), 0), Some(signal));
         let (seq, _) = state.take().unwrap();
         assert_eq!(seq, signal);
         state.done(seq);
         // Run: nothing left to wait for.
-        assert_eq!(state.target(0xF0, Some(7)), None);
+        assert_eq!(state.target(0xF0, Some(7), 0), None);
         assert_eq!(state.violations, 0);
     }
 
@@ -609,13 +655,13 @@ mod tests {
         state.note_signal(0xAA, 7, seven);
         state.push(3);
         // 4 is reached by the 5 signal; 6 by the 7; 4 on another fence by none.
-        assert_eq!(state.target(0xAA, Some(4)), Some(five));
-        assert_eq!(state.target(0xAA, Some(6)), Some(seven));
-        assert_eq!(state.target(0xAA, Some(8)), None);
-        assert_eq!(state.target(0xBB, Some(1)), None);
+        assert_eq!(state.target(0xAA, Some(4), 0), Some(five));
+        assert_eq!(state.target(0xAA, Some(6), 0), Some(seven));
+        assert_eq!(state.target(0xAA, Some(8), 0), None);
+        assert_eq!(state.target(0xBB, Some(1), 0), None);
         // A query of the fence's value as it is (no value) waits for every
         // pending signal, the latest here.
-        assert_eq!(state.target(0xAA, None), Some(seven));
+        assert_eq!(state.target(0xAA, None, 0), Some(seven));
     }
 
     #[test]

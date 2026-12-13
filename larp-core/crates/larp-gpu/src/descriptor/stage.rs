@@ -561,10 +561,60 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`LOG`] of them in a ring a reader scans without a lock. One
+/// writer at a time fills a slot and only then publishes its count in
+/// [`SEQ`]; the slot's version is the count times two (odd while the slot
+/// is being written), so a reader either sees the whole entry or says it is
+/// gone. Writers are rare; readers ask on every table bind.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGED_CALLS: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGE_WRITE: Mutex<()> = Mutex::new(());
+static CHANGE_VERSION: [AtomicU64; LOG] = [const { AtomicU64::new(0) }; LOG];
+static CHANGE_START: [AtomicU64; LOG] = [const { AtomicU64::new(0) }; LOG];
+static CHANGE_END: [AtomicU64; LOG] = [const { AtomicU64::new(0) }; LOG];
+
+/// A coarse generation of 4 KiB pages, hashed into this many buckets. A
+/// table memo keeps the sum of its watched pages' generations; because the
+/// generations only increase, the same sum means no watched page was told
+/// changed (a collision only costs a precise scan). Watches spanning more
+/// than [`CHANGE_FILTER_PAGES`] pages do not use the filter.
+const CHANGE_BUCKETS: usize = 1 << 12;
+const CHANGE_PAGE: u64 = 1 << 12;
+const CHANGE_FILTER_PAGES: u64 = 128;
+static CHANGE_PAGE_GEN: [AtomicU64; CHANGE_BUCKETS] = [const { AtomicU64::new(0) }; CHANGE_BUCKETS];
+/// Told changes spanning more than the filter keeps exact pages for.
+static LARGE_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn change_bucket(page: u64) -> usize {
+    (page as usize).wrapping_mul(0x9E37_79B9) & (CHANGE_BUCKETS - 1)
+}
+
+/// [`LARGE_CHANGES`], for a memo's fast-path stamp.
+pub(crate) fn large_changes() -> u64 {
+    LARGE_CHANGES.load(Relaxed)
+}
+
+/// The page-generation sum of `watches`, or `None` when one spans too many
+/// pages for the filter. Equality is a conservative proof that no watched
+/// page changed; inequality only means the precise log must be asked.
+pub(crate) fn watch_generation_sum(watches: &[(u64, u64)]) -> Option<u64> {
+    let mut sum = 0u64;
+    for &(start, end) in watches {
+        if start >= end {
+            continue;
+        }
+        let first = start / CHANGE_PAGE;
+        let last = (end - 1) / CHANGE_PAGE;
+        let pages = last - first + 1;
+        if pages > CHANGE_FILTER_PAGES {
+            return None;
+        }
+        for page in first..=last {
+            sum = sum.wrapping_add(CHANGE_PAGE_GEN[change_bucket(page)].load(Relaxed));
+        }
+    }
+    Some(sum)
+}
 
 /// Number of `changed()` calls since the last read (for steady-state telemetry).
 pub(crate) fn take_changed_calls() -> u64 {
@@ -583,14 +633,29 @@ pub(crate) fn changed(start: u64, end: u64) {
     }
     CHANGED_CALLS.fetch_add(1, Relaxed);
     {
-        let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock: the log's counts are in order. (After the change
-        // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
+        let _write = CHANGE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the writer lock: the ring's counts are in order. The count
+        // is published after the slot, so a reader that takes it never waits
+        // for a half-written entry. (After the change itself: a making that
+        // began after this count saw the change.)
+        let seq = SEQ.load(Relaxed) + 1;
+        let slot = seq as usize & (LOG - 1);
+        CHANGE_VERSION[slot].store(seq * 2 - 1, Release);
+        CHANGE_START[slot].store(start, Relaxed);
+        CHANGE_END[slot].store(end, Relaxed);
+        CHANGE_VERSION[slot].store(seq * 2, Release);
+        // Before the count is published: a reader that sees the count must
+        // either see the generation move too, or ask the ring itself.
+        let first = start / CHANGE_PAGE;
+        let last = (end - 1) / CHANGE_PAGE;
+        if last - first + 1 > CHANGE_FILTER_PAGES {
+            LARGE_CHANGES.fetch_add(1, Relaxed);
+        } else {
+            for page in first..=last {
+                CHANGE_PAGE_GEN[change_bucket(page)].fetch_add(1, Relaxed);
+            }
         }
-        log.push_back((seq, start, end));
+        SEQ.store(seq, SeqCst);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -692,6 +757,20 @@ pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
 
+/// The ring's entry of count `seq`, or `None` if it has been overwritten
+/// (or is being written: either way the safe answer is that the log does
+/// not have it).
+fn change_at(seq: u64) -> Option<(u64, u64)> {
+    let slot = seq as usize & (LOG - 1);
+    let version = CHANGE_VERSION[slot].load(Acquire);
+    if version != seq * 2 {
+        return None;
+    }
+    let start = CHANGE_START[slot].load(Relaxed);
+    let end = CHANGE_END[slot].load(Relaxed);
+    (CHANGE_VERSION[slot].load(Acquire) == version).then_some((start, end))
+}
+
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
@@ -700,11 +779,34 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    if upto - after > LOG as u64 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    let mut out = Vec::with_capacity((upto - after) as usize);
+    for at in after + 1..=upto {
+        out.push(change_at(at)?);
+    }
+    Some(out)
+}
+
+/// Whether a change told with a count in `(after, upto]` meets what
+/// `meets` asks of its `(start, end)`: `Some(true)` at the first that does,
+/// `Some(false)` if none does, `None` if the ring no longer has them all.
+/// The scan is allocation-free and takes no lock.
+pub(crate) fn any_change_in(after: u64, upto: u64, mut meets: impl FnMut(u64, u64) -> bool) -> Option<bool> {
+    if upto <= after {
+        return Some(false);
+    }
+    if upto - after > LOG as u64 {
+        return None;
+    }
+    for at in after + 1..=upto {
+        let (start, end) = change_at(at)?;
+        if meets(start, end) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -720,8 +822,8 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    let upto = SEQ.load(SeqCst);
+    any_change_in(stamp, upto, |s, e| s < end && start < e).unwrap_or(true)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps

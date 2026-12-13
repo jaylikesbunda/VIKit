@@ -6951,10 +6951,11 @@ impl State {
             built,
         );
         let sig = probe.is_some().then(|| built.records_sig());
-        if probe.is_some() {
+        let slots_needed = probe.as_ref().is_some_and(|probe| probe.slots_needed(verify));
+        if slots_needed {
             built.slots();
         }
-        let slots: &[u64] = if probe.is_some() { &built.slots } else { &[] };
+        let slots: &[u64] = if slots_needed { &built.slots } else { &[] };
         crate::tablereuse::finish(probe, &built.records, sig, slots, verify, (built.chunk, built.offset), out.is_some());
         out
     }
