@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode 
 import { clsx } from '../utils';
 import { Icon, type IconName } from './Icon';
 
-export const inputClass = 'h-9 w-full rounded-md border border-white/[0.07] bg-ink-950/60 px-3 text-sm text-mist-100 outline-none transition placeholder:text-mist-500 hover:border-white/[0.12] focus:border-white/25';
+export const inputClass = 'h-9 w-full rounded-lg border border-white/[0.07] bg-ink-950/70 px-3 text-sm text-mist-100 shadow-[inset_0_1px_2px_rgba(0,0,0,0.3)] outline-none transition placeholder:text-mist-500 hover:border-white/[0.12] focus:border-white/25 disabled:cursor-not-allowed disabled:opacity-50';
 export const selectClass = clsx(inputClass, 'bg-ink-850');
 export const labelClass = 'mb-1.5 block text-xs font-medium text-mist-400';
 
@@ -14,12 +14,12 @@ export function Button({ variant = 'secondary', icon, size = 'md', className, ch
       type="button"
       {...rest}
       className={clsx(
-        'inline-flex shrink-0 items-center justify-center gap-2 rounded-md font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-white/30 disabled:cursor-not-allowed disabled:opacity-45',
+        'inline-flex shrink-0 items-center justify-center gap-2 rounded-lg font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-white/30 disabled:cursor-not-allowed disabled:opacity-45',
         size === 'sm' && 'h-8 px-3 text-xs',
         size === 'md' && 'h-9 px-3.5 text-sm',
         size === 'lg' && 'h-11 px-6 text-[15px]',
-        variant === 'primary' && 'bg-mist-50 text-ink-950 hover:bg-white',
-        variant === 'secondary' && 'bg-white/[0.07] text-mist-100 hover:bg-white/[0.11]',
+        variant === 'primary' && 'bg-mist-50 text-ink-950 shadow-[0_1px_2px_rgba(0,0,0,0.4)] hover:bg-white',
+        variant === 'secondary' && 'bg-white/[0.07] text-mist-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_1px_2px_rgba(0,0,0,0.25)] hover:bg-white/[0.11]',
         variant === 'ghost' && 'text-mist-300 hover:bg-white/[0.06] hover:text-mist-100',
         variant === 'danger' && 'text-red-300/90 hover:bg-red-400/10',
         className,
@@ -39,7 +39,7 @@ export function IconButton({ icon, label, className, size = 'md', ...rest }: { i
       aria-label={label}
       {...rest}
       className={clsx(
-        'inline-flex shrink-0 items-center justify-center rounded-md bg-white/[0.07] text-mist-200 outline-none transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-white/30',
+        'inline-flex shrink-0 items-center justify-center rounded-lg bg-white/[0.07] text-mist-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_1px_2px_rgba(0,0,0,0.25)] outline-none disabled:cursor-not-allowed disabled:opacity-45 transition hover:bg-white/[0.12] hover:text-white focus-visible:ring-2 focus-visible:ring-white/30',
         size === 'lg' ? 'h-11 w-11' : 'h-9 w-9',
         className,
       )}
@@ -51,7 +51,7 @@ export function IconButton({ icon, label, className, size = 'md', ...rest }: { i
 
 export function Panel({ title, action, children, className, bodyClass }: { title?: ReactNode; action?: ReactNode; children: ReactNode; className?: string; bodyClass?: string }) {
   return (
-    <section className={clsx('rounded-lg border border-white/[0.06] bg-ink-900', className)}>
+    <section className={clsx('rounded-xl border border-white/[0.06] bg-ink-900 shadow-card', className)}>
       {title && (
         <header className="flex h-11 items-center justify-between gap-3 border-b border-white/[0.05] px-4">
           <h2 className="text-[13px] font-semibold text-mist-100">{title}</h2>
@@ -104,7 +104,7 @@ export function Menu({ items, trigger }: { trigger: (toggle: () => void) => Reac
     <div ref={ref} className="relative">
       {trigger(() => setOpen((v) => !v))}
       {open && (
-        <div className="animate-fade-in absolute right-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-white/[0.08] bg-ink-800 p-1 shadow-soft">
+        <div className="animate-fade-in absolute right-0 top-full z-40 mt-1.5 w-56 rounded-xl border border-white/[0.08] bg-ink-800 p-1 shadow-soft">
           {items.map((item, index) => item === 'divider' ? (
             <div key={`d${index}`} className="my-1 h-px bg-white/[0.06]" />
           ) : (
@@ -112,7 +112,7 @@ export function Menu({ items, trigger }: { trigger: (toggle: () => void) => Reac
               key={item.label}
               type="button"
               onClick={() => { setOpen(false); item.onClick(); }}
-              className={clsx('flex h-8 w-full items-center gap-2.5 rounded px-2.5 text-left text-[13px] transition', item.danger ? 'text-red-300 hover:bg-red-400/10' : 'text-mist-200 hover:bg-white/[0.07] hover:text-white')}
+              className={clsx('flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition', item.danger ? 'text-red-300 hover:bg-red-400/10' : 'text-mist-200 hover:bg-white/[0.07] hover:text-white')}
             >
               {item.icon && <Icon name={item.icon} width={15} height={15} className="opacity-80" />}
               {item.label}
@@ -138,7 +138,7 @@ export function Toggle({ checked, onChange, label, description }: { checked: boo
         onClick={() => onChange(!checked)}
         className={clsx('relative h-5 w-9 shrink-0 rounded-full transition', checked ? 'bg-mist-100' : 'bg-white/[0.12]')}
       >
-        <span className={clsx('absolute top-0.5 h-4 w-4 rounded-full transition-all', checked ? 'left-[18px] bg-ink-950' : 'left-0.5 bg-mist-300')} />
+        <span className={clsx('absolute top-0.5 h-4 w-4 rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.4)] transition-all', checked ? 'left-[18px] bg-ink-950' : 'left-0.5 bg-mist-300')} />
       </button>
     </label>
   );

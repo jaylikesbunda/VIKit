@@ -1,12 +1,16 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import type { GameEntry, GameMetadata, RuntimeStatusEntry } from '../types';
+import type { GameEntry, GameMetadata, GlobalSettings, RuntimeStatusEntry } from '../types';
+import { clsx } from '../utils';
 import { EnvEditor } from './EnvEditor';
+import { Card, Group, PathInput, Row, Section, Segmented } from './form';
+import { Icon, type IconName } from './Icon';
 import { Button, IconButton, inputClass, labelClass, selectClass } from './ui';
 
 interface Props {
   game: GameEntry;
   runtimes: RuntimeStatusEntry[];
+  settings: GlobalSettings;
   onClose: () => void;
   onSave: (game: GameEntry) => Promise<void>;
 }
@@ -22,8 +26,25 @@ const emptyMetadata: GameMetadata = {
   fetchedAt: null,
 };
 
-export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
+type Cat = 'details' | 'files' | 'display' | 'upscaling' | 'framegen' | 'picture' | 'input' | 'environment';
+type OverrideKey = Extract<keyof GameEntry, `${string}Override`>;
+
+const cats: Array<{ key: Cat; label: string; icon: IconName; hint: string; keys: OverrideKey[]; larpOnly?: boolean }> = [
+  { key: 'details', label: 'Details', icon: 'info', hint: 'Shown in the library and on the game page.', keys: [] },
+  { key: 'files', label: 'Files & runtime', icon: 'folder', hint: 'What VIKit runs and where it keeps the game’s data.', keys: ['runtimeOverride', 'profileOverride', 'titlePackDirOverride', 'saveDataDirOverride', 'fastWarmOverride'] },
+  { key: 'display', label: 'Display', icon: 'monitor', hint: 'The display mode the title sees.', keys: ['resolutionOverride', 'displayRefreshOverride', 'borderlessOverride'] },
+  { key: 'upscaling', label: 'Upscaling', icon: 'bolt', hint: 'Render size and the upscaler that fills the output.', keys: ['upscalerOverride', 'dlssModeOverride', 'dlssPresetOverride', 'renderScaleOverride', 'fsrSharpnessOverride'] },
+  { key: 'framegen', label: 'Frame generation', icon: 'gauge', hint: 'Generated frames, latency and the frame cap.', keys: ['frameGenModeOverride', 'frameGenOverride', 'frameGenMultiplierOverride', 'reflexModeOverride', 'fpsCapOverride'] },
+  { key: 'picture', label: 'Picture & memory', icon: 'image', hint: 'Picture options the title exposes and its memory budget.', keys: ['textureDetailOverride', 'cardBudgetMbOverride', 'rayTracingOverride', 'motionBlurOverride', 'disableVignetteOverride', 'weatherFixOverride'] },
+  { key: 'input', label: 'Overlay & input', icon: 'sliders', hint: 'What draws over the game and which pads it reads.', keys: ['perfHudOverride', 'menuOverride', 'dualsenseOverride', 'suppressSdlRumbleOverride', 'sdlPadsOverride'] },
+  { key: 'environment', label: 'Environment', icon: 'terminal', hint: 'Raw runtime switches for this game only.', keys: [] },
+];
+
+const onOff = (value: boolean) => (value ? 'On' : 'Off');
+
+export function GameSettingsModal({ game, runtimes, settings, onClose, onSave }: Props) {
   const [draft, setDraft] = useState<GameEntry>({ ...game, envOverrides: { ...game.envOverrides }, metadata: game.metadata ? { ...game.metadata } : null });
+  const [cat, setCat] = useState<Cat>('details');
   const [saving, setSaving] = useState(false);
   const dirty = JSON.stringify(draft) !== JSON.stringify(game);
 
@@ -38,259 +59,327 @@ export function GameSettingsModal({ game, runtimes, onClose, onSave }: Props) {
     ? runtimes.find((runtime) => runtime.id === draft.runtimeOverride)
     : runtimes.find((runtime) => runtime.isActive);
   const isLarp = effectiveRuntime?.capabilities.supportsLarp ?? true;
-  const setMeta = (patch: Partial<GameMetadata>) => setDraft({ ...draft, metadata: { ...metadata, ...patch } });
+  const patch = (next: Partial<GameEntry>) => setDraft((previous) => ({ ...previous, ...next }));
+  const setMeta = (next: Partial<GameMetadata>) => patch({ metadata: { ...metadata, ...next } });
   const list = (value: string) => value.split(',').map((v) => v.trim()).filter(Boolean);
+
+  // The bare `frameGenOverride` follows the mode; it is reset with it but not counted.
+  const overridden = (c: (typeof cats)[number]) =>
+    c.key === 'environment'
+      ? Object.keys(draft.envOverrides).length
+      : c.keys.filter((k) => k !== 'frameGenOverride' && draft[k] != null).length;
+  const reset = (c: (typeof cats)[number]) => {
+    if (c.key === 'environment') patch({ envOverrides: {} });
+    else patch(Object.fromEntries(c.keys.map((k) => [k, null])) as Partial<GameEntry>);
+  };
+  const current = cats.find((c) => c.key === cat)!;
+  const currentCount = overridden(current);
+
   const browseExecutable = async () => {
     const path = await open({ filters: [{ name: 'Windows executable', extensions: ['exe'] }] });
     if (typeof path !== 'string') return;
-    setDraft({ ...draft, exePath: path, gameDir: path.replace(/[\\/][^\\/]+$/, ''), title: draft.title || path.split(/[\\/]/).pop()?.replace(/\.exe$/i, '') || draft.title });
+    patch({ exePath: path, gameDir: path.replace(/[\\/][^\\/]+$/, ''), title: draft.title || path.split(/[\\/]/).pop()?.replace(/\.exe$/i, '') || draft.title });
   };
-  const browseFolder = async () => {
+  const browseDir = async (apply: (path: string) => void) => {
     const path = await open({ directory: true });
-    if (typeof path === 'string') setDraft({ ...draft, gameDir: path });
+    if (typeof path === 'string') apply(path);
   };
   const save = async () => {
     setSaving(true);
     try { await onSave(draft); onClose(); } finally { setSaving(false); }
   };
 
+  const activeRuntime = runtimes.find((r) => r.isActive)?.name ?? 'Built-in';
+  const profileLabel = (p: string) => (p === 'series-s' ? 'Series S' : p === 'series-x' ? 'Series X' : 'Auto');
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="animate-fade-in flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-ink-900 shadow-soft">
-        <div className="flex items-center justify-between border-b border-white/[0.06] px-6 py-4">
-          <div>
-            <h2 className="text-base font-semibold text-mist-50">Properties</h2>
-            <p className="mt-0.5 text-xs text-mist-500">Game details, launch overrides and environment. Blank overrides use the global default.</p>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="animate-fade-in grid h-[min(760px,90vh)] w-full max-w-5xl grid-cols-[232px_minmax(0,1fr)] overflow-hidden rounded-xl border border-white/[0.08] bg-ink-900 shadow-soft">
+        <aside className="flex min-h-0 flex-col gap-0.5 border-r border-white/[0.05] bg-ink-925 p-3">
+          <div className="px-3 pb-4 pt-2">
+            <div className="text-[11px] font-medium text-mist-500">Properties</div>
+            <div className="mt-0.5 truncate text-[15px] font-semibold text-mist-50" title={draft.title}>{draft.title || 'Untitled game'}</div>
           </div>
-          <IconButton icon="x" label="Close" onClick={onClose} className="bg-transparent" />
-        </div>
+          {cats.map((c) => {
+            const count = overridden(c);
+            return (
+              <button
+                key={c.key}
+                type="button"
+                onClick={() => setCat(c.key)}
+                className={clsx(
+                  'flex h-9 w-full items-center gap-3 rounded-lg px-3 text-left text-[13px] font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-white/30',
+                  cat === c.key ? 'bg-white/[0.08] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]' : 'text-mist-400 hover:bg-white/[0.04] hover:text-mist-100',
+                )}
+              >
+                <Icon name={c.icon} width={15} height={15} className="shrink-0" />
+                <span className="flex-1 truncate">{c.label}</span>
+                {count > 0 && <span className="rounded-md bg-sky-400/15 px-1.5 text-[11px] font-semibold tabular-nums text-sky-300">{count}</span>}
+              </button>
+            );
+          })}
+        </aside>
 
-        <div className="min-h-0 flex-1 space-y-7 overflow-y-auto px-6 py-5">
-          <Section title="Game" description="Shown in the library and in the game's detail page.">
-            <div className="grid gap-4 md:grid-cols-2">
-              <Field label="Title"><input value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} className={inputClass} /></Field>
-              <Field label="Release date"><input value={metadata.releaseDate ?? ''} placeholder="e.g. 2026" onChange={(e) => setMeta({ releaseDate: e.target.value || null })} className={inputClass} /></Field>
-              <div className="md:col-span-2">
-                <Field label="Description">
-                  <textarea
-                    value={metadata.description ?? ''}
-                    onChange={(e) => setMeta({ description: e.target.value || null })}
-                    rows={3}
-                    placeholder="A short description for this game"
-                    className={`${inputClass} min-h-[88px] resize-y py-2`}
-                  />
-                </Field>
+        <div className="flex min-h-0 flex-col">
+          <header className="flex items-start justify-between gap-4 px-8 pb-5 pt-7">
+            <div>
+              <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-mist-50">{current.label}</h2>
+              <p className="mt-1 text-[13px] text-mist-500">{current.hint}</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {currentCount > 0 && <Button size="sm" variant="ghost" icon="refresh" onClick={() => reset(current)}>Reset to global</Button>}
+              <IconButton icon="x" label="Close" onClick={onClose} className="bg-transparent shadow-none" />
+            </div>
+          </header>
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-8 pb-8">
+            {cat === 'details' && (
+              <Card className="grid gap-4 md:grid-cols-2">
+                <Field label="Title"><input value={draft.title} onChange={(e) => patch({ title: e.target.value })} className={inputClass} /></Field>
+                <Field label="Release date"><input value={metadata.releaseDate ?? ''} placeholder="e.g. 2026" onChange={(e) => setMeta({ releaseDate: e.target.value || null })} className={inputClass} /></Field>
+                <div className="md:col-span-2">
+                  <Field label="Description">
+                    <textarea value={metadata.description ?? ''} onChange={(e) => setMeta({ description: e.target.value || null })} rows={4} placeholder="A short description" className={clsx(inputClass, 'h-auto min-h-[104px] resize-y py-2 leading-6')} />
+                  </Field>
+                </div>
+                <Field label="Developers"><input value={metadata.developers.join(', ')} placeholder="Comma separated" onChange={(e) => setMeta({ developers: list(e.target.value) })} className={inputClass} /></Field>
+                <Field label="Publishers"><input value={metadata.publishers.join(', ')} placeholder="Comma separated" onChange={(e) => setMeta({ publishers: list(e.target.value) })} className={inputClass} /></Field>
+                <Field label="Genres"><input value={metadata.genres.join(', ')} placeholder="Action, Adventure" onChange={(e) => setMeta({ genres: list(e.target.value) })} className={inputClass} /></Field>
+                <Field label="Website"><input value={metadata.website ?? ''} placeholder="https://" onChange={(e) => setMeta({ website: e.target.value || null })} className={inputClass} /></Field>
+              </Card>
+            )}
+
+            {cat === 'files' && (
+              <div className="space-y-8">
+                <Section title="Game files">
+                  <Group>
+                    <Row label="Executable">
+                      <PathInput className="w-96" value={draft.exePath} placeholder="Choose the game's .exe" onChange={(v) => patch({ exePath: v ?? '' })} onBrowse={browseExecutable} />
+                    </Row>
+                    <Row label="Game folder">
+                      <PathInput className="w-96" value={draft.gameDir} placeholder="Folder" onChange={(v) => patch({ gameDir: v ?? '' })} onBrowse={() => browseDir((p) => patch({ gameDir: p }))} />
+                    </Row>
+                  </Group>
+                </Section>
+                <Section title="Runtime">
+                  <Group>
+                    <Row label="Runtime" marked={draft.runtimeOverride != null}>
+                      <Choice value={draft.runtimeOverride} global={activeRuntime} onChange={(v) => patch({ runtimeOverride: v })} options={runtimes.filter((r) => !r.isBuiltin && r.id).map((r) => [r.id!, r.name])} />
+                    </Row>
+                    <Row label="Console profile" marked={draft.profileOverride != null}>
+                      <Choice value={draft.profileOverride} global={profileLabel(settings.profile)} onChange={(v) => patch({ profileOverride: v as GameEntry['profileOverride'] })} options={[['series-s', 'Series S'], ['series-x', 'Series X']]} />
+                    </Row>
+                    {isLarp && (
+                      <>
+                        <Row label="Title Pack" description="Blank uses the global choice." marked={draft.titlePackDirOverride != null}>
+                          <PathInput value={draft.titlePackDirOverride} placeholder={settings.titlePackDir ?? 'Global (auto-detect)'} onChange={(v) => patch({ titlePackDirOverride: v })} onBrowse={() => browseDir((p) => patch({ titlePackDirOverride: p }))} />
+                        </Row>
+                        <Row label="Save data" description="Blank uses the global choice." marked={draft.saveDataDirOverride != null}>
+                          <PathInput value={draft.saveDataDirOverride} placeholder={settings.saveDataDir ?? 'Global (per game)'} onChange={(v) => patch({ saveDataDirOverride: v })} onBrowse={() => browseDir((p) => patch({ saveDataDirOverride: p }))} />
+                        </Row>
+                        <Row label="Fast first-run warm" description="Warms only the pipelines an earlier run drew." marked={draft.fastWarmOverride != null}>
+                          <Tri value={draft.fastWarmOverride} global={settings.fastWarm} onChange={(v) => patch({ fastWarmOverride: v })} />
+                        </Row>
+                      </>
+                    )}
+                  </Group>
+                </Section>
               </div>
-              <Field label="Developers"><input value={metadata.developers.join(', ')} placeholder="Comma separated" onChange={(e) => setMeta({ developers: list(e.target.value) })} className={inputClass} /></Field>
-              <Field label="Publishers"><input value={metadata.publishers.join(', ')} placeholder="Comma separated" onChange={(e) => setMeta({ publishers: list(e.target.value) })} className={inputClass} /></Field>
-              <Field label="Genres"><input value={metadata.genres.join(', ')} placeholder="Action, Adventure" onChange={(e) => setMeta({ genres: list(e.target.value) })} className={inputClass} /></Field>
-              <Field label="Website"><input value={metadata.website ?? ''} placeholder="https://" onChange={(e) => setMeta({ website: e.target.value || null })} className={inputClass} /></Field>
-            </div>
-          </Section>
+            )}
 
-          <Section title="Files" description="The executable and folder VIKit uses for preparation and play.">
-            <div className="space-y-4">
-              <Field label="Executable">
-                <div className="flex gap-1.5">
-                  <input value={draft.exePath} onChange={(e) => setDraft({ ...draft, exePath: e.target.value })} className={inputClass} />
-                  <Button onClick={browseExecutable}>Browse</Button>
-                </div>
-              </Field>
-              <Field label="Game folder">
-                <div className="flex gap-1.5">
-                  <input value={draft.gameDir} onChange={(e) => setDraft({ ...draft, gameDir: e.target.value })} className={inputClass} />
-                  <Button onClick={browseFolder}>Browse</Button>
-                </div>
-              </Field>
-            </div>
-          </Section>
+            {cat === 'display' && (
+              <Group>
+                <Row label="Output resolution" marked={draft.resolutionOverride != null}>
+                  <Choice value={draft.resolutionOverride} global={settings.resolution} onChange={(v) => patch({ resolutionOverride: v as GameEntry['resolutionOverride'] })} options={[['auto', 'Auto (monitor)'], ['1080p', '1920×1080'], ['1440p', '2560×1440'], ['1664x936', '1664×936'], ['4k', '3840×2160']]} />
+                </Row>
+                {isLarp && (
+                  <>
+                    <Row label="Refresh rate" description="Lets the title pace above 60 fps." marked={draft.displayRefreshOverride != null}>
+                      <Choice value={num(draft.displayRefreshOverride)} global={String(settings.displayRefresh)} onChange={(v) => patch({ displayRefreshOverride: v == null ? null : Number(v) })} options={[['0', 'Auto (60 Hz)'], ['60', '60 Hz'], ['120', '120 Hz'], ['144', '144 Hz'], ['165', '165 Hz'], ['240', '240 Hz']]} />
+                    </Row>
+                    <Row label="Borderless window" marked={draft.borderlessOverride != null}>
+                      <Tri value={draft.borderlessOverride} global={settings.borderless} onChange={(v) => patch({ borderlessOverride: v })} />
+                    </Row>
+                  </>
+                )}
+              </Group>
+            )}
 
-          <Section title="Launch overrides" description={`Leave a field on “Use global” to inherit the launcher default.${isLarp ? ' These map to the bundled runtime\'s own switches.' : ''}`}>
-            <div className="grid gap-4 md:grid-cols-2">
-              <Field label="Runtime">
-                <select value={draft.runtimeOverride ?? ''} onChange={(e) => setDraft({ ...draft, runtimeOverride: e.target.value || null })} className={selectClass}>
-                  <option value="">Use global</option>
-                  {runtimes.filter((r) => !r.isBuiltin && r.id).map((r) => (
-                    <option key={r.id!} value={r.id!}>{r.name}</option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Console profile">
-                <select value={draft.profileOverride ?? ''} onChange={(e) => setDraft({ ...draft, profileOverride: (e.target.value || null) as GameEntry['profileOverride'] })} className={selectClass}>
-                  <option value="">Use global</option><option value="series-s">Series S</option><option value="series-x">Series X</option>
-                </select>
-              </Field>
-              <Field label="Output resolution">
-                <select value={draft.resolutionOverride ?? ''} onChange={(e) => setDraft({ ...draft, resolutionOverride: (e.target.value || null) as GameEntry['resolutionOverride'] })} className={selectClass}>
-                  <option value="">Use global</option><option value="auto">Auto (monitor)</option><option value="1080p">1920×1080</option><option value="1440p">2560×1440</option><option value="1664x936">1664×936</option><option value="4k">3840×2160</option>
-                </select>
-              </Field>
-              <Field label="Render scale">
-                <select value={draft.renderScaleOverride ?? ''} onChange={(e) => setDraft({ ...draft, renderScaleOverride: e.target.value === '' ? null : Number(e.target.value) })} className={selectClass}>
-                  <option value="">Use global</option><option value={0}>Preset default</option><option value={100}>100% (native)</option><option value={85}>85%</option><option value={75}>75%</option><option value={67}>67%</option><option value={50}>50%</option><option value={33}>33%</option>
-                </select>
-              </Field>
-              <Field label="Upscaler">
-                <select value={draft.upscalerOverride ?? ''} onChange={(e) => setDraft({ ...draft, upscalerOverride: (e.target.value || null) as GameEntry['upscalerOverride'] })} className={selectClass}>
-                  <option value="">Use global</option><option value="auto">Auto</option><option value="off">Off</option><option value="fsr">AMD FSR 3.1 / FSR 4</option><option value="dlss">NVIDIA DLSS</option>
-                </select>
-              </Field>
-              <Field label="Upscaler preset">
-                <select value={draft.dlssModeOverride ?? ''} onChange={(e) => setDraft({ ...draft, dlssModeOverride: (e.target.value || null) as GameEntry['dlssModeOverride'] })} className={selectClass}>
-                  <option value="">Use global</option><option value="off">Off</option><option value="dlaa">Native AA / DLAA</option><option value="quality">Quality (67%)</option><option value="balanced">Balanced (58%)</option><option value="performance">Performance (50%)</option><option value="ultra-performance">Ultra Performance (33%)</option>
-                </select>
-              </Field>
-              <Field label="FPS cap">
-                <input type="number" min={0} max={1000} value={draft.fpsCapOverride ?? ''} placeholder="Use global" onChange={(e) => setDraft({ ...draft, fpsCapOverride: e.target.value === '' ? null : Number(e.target.value) })} className={inputClass} />
-              </Field>
-              <Field label="Frame generation">
-                <select value={draft.frameGenModeOverride ?? (draft.frameGenOverride == null ? '' : draft.frameGenOverride ? 'dlss' : 'off')} onChange={(e) => {
-                  const val = (e.target.value || null) as GameEntry['frameGenModeOverride'];
-                  setDraft({ ...draft, frameGenModeOverride: val, frameGenOverride: val === 'dlss' || val === 'dlss-sm86' ? true : val === 'off' ? false : null });
-                }} className={selectClass}>
-                  <option value="">Use global</option><option value="off">Off</option><option value="fsr">AMD FSR FG (2x)</option><option value="dlss">NVIDIA DLSS FG</option><option value="dlss-sm86">NVIDIA DLSS FG (SM86 backend)</option>
-                </select>
-              </Field>
-              {isLarp ? (
-                <>
-                  <Field label="Frame generation amount">
-                    <select value={draft.frameGenMultiplierOverride ?? ''} onChange={(e) => setDraft({ ...draft, frameGenMultiplierOverride: e.target.value === '' ? null : Number(e.target.value) })} className={selectClass}>
-                      <option value="">Use global</option><option value={2}>2x</option><option value={3}>3x</option><option value={4}>4x</option><option value={5}>5x</option><option value={6}>6x</option>
-                    </select>
-                    <p className="mt-1 text-[10px] leading-4 text-mist-500">5x and 6x need the RTX 20/30 backend; other cards clamp to their maximum.</p>
-                  </Field>
-                  <Field label="DLSS preset">
-                    <select value={draft.dlssPresetOverride ?? ''} onChange={(e) => setDraft({ ...draft, dlssPresetOverride: (e.target.value || null) as GameEntry['dlssPresetOverride'] })} className={selectClass}>
-                      <option value="">Use global</option><option value="auto">Auto</option>
-                      {(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm'] as const).map((letter) => <option key={letter} value={letter}>{letter.toUpperCase()}</option>)}
-                    </select>
-                  </Field>
-                  <Field label="Upscaler sharpening (%)">
-                    <input type="number" min={0} max={100} value={draft.fsrSharpnessOverride ?? ''} placeholder="Use global" onChange={(e) => setDraft({ ...draft, fsrSharpnessOverride: e.target.value === '' ? null : Number(e.target.value) })} className={inputClass} />
-                  </Field>
-                  <Field label="Display refresh rate">
-                    <select value={draft.displayRefreshOverride ?? ''} onChange={(e) => setDraft({ ...draft, displayRefreshOverride: e.target.value === '' ? null : Number(e.target.value) })} className={selectClass}>
-                      <option value="">Use global</option><option value={0}>Auto (60 Hz)</option><option value={60}>60 Hz (baseline)</option><option value={120}>120 Hz</option><option value={144}>144 Hz</option><option value={165}>165 Hz</option><option value={240}>240 Hz</option>
-                    </select>
-                  </Field>
-                  <Field label="Reflex">
-                    <select value={draft.reflexModeOverride ?? ''} onChange={(e) => setDraft({ ...draft, reflexModeOverride: (e.target.value || null) as GameEntry['reflexModeOverride'] })} className={selectClass}>
-                      <option value="">Use global</option><option value="off">Off</option><option value="on">On</option><option value="boost">On + Boost</option>
-                    </select>
-                  </Field>
-                  <Field label="Texture detail">
-                    <select value={draft.textureDetailOverride ?? ''} onChange={(e) => setDraft({ ...draft, textureDetailOverride: (e.target.value || null) as GameEntry['textureDetailOverride'] })} className={selectClass}>
-                      <option value="">Use global</option><option value="full">Full</option><option value="one-level-down">1 level down</option><option value="two-levels-down">2 levels down</option>
-                    </select>
-                  </Field>
-                  <Field label="Card budget (MB)">
-                    <input type="number" min={256} max={262144} value={draft.cardBudgetMbOverride ?? ''} placeholder="Use global (auto)" onChange={(e) => setDraft({ ...draft, cardBudgetMbOverride: e.target.value === '' ? null : Number(e.target.value) })} className={inputClass} />
-                  </Field>
-                  <Field label="Ray-traced shadows">
-                    <select value={draft.rayTracingOverride == null ? '' : draft.rayTracingOverride === 'off' ? 'off' : 'auto'} onChange={(e) => setDraft({ ...draft, rayTracingOverride: (e.target.value || null) as GameEntry['rayTracingOverride'] })} className={selectClass}>
-                      <option value="">Use global</option><option value="auto">On (console default)</option><option value="off">Off</option>
-                    </select>
-                  </Field>
-                  <Field label="Motion blur">
-                    <select value={draft.motionBlurOverride ?? ''} onChange={(e) => setDraft({ ...draft, motionBlurOverride: (e.target.value || null) as GameEntry['motionBlurOverride'] })} className={selectClass}>
-                      <option value="">Use global</option><option value="auto">Auto</option><option value="off">Off</option><option value="on">On</option>
-                    </select>
-                  </Field>
-                  <Field label="Borderless window">
-                    <select value={draft.borderlessOverride == null ? '' : draft.borderlessOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, borderlessOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On</option><option value="off">Off</option>
-                    </select>
-                  </Field>
-                  <Field label="DualSense features">
-                    <select value={draft.dualsenseOverride == null ? '' : draft.dualsenseOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, dualsenseOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On</option><option value="off">Off</option>
-                    </select>
-                  </Field>
-                  <Field label="SDL3 gamepads">
-                    <select value={draft.sdlPadsOverride == null ? '' : draft.sdlPadsOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, sdlPadsOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On</option><option value="off">Off (XInput only)</option>
-                    </select>
-                  </Field>
-                  <Field label="VIKit in-game menu">
-                    <select value={draft.menuOverride == null ? '' : draft.menuOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, menuOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On</option><option value="off">Off</option>
-                    </select>
-                  </Field>
-                  <Field label="Performance overlay (F9)">
-                    <select value={draft.perfHudOverride == null ? '' : draft.perfHudOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, perfHudOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On</option><option value="off">Off</option>
-                    </select>
-                  </Field>
-                  <Field label="Fast first-run warm">
-                    <select value={draft.fastWarmOverride == null ? '' : draft.fastWarmOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, fastWarmOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On (used list)</option><option value="off">Off (full pass)</option>
-                    </select>
-                  </Field>
-                  <Field label="Title Pack folder">
-                    <div className="flex gap-1.5">
-                      <input value={draft.titlePackDirOverride ?? ''} placeholder="Use global (auto-detect)" onChange={(e) => setDraft({ ...draft, titlePackDirOverride: e.target.value || null })} className={inputClass} />
-                      <Button onClick={async () => {
-                        const path = await open({ directory: true });
-                        if (typeof path === 'string') setDraft({ ...draft, titlePackDirOverride: path });
-                      }}>Browse</Button>
-                    </div>
-                  </Field>
-                  <Field label="Save data folder">
-                    <div className="flex gap-1.5">
-                      <input value={draft.saveDataDirOverride ?? ''} placeholder="Use global (per game)" onChange={(e) => setDraft({ ...draft, saveDataDirOverride: e.target.value || null })} className={inputClass} />
-                      <Button onClick={async () => {
-                        const path = await open({ directory: true });
-                        if (typeof path === 'string') setDraft({ ...draft, saveDataDirOverride: path });
-                      }}>Browse</Button>
-                    </div>
-                  </Field>
-                </>
-              ) : (
-                <>
-                  <Field label="Ray tracing">
-                    <select value={draft.rayTracingOverride === 'auto' ? 'off' : (draft.rayTracingOverride ?? '')} onChange={(e) => setDraft({ ...draft, rayTracingOverride: (e.target.value || null) as GameEntry['rayTracingOverride'] })} className={selectClass}>
-                      <option value="">Use global</option><option value="off">Off</option><option value="rt-dxr">RT + Native DXR 1.1</option><option value="rt-trace">RT Trace (software)</option><option value="rt-bvh-aperture">RT + BVH Aperture</option>
-                    </select>
-                  </Field>
-                  <Field label="In-game menu">
-                    <select value={draft.menuOverride == null ? '' : draft.menuOverride ? 'on' : 'off'} onChange={(e) => setDraft({ ...draft, menuOverride: e.target.value === '' ? null : e.target.value === 'on' })} className={selectClass}>
-                      <option value="">Use global</option><option value="on">On</option><option value="off">Off</option>
-                    </select>
-                  </Field>
-                </>
-              )}
-            </div>
-          </Section>
+            {cat === 'upscaling' && (
+              <Group>
+                <Row label="Upscaler" marked={draft.upscalerOverride != null}>
+                  <Choice value={draft.upscalerOverride} global={settings.upscaler} onChange={(v) => patch({ upscalerOverride: v as GameEntry['upscalerOverride'] })} options={[['auto', 'Auto'], ['off', 'Off'], ['dlss', 'NVIDIA DLSS'], ['fsr', 'AMD FSR 3.1 / 4']]} />
+                </Row>
+                <Row label="Preset" description="Render size as a share of the output." marked={draft.dlssModeOverride != null}>
+                  <Choice value={draft.dlssModeOverride} global={settings.dlssMode} onChange={(v) => patch({ dlssModeOverride: v as GameEntry['dlssModeOverride'] })} options={[['off', 'Off'], ['dlaa', 'DLAA (native AA)'], ['quality', 'Quality (67%)'], ['balanced', 'Balanced (58%)'], ['performance', 'Performance (50%)'], ['ultra-performance', 'Ultra Performance (33%)']]} />
+                </Row>
+                {isLarp && (
+                  <Row label="DLSS model" description="The driver's render preset." marked={draft.dlssPresetOverride != null}>
+                    <Choice value={draft.dlssPresetOverride} global={settings.dlssPreset} onChange={(v) => patch({ dlssPresetOverride: v as GameEntry['dlssPresetOverride'] })} options={[['auto', 'Auto (M)'], ...(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm'] as const).map((l) => [l, l.toUpperCase()] as [string, string])]} />
+                  </Row>
+                )}
+                <Row label="Render scale" description="Overrides the preset." marked={draft.renderScaleOverride != null}>
+                  <Choice value={num(draft.renderScaleOverride)} global={String(settings.renderScale)} onChange={(v) => patch({ renderScaleOverride: v == null ? null : Number(v) })} options={[['0', 'Preset'], ['100', '100%'], ['85', '85%'], ['75', '75%'], ['67', '67%'], ['50', '50%'], ['33', '33%']]} />
+                </Row>
+                {isLarp && (
+                  <Row label="Sharpening" description="0 turns it off." marked={draft.fsrSharpnessOverride != null}>
+                    <Amount value={draft.fsrSharpnessOverride} global={`${settings.fsrSharpness}%`} min={0} max={100} unit="%" onChange={(v) => patch({ fsrSharpnessOverride: v })} />
+                  </Row>
+                )}
+              </Group>
+            )}
 
-          <Section title="Environment" description={`Per-game ${isLarp ? 'LARP_*' : 'VICTORY_* / VIKIT_*'} overrides applied before launch.`}>
-            <EnvEditor isLarp={isLarp} value={draft.envOverrides} onChange={(envOverrides) => setDraft({ ...draft, envOverrides })} />
-          </Section>
-        </div>
+            {cat === 'framegen' && (
+              <Group>
+                <Row label="Frame generation" description="Applies at the next start." marked={(draft.frameGenModeOverride ?? draft.frameGenOverride) != null}>
+                  <Choice
+                    value={draft.frameGenModeOverride ?? (draft.frameGenOverride == null ? null : draft.frameGenOverride ? 'dlss' : 'off')}
+                    global={settings.frameGenMode}
+                    onChange={(v) => {
+                      const mode = v as GameEntry['frameGenModeOverride'];
+                      patch({ frameGenModeOverride: mode, frameGenOverride: mode === 'dlss' || mode === 'dlss-sm86' ? true : mode === 'off' ? false : null });
+                    }}
+                    options={[['off', 'Off'], ['dlss', 'NVIDIA DLSS FG'], ['dlss-sm86', 'NVIDIA DLSS FG (SM86)'], ['fsr', 'AMD FSR FG']]}
+                  />
+                </Row>
+                {isLarp && (
+                  <Row label="Generated frames" description="5x and 6x need the SM86 backend; others clamp." marked={draft.frameGenMultiplierOverride != null}>
+                    <Choice value={num(draft.frameGenMultiplierOverride)} global={String(settings.frameGenMultiplier)} onChange={(v) => patch({ frameGenMultiplierOverride: v == null ? null : Number(v) })} options={[2, 3, 4, 5, 6].map((n) => [String(n), `${n}x`] as [string, string])} />
+                  </Row>
+                )}
+                {isLarp && (
+                  <Row label="NVIDIA Reflex" marked={draft.reflexModeOverride != null}>
+                    <Choice value={draft.reflexModeOverride} global={settings.reflexMode} onChange={(v) => patch({ reflexModeOverride: v as GameEntry['reflexModeOverride'] })} options={[['off', 'Off'], ['on', 'On'], ['boost', 'On + Boost']]} />
+                  </Row>
+                )}
+                <Row label="FPS cap" description="0 leaves the title uncapped." marked={draft.fpsCapOverride != null}>
+                  <Amount value={draft.fpsCapOverride} global={settings.fpsCap === 0 ? 'uncapped' : String(settings.fpsCap)} min={0} max={1000} unit="fps" onChange={(v) => patch({ fpsCapOverride: v })} />
+                </Row>
+              </Group>
+            )}
 
-        <div className="flex items-center justify-between gap-3 border-t border-white/[0.06] bg-ink-925 px-6 py-3">
-          <span className="text-xs text-mist-500">{dirty ? 'Unsaved changes' : 'No changes'}</span>
-          <div className="flex gap-2">
-            <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <Button variant="primary" disabled={saving || !dirty} onClick={save}>{saving ? 'Saving…' : 'Save changes'}</Button>
+            {cat === 'picture' && (
+              <Group>
+                {isLarp ? (
+                  <>
+                    <Row label="Texture detail" description="Each level down saves about a quarter of texture memory." marked={draft.textureDetailOverride != null}>
+                      <Choice value={draft.textureDetailOverride} global={settings.textureDetail} onChange={(v) => patch({ textureDetailOverride: v as GameEntry['textureDetailOverride'] })} options={[['full', 'Full'], ['one-level-down', '1 level down'], ['two-levels-down', '2 levels down']]} />
+                    </Row>
+                    <Row label="VRAM budget" marked={draft.cardBudgetMbOverride != null}>
+                      <Amount value={draft.cardBudgetMbOverride} global={settings.cardBudgetMb == null ? 'auto' : `${settings.cardBudgetMb} MB`} min={256} max={262144} unit="MB" onChange={(v) => patch({ cardBudgetMbOverride: v })} />
+                    </Row>
+                    <Row label="Ray-traced shadows" marked={draft.rayTracingOverride != null}>
+                      <Choice value={draft.rayTracingOverride == null ? null : draft.rayTracingOverride === 'off' ? 'off' : 'auto'} global={settings.rayTracing === 'off' ? 'off' : 'auto'} onChange={(v) => patch({ rayTracingOverride: v as GameEntry['rayTracingOverride'] })} options={[['auto', 'On'], ['off', 'Off']]} />
+                    </Row>
+                    <Row label="Motion blur" marked={draft.motionBlurOverride != null}>
+                      <Choice value={draft.motionBlurOverride} global={settings.motionBlur} onChange={(v) => patch({ motionBlurOverride: v as GameEntry['motionBlurOverride'] })} options={[['auto', "Title's own"], ['off', 'Off'], ['on', 'On']]} />
+                    </Row>
+                    <Row label="Disable vignette" marked={draft.disableVignetteOverride != null}>
+                      <Tri value={draft.disableVignetteOverride} global={settings.disableVignette} onChange={(v) => patch({ disableVignetteOverride: v })} />
+                    </Row>
+                    <Row label="Weather fix" description="Restores the weather cycle when it sticks." marked={draft.weatherFixOverride != null}>
+                      <Tri value={draft.weatherFixOverride} global={settings.weatherFix} onChange={(v) => patch({ weatherFixOverride: v })} />
+                    </Row>
+                  </>
+                ) : (
+                  <Row label="Ray tracing" marked={draft.rayTracingOverride != null}>
+                    <Choice value={draft.rayTracingOverride === 'auto' ? 'off' : draft.rayTracingOverride} global={settings.rayTracing === 'auto' ? 'off' : settings.rayTracing} onChange={(v) => patch({ rayTracingOverride: v as GameEntry['rayTracingOverride'] })} options={[['off', 'Off'], ['rt-dxr', 'Native DXR 1.1'], ['rt-trace', 'Trace (software)'], ['rt-bvh-aperture', 'BVH Aperture']]} />
+                  </Row>
+                )}
+              </Group>
+            )}
+
+            {cat === 'input' && (
+              <Group>
+                {isLarp && (
+                  <Row label="Performance overlay" description="F9 toggles it in game." marked={draft.perfHudOverride != null}>
+                    <Tri value={draft.perfHudOverride} global={settings.perfHud} onChange={(v) => patch({ perfHudOverride: v })} />
+                  </Row>
+                )}
+                <Row label="In-game menu" marked={draft.menuOverride != null}>
+                  <Tri value={draft.menuOverride} global={settings.menu} onChange={(v) => patch({ menuOverride: v })} />
+                </Row>
+                {isLarp && (
+                  <>
+                    <Row label="DualSense features" marked={draft.dualsenseOverride != null}>
+                      <Tri value={draft.dualsenseOverride} global={settings.dualsense} onChange={(v) => patch({ dualsenseOverride: v })} />
+                    </Row>
+                    <Row label="Suppress SDL rumble" marked={draft.suppressSdlRumbleOverride != null}>
+                      <Tri value={draft.suppressSdlRumbleOverride} global={settings.suppressSdlRumble} onChange={(v) => patch({ suppressSdlRumbleOverride: v })} />
+                    </Row>
+                    <Row label="SDL3 gamepads" description="Off reads XInput pads only." marked={draft.sdlPadsOverride != null}>
+                      <Tri value={draft.sdlPadsOverride} global={settings.sdlPads} onChange={(v) => patch({ sdlPadsOverride: v })} />
+                    </Row>
+                  </>
+                )}
+              </Group>
+            )}
+
+            {cat === 'environment' && (
+              <Card>
+                <p className="mb-4 text-xs leading-5 text-mist-500">{isLarp ? 'LARP_*' : 'VICTORY_* and VIKIT_*'} values applied after the global ones, for this game only.</p>
+                <EnvEditor isLarp={isLarp} value={draft.envOverrides} onChange={(envOverrides) => patch({ envOverrides })} />
+              </Card>
+            )}
           </div>
+
+          <footer className="flex items-center justify-between gap-3 border-t border-white/[0.06] bg-ink-925/80 px-8 py-3">
+            <span className="flex items-center gap-2 text-xs text-mist-500">
+              <span className="h-1.5 w-1.5 rounded-full bg-sky-400" /> Overridden for this game
+            </span>
+            <div className="flex items-center gap-2">
+              {dirty && <span className="mr-2 text-xs text-mist-400">Unsaved changes</span>}
+              <Button variant="ghost" onClick={onClose}>Cancel</Button>
+              <Button variant="primary" disabled={saving || !dirty} onClick={save}>{saving ? 'Saving…' : 'Save'}</Button>
+            </div>
+          </footer>
         </div>
       </div>
     </div>
   );
 }
 
-function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
-  return (
-    <section>
-      <div className="mb-3">
-        <h3 className="text-[13px] font-semibold text-mist-100">{title}</h3>
-        {description && <p className="mt-1 text-xs leading-5 text-mist-500">{description}</p>}
-      </div>
-      {children}
-    </section>
-  );
-}
+const num = (value: number | null) => (value == null ? null : String(value));
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="block"><span className={labelClass}>{label}</span>{children}</label>;
+}
+
+/** A choice with "Global (…)" first, naming what the global setting is now. */
+function Choice({ value, global, options, onChange }: { value: string | null; global: string; options: Array<[string, string]>; onChange: (value: string | null) => void }) {
+  const globalLabel = options.find(([v]) => v === global)?.[1] ?? global;
+  return (
+    <div className="w-72">
+      <select value={value ?? ''} onChange={(e) => onChange(e.target.value || null)} className={clsx(selectClass, value == null && 'text-mist-400')}>
+        <option value="">Global ({globalLabel})</option>
+        {options.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+      </select>
+    </div>
+  );
+}
+
+/** Global, On or Off. */
+function Tri({ value, global, onChange }: { value: boolean | null; global: boolean; onChange: (value: boolean | null) => void }) {
+  return (
+    <Segmented
+      className="w-72"
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: null, label: `Global · ${onOff(global)}` },
+        { value: true, label: 'On' },
+        { value: false, label: 'Off' },
+      ]}
+    />
+  );
+}
+
+/** A number that is blank while the global value applies. */
+function Amount({ value, global, min, max, unit, onChange }: { value: number | null; global: string; min: number; max: number; unit: string; onChange: (value: number | null) => void }) {
+  return (
+    <div className="flex w-72 items-center gap-2">
+      <input type="number" min={min} max={max} value={value ?? ''} placeholder={`Global (${global})`} onChange={(e) => onChange(e.target.value === '' ? null : Number(e.target.value))} className={inputClass} />
+      <span className="w-8 shrink-0 text-xs text-mist-500">{unit}</span>
+    </div>
+  );
 }
