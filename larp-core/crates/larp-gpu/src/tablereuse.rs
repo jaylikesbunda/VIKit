@@ -129,10 +129,10 @@ fn tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Whether this call is one the memo's cost is timed at (a per-thread count:
+/// This call's number in the per-thread sample sequence (a per-thread count:
 /// no shared atomic on the recording path).
 #[inline]
-fn sampled() -> bool {
+fn sample_count() -> u64 {
     use std::cell::Cell;
     thread_local! {
         static N: Cell<u64> = const { Cell::new(0) };
@@ -140,7 +140,7 @@ fn sampled() -> bool {
     N.with(|n| {
         let next = n.get().wrapping_add(1);
         n.set(next);
-        next % SAMPLE == 0
+        next
     })
 }
 
@@ -216,8 +216,10 @@ const GAP_NAMES: [&str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9-16", "
 /// Entries the thread memos hold now, and the most they have held.
 static MEMO: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
-static TICKS: AtomicU64 = AtomicU64::new(0);
-static CALLS: AtomicU64 = AtomicU64::new(0);
+/// Cost of detailed samples and of cheap calls, kept apart: the two paths
+/// deliberately do different amounts of work now.
+static TICKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bucket of [`GAP`] a repeat after `frames` frames falls in.
 fn gap_bucket(frames: u64) -> usize {
@@ -268,9 +270,20 @@ pub(crate) struct Entry {
     entries: Vec<u32>,
     /// The title memory ranges its entries read, sorted and joined.
     watches: Vec<(u64, u64)>,
+    /// Fast rejection stamps of `watches` and `entries`: the page-generation
+    /// sum of the watched ranges (`None`: one spans too many pages for the
+    /// filter), the large-change generation, and the release-generation sum
+    /// of the entries. Equal stamps prove an unrelated change or release did
+    /// not touch this entry without scanning either ring.
+    watch_gen: Option<u64>,
+    large_gen: u64,
+    entries_gen: u64,
     /// By table slot, what the entry became: [`pack_slot`]'s kind and word,
-    /// sorted by slot. What an entry-level compare aligns.
+    /// sorted by slot. What an entry-level compare aligns. Filled only by a
+    /// detailed (sampled or verify) walk; `slots_records` says which records
+    /// hash it belongs to, so a cheap walk in between cannot make it look current.
     slots: Vec<u64>,
+    slots_records: Option<u64>,
 }
 
 /// What an entry of a table is, for the entry-level compare.
@@ -346,22 +359,35 @@ impl Memo {
     /// its change-log positions `now`, its host list and table, in `frame`.
     /// An entry already there is updated in place (no allocation); the oldest
     /// is evicted past the cap.
-    fn note(&mut self, table: u64, layout: u64, records: u64, now: Now, list: u64, host: (usize, u64), frame: u64) {
+    fn note(
+        &mut self,
+        table: u64,
+        layout: u64,
+        records: u64,
+        now: Now,
+        list: u64,
+        host: (usize, u64),
+        frame: u64,
+        count_gap: bool,
+        index_content: bool,
+    ) {
         let old = self.map.get(&table).map(|e| (e.layout, e.records, e.filled, e.last));
         if let Some((was_layout, was_records, _, was_last)) = old {
-            if was_last != 0 && frame > was_last {
+            if count_gap && was_last != 0 && frame > was_last {
                 GAP[gap_bucket(frame - was_last)].fetch_add(1, Relaxed);
             }
-            if (was_layout, was_records) != (layout, records)
-                && self.content.get(&(was_layout, was_records)) == Some(&table)
-            {
-                self.content.remove(&(was_layout, was_records));
-            }
-            if was_layout != layout && self.by_layout.get(&was_layout) == Some(&table) {
-                self.by_layout.remove(&was_layout);
+            if index_content {
+                if (was_layout, was_records) != (layout, records)
+                    && self.content.get(&(was_layout, was_records)) == Some(&table)
+                {
+                    self.content.remove(&(was_layout, was_records));
+                }
+                if was_layout != layout && self.by_layout.get(&was_layout) == Some(&table) {
+                    self.by_layout.remove(&was_layout);
+                }
             }
             let filled = self.map[&table].filled;
-            if filled {
+            if filled && index_content {
                 self.content.insert((layout, records), table);
                 self.by_layout.insert(layout, table);
             }
@@ -395,18 +421,24 @@ impl Memo {
                 filled: false,
                 entries: Vec::new(),
                 watches: Vec::new(),
+                watch_gen: None,
+                large_gen: 0,
+                entries_gen: 0,
                 slots: Vec::new(),
+                slots_records: None,
             },
         );
         while self.map.len() > self.cap {
             let Some(old) = self.order.pop_front() else { break };
             if let Some(gone) = self.map.remove(&old) {
                 MEMO.fetch_sub(1, Relaxed);
-                if self.content.get(&(gone.layout, gone.records)) == Some(&old) {
-                    self.content.remove(&(gone.layout, gone.records));
-                }
-                if self.by_layout.get(&gone.layout) == Some(&old) {
-                    self.by_layout.remove(&gone.layout);
+                if index_content {
+                    if self.content.get(&(gone.layout, gone.records)) == Some(&old) {
+                        self.content.remove(&(gone.layout, gone.records));
+                    }
+                    if self.by_layout.get(&gone.layout) == Some(&old) {
+                        self.by_layout.remove(&gone.layout);
+                    }
                 }
             }
         }
@@ -434,17 +466,17 @@ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 /// Why `entry` (the memo of this table, none if first sight) could not be
 /// reused now: the layout, records and writes it was built with against what
-/// stands now, and the change and release logs since its positions (`None`:
-/// overflowed), against the entries and memory ranges it covers. The pure
-/// part, driven by the tests.
+/// stands now, and whether the memory and release logs since its positions
+/// met what it covers (`None`: overflowed). The pure part, driven by the
+/// tests.
 fn classify(
     entry: Option<&Entry>,
     layout: u64,
     records: u64,
     writes: u64,
     counts: [u64; 4],
-    changes: Option<&[(u64, u64)]>,
-    ended: Option<&[u32]>,
+    memory: Option<bool>,
+    released: Option<bool>,
 ) -> Reason {
     let Some(e) = entry else { return Reason::First };
     if e.layout != layout {
@@ -453,17 +485,64 @@ fn classify(
     if e.records != records || e.writes != writes {
         return Reason::Written;
     }
-    let (Some(changes), Some(ended)) = (changes, ended) else { return Reason::Overflow };
-    if ended.iter().any(|x| e.entries.binary_search(x).is_ok()) {
+    let (Some(memory), Some(released)) = (memory, released) else { return Reason::Overflow };
+    if released {
         return Reason::Released;
     }
-    if changes.iter().any(|&r| meets(&e.watches, r)) {
+    if memory {
         return Reason::Memory;
     }
     if e.counts != counts {
         return Reason::CountMoved;
     }
     Reason::Reuse
+}
+
+/// Whether the host-copy changes and releases in `(e.seq, now.seq]` and
+/// `(e.ended, now.ended]` meet what `e` covers. Each answer is an early-exit
+/// scan of the lock-free ring; equal counts cost two comparisons and no scan.
+fn log_state(e: &Entry, now: Now) -> (Option<bool>, Option<bool>) {
+    let memory = if now.seq == e.seq {
+        Some(false)
+    } else if e.large_gen == stage::large_changes()
+        && e.watch_gen.is_some_and(|before| stage::watch_generation_sum(&e.watches) == Some(before))
+    {
+        Some(false)
+    } else {
+        stage::any_change_in(e.seq, now.seq, |start, end| meets(&e.watches, (start, end)))
+    };
+    let released = if now.ended == e.ended {
+        Some(false)
+    } else if crate::descriptor::ended_generation_sum(&e.entries) == e.entries_gen {
+        Some(false)
+    } else {
+        crate::descriptor::any_ended_in(e.ended, now.ended, |x| e.entries.binary_search(&x).is_ok())
+    };
+    (memory, released)
+}
+
+/// [`classify`] against the live rings.
+fn classify_live(e: &Entry, now: Now, layout: u64, records: u64) -> Reason {
+    let (memory, released) = log_state(e, now);
+    classify(Some(e), layout, records, now.writes, now.counts, memory, released)
+}
+
+/// [`log_state`] for the reuse path, moving the entry's positions and fast
+/// rejection stamps forward after a precise scan found nothing of theirs in
+/// the interval. A collision or large change then costs one scan, not one at
+/// every later bind.
+fn clean_log_state(e: &mut Entry, now: Now) -> (Option<bool>, Option<bool>) {
+    let state = log_state(e, now);
+    if state.0 == Some(false) {
+        e.seq = now.seq;
+        e.watch_gen = stage::watch_generation_sum(&e.watches);
+        e.large_gen = stage::large_changes();
+    }
+    if state.1 == Some(false) {
+        e.ended = now.ended;
+        e.entries_gen = crate::descriptor::ended_generation_sum(&e.entries);
+    }
+    state
 }
 
 /// A hash of the records read, in entry order (a word mix, not SipHash: it
@@ -694,11 +773,14 @@ pub(crate) fn clean_for(table: u64, layout: u64, counts: [u64; 4], writes: u64) 
         return false;
     }
     MEMOS.with(|cell| {
-        let memo = cell.borrow();
-        let Some(e) = memo.map.get(&table).filter(|e| e.filled) else { return false };
-        let changes = stage::changes_in(e.seq, stage::seq());
-        let ended = crate::descriptor::ended_in(e.ended, crate::descriptor::ended_count());
-        clean_entry(e, layout, counts, writes, changes.as_deref(), ended.as_deref())
+        let mut memo = cell.borrow_mut();
+        let Some(e) = memo.map.get_mut(&table).filter(|e| e.filled) else { return false };
+        if e.layout != layout || e.counts != counts || e.writes != writes {
+            return false;
+        }
+        let now = Now { seq: stage::seq(), ended: crate::descriptor::ended_count(), writes, counts };
+        let (memory, released) = clean_log_state(e, now);
+        clean_entry(e, layout, counts, writes, memory, released)
     })
 }
 
@@ -708,18 +790,13 @@ fn clean_entry(
     layout: u64,
     counts: [u64; 4],
     writes: u64,
-    changes: Option<&[(u64, u64)]>,
-    ended: Option<&[u32]>,
+    memory: Option<bool>,
+    released: Option<bool>,
 ) -> bool {
     if e.layout != layout || e.counts != counts || e.writes != writes {
         return false;
     }
-    match (changes, ended) {
-        (Some(changes), Some(ended)) => {
-            !ended.iter().any(|x| e.entries.binary_search(x).is_ok()) && !changes.iter().any(|&r| meets(&e.watches, r))
-        }
-        _ => false,
-    }
+    matches!((memory, released), (Some(false), Some(false)))
 }
 
 /// Keeps a texture/sampler entry's record hash and word for `=1`.
@@ -761,18 +838,36 @@ pub(crate) struct Probe {
     list: u64,
     now: Now,
     at: Option<u64>,
+    /// Whether this one-in-[`SAMPLE`] call also pays for the report's
+    /// content and entry-level bookkeeping. The rest of the calls only keep
+    /// the memo itself.
+    detailed: bool,
     active: bool,
+}
+
+impl Probe {
+    /// Whether the walk must pack its slots for this probe (the detailed
+    /// sample, or the verify sample whose full path is compared).
+    pub(crate) fn slots_needed(&self, verify: bool) -> bool {
+        self.active && (self.detailed || verify)
+    }
 }
 
 /// Starts a probe of the table at `table`, `layout` describing it, bound in
 /// the host list `list`, under `now`.
 pub(crate) fn start(table: u64, layout: u64, list: u64, now: Now) -> Probe {
     if !on() {
-        return Probe { table, layout, list, now, at: None, active: false };
+        return Probe { table, layout, list, now, at: None, detailed: false, active: false };
     }
     WATCHES.with(|w| w.borrow_mut().clear());
     WATCHES_FULL.with(|f| f.set(false));
-    Probe { table, layout, list, now, at: sampled().then(tsc), active: true }
+    let n = sample_count();
+    let detailed = n % SAMPLE == 0;
+    // Half-way between two detailed samples one cheap call is timed too, so
+    // the report can price both paths rather than taking the expensive one
+    // as every call's cost.
+    let timed = detailed || n % SAMPLE == SAMPLE / 2;
+    Probe { table, layout, list, now, at: timed.then(tsc), detailed, active: true }
 }
 
 /// Notes title memory `[start, end)` read by an entry of the build under way.
@@ -817,60 +912,75 @@ pub(crate) fn finish(
         // More ranges read than kept: any change may meet one of them.
         watches.push((0, u64::MAX));
     }
+    let detailed = probe.detailed;
+    let slots_read = probe.slots_needed(verify);
     let records_h = records_sig.unwrap_or_else(|| records_hash(records));
     let content = MEMOS.with(|cell| {
         let mut memo = cell.borrow_mut();
         // A first sight at a new address: the same content may stand at an
-        // earlier one (the title's per-frame ring).
-        let content = if memo.map.contains_key(&probe.table) {
-            None
+        // earlier one (the title's per-frame ring). This is report bookkeeping,
+        // so only the detailed sample looks (and not in `=1`, which keeps no
+        // content index: it needs only the table's own memo).
+        let content = if detailed && !reusing() && !memo.map.contains_key(&probe.table) {
+            memo.content_at(probe.layout, records_h).map(|e| classify_live(e, probe.now, e.layout, records_h))
         } else {
-            memo.content_at(probe.layout, records_h).map(|e| {
-                let changes = stage::changes_in(e.seq, probe.now.seq);
-                let ended = crate::descriptor::ended_in(e.ended, probe.now.ended);
-                classify(Some(e), e.layout, records_h, probe.now.writes, probe.now.counts, changes.as_deref(), ended.as_deref())
-            })
+            None
         };
-        // Entry level: at a repeat, against the same address's last filled
-        // build; at a first sight with no content match, against the nearest
-        // filled entry of the same layout.
-        if memo.map.contains_key(&probe.table) {
-            if let Some(e) = memo.map.get(&probe.table).filter(|e| e.filled) {
-                let c = compare_slots(&e.slots, slots);
-                BIND_TABLES.fetch_add(1, Relaxed);
-                for (n, d) in BIND_DIFF.iter().zip(c.diff) {
-                    n.fetch_add(d, Relaxed);
-                }
-                BIND_ENTRIES[0].fetch_add(c.compared, Relaxed);
-                BIND_ENTRIES[1].fetch_add(c.matched, Relaxed);
-                if c.only_buffer_constant() {
-                    BIND_ONLY_BC.fetch_add(1, Relaxed);
-                }
-            }
-        } else if content.is_none() {
-            match memo.by_layout.get(&probe.layout).and_then(|address| memo.map.get(address)) {
-                Some(e) => {
+        // Entry level, on the detailed sample only: at a repeat, against the
+        // same address's last detailed build; at a first sight with no content
+        // match, against the nearest filled entry of the same layout. A slots
+        // vector is used only while its records hash says it is current.
+        if detailed {
+            if memo.map.contains_key(&probe.table) {
+                if let Some(e) = memo
+                    .map
+                    .get(&probe.table)
+                    .filter(|e| e.filled && e.slots_records == Some(e.records))
+                {
                     let c = compare_slots(&e.slots, slots);
-                    NEAREST_TABLES.fetch_add(1, Relaxed);
-                    for (n, d) in NEAREST_DIFF.iter().zip(c.diff) {
+                    BIND_TABLES.fetch_add(1, Relaxed);
+                    for (n, d) in BIND_DIFF.iter().zip(c.diff) {
                         n.fetch_add(d, Relaxed);
                     }
-                    NEAREST_ENTRIES[0].fetch_add(c.compared, Relaxed);
-                    NEAREST_ENTRIES[1].fetch_add(c.matched, Relaxed);
+                    BIND_ENTRIES[0].fetch_add(c.compared, Relaxed);
+                    BIND_ENTRIES[1].fetch_add(c.matched, Relaxed);
                     if c.only_buffer_constant() {
-                        NEAREST_ONLY_BC.fetch_add(1, Relaxed);
+                        BIND_ONLY_BC.fetch_add(1, Relaxed);
                     }
                 }
-                None => {
-                    // Nothing of this layout yet: its entries are counted as
-                    // not known reusable (the conservative side).
-                    NEAREST_NONE.fetch_add(1, Relaxed);
-                    NEAREST_ENTRIES[0].fetch_add(slots.len() as u64, Relaxed);
+            } else if content.is_none() && !reusing() {
+                match memo
+                    .by_layout
+                    .get(&probe.layout)
+                    .and_then(|address| memo.map.get(address))
+                    .filter(|e| e.filled && e.slots_records == Some(e.records))
+                {
+                    Some(e) => {
+                        let c = compare_slots(&e.slots, slots);
+                        NEAREST_TABLES.fetch_add(1, Relaxed);
+                        for (n, d) in NEAREST_DIFF.iter().zip(c.diff) {
+                            n.fetch_add(d, Relaxed);
+                        }
+                        NEAREST_ENTRIES[0].fetch_add(c.compared, Relaxed);
+                        NEAREST_ENTRIES[1].fetch_add(c.matched, Relaxed);
+                        if c.only_buffer_constant() {
+                            NEAREST_ONLY_BC.fetch_add(1, Relaxed);
+                        }
+                    }
+                    None => {
+                        // Nothing of this layout yet: its entries are counted as
+                        // not known reusable (the conservative side).
+                        NEAREST_NONE.fetch_add(1, Relaxed);
+                        NEAREST_ENTRIES[0].fetch_add(slots.len() as u64, Relaxed);
+                    }
                 }
             }
         }
-        // The vectors are worked out on the second sight, or when the layout
-        // or the records changed, and kept otherwise.
+        // The vectors a cleanliness check needs are worked out on the second
+        // sight, or when the layout or the records changed, and kept
+        // otherwise. This is what `=1` needs; it runs whether or not this call
+        // is a report sample. The entry-level slots are separate: they are
+        // refreshed only by a detailed or verify walk.
         let needs = memo
             .map
             .get(&probe.table)
@@ -883,24 +993,28 @@ pub(crate) fn finish(
                 e.entries.extend_from_slice(&entries);
                 e.watches.clear();
                 e.watches.extend(watched);
-                e.slots.clear();
-                e.slots.extend_from_slice(slots);
+                e.watch_gen = stage::watch_generation_sum(&e.watches);
+                e.large_gen = stage::large_changes();
+                e.entries_gen = crate::descriptor::ended_generation_sum(&e.entries);
+                e.slots_records = None;
                 e.filled = true;
             }
         }
-        let reason = match memo.map.get(&probe.table) {
+        // The reason is needed by the detailed report sample and by a verify
+        // sample. Cheap calls do not ask the rings at all.
+        let reason = (detailed || verify).then(|| match memo.map.get(&probe.table) {
             None => Reason::First,
-            Some(e) => {
-                let changes = stage::changes_in(e.seq, probe.now.seq);
-                let ended = crate::descriptor::ended_in(e.ended, probe.now.ended);
-                classify(Some(e), probe.layout, records_h, probe.now.writes, probe.now.counts, changes.as_deref(), ended.as_deref())
-            }
-        };
+            Some(e) => classify_live(e, probe.now, probe.layout, records_h),
+        });
         // Verify: one bind in 64 the memo would reuse is compared with what
-        // the walk actually produced (its words and readiness).
+        // the walk actually produced (its words and readiness). Compare the
+        // memo's previous slots, then refresh them below.
         if verify
-            && reason == Reason::Reuse
-            && let Some(e) = memo.map.get(&probe.table).filter(|e| e.filled)
+            && reason == Some(Reason::Reuse)
+            && let Some(e) = memo
+                .map
+                .get(&probe.table)
+                .filter(|e| e.filled && e.slots_records == Some(records_h))
         {
             let (v, same) = verify_slots(&e.slots, slots);
             VERIFY_TABLES[0].fetch_add(1, Relaxed);
@@ -929,14 +1043,32 @@ pub(crate) fn finish(
                 }
             }
         }
-        SEEN.fetch_add(1, Relaxed);
-        REASON[reason as usize].fetch_add(1, Relaxed);
-        if probe.layout >> 63 != 0 {
-            PERSISTENT.fetch_add(1, Relaxed);
-        } else if reason == Reason::Reuse && memo.map.get(&probe.table).is_some_and(|e| e.list != probe.list) {
-            OTHER_LIST.fetch_add(1, Relaxed);
+        if slots_read && let Some(e) = memo.map.get_mut(&probe.table) {
+            e.slots.clear();
+            e.slots.extend_from_slice(slots);
+            e.slots_records = Some(records_h);
         }
-        memo.note(probe.table, probe.layout, records_h, probe.now, probe.list, host, crate::frame::current());
+        if detailed {
+            let reason = reason.unwrap_or(Reason::Overflow);
+            SEEN.fetch_add(1, Relaxed);
+            REASON[reason as usize].fetch_add(1, Relaxed);
+            if probe.layout >> 63 != 0 {
+                PERSISTENT.fetch_add(1, Relaxed);
+            } else if reason == Reason::Reuse && memo.map.get(&probe.table).is_some_and(|e| e.list != probe.list) {
+                OTHER_LIST.fetch_add(1, Relaxed);
+            }
+        }
+        memo.note(
+            probe.table,
+            probe.layout,
+            records_h,
+            probe.now,
+            probe.list,
+            host,
+            crate::frame::current(),
+            detailed,
+            !reusing(),
+        );
         content
     });
     if let Some(outcome) = content {
@@ -944,8 +1076,9 @@ pub(crate) fn finish(
         CONTENT_WHY[outcome as usize].fetch_add(1, Relaxed);
     }
     if let Some(t0) = t0 {
-        TICKS.fetch_add(tsc().wrapping_sub(t0), Relaxed);
-        CALLS.fetch_add(1, Relaxed);
+        let kind = usize::from(detailed);
+        TICKS[kind].fetch_add(tsc().wrapping_sub(t0), Relaxed);
+        CALLS[kind].fetch_add(1, Relaxed);
     }
 }
 
@@ -966,33 +1099,49 @@ pub(crate) fn report(seconds: f64) {
     });
     let per_frame = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / seconds;
     let share = |a: f64, b: f64| if b > 0.0 { a / b * 100.0 } else { 0.0 };
-    let seen = per_frame(&SEEN);
-    let reuse = per_frame(&REASON[Reason::Reuse as usize]);
-    let written = per_frame(&REASON[Reason::Written as usize]);
-    let released = per_frame(&REASON[Reason::Released as usize]);
-    let memory = per_frame(&REASON[Reason::Memory as usize]);
-    let overflow = per_frame(&REASON[Reason::Overflow as usize]);
-    let layout = per_frame(&REASON[Reason::Layout as usize]);
-    let first = per_frame(&REASON[Reason::First as usize]);
-    let count = per_frame(&REASON[Reason::CountMoved as usize]);
-    let matches = per_frame(&CONTENT);
-    let c_reuse = per_frame(&CONTENT_WHY[Reason::Reuse as usize]);
-    let c_count = per_frame(&CONTENT_WHY[Reason::CountMoved as usize]);
-    let c_released = per_frame(&CONTENT_WHY[Reason::Released as usize]);
-    let c_memory = per_frame(&CONTENT_WHY[Reason::Memory as usize]);
-    let c_overflow = per_frame(&CONTENT_WHY[Reason::Overflow as usize]);
-    let c_written = per_frame(&CONTENT_WHY[Reason::Written as usize]);
+    let seen = per_frame(&SEEN) * SAMPLE as f64;
+    let reuse = SAMPLE as f64 * per_frame(&REASON[Reason::Reuse as usize]);
+    let written = SAMPLE as f64 * per_frame(&REASON[Reason::Written as usize]);
+    let released = SAMPLE as f64 * per_frame(&REASON[Reason::Released as usize]);
+    let memory = SAMPLE as f64 * per_frame(&REASON[Reason::Memory as usize]);
+    let overflow = SAMPLE as f64 * per_frame(&REASON[Reason::Overflow as usize]);
+    let layout = SAMPLE as f64 * per_frame(&REASON[Reason::Layout as usize]);
+    let first = SAMPLE as f64 * per_frame(&REASON[Reason::First as usize]);
+    let count = SAMPLE as f64 * per_frame(&REASON[Reason::CountMoved as usize]);
+    let matches = SAMPLE as f64 * per_frame(&CONTENT);
+    let c_reuse = SAMPLE as f64 * per_frame(&CONTENT_WHY[Reason::Reuse as usize]);
+    let c_count = SAMPLE as f64 * per_frame(&CONTENT_WHY[Reason::CountMoved as usize]);
+    let c_released = SAMPLE as f64 * per_frame(&CONTENT_WHY[Reason::Released as usize]);
+    let c_memory = SAMPLE as f64 * per_frame(&CONTENT_WHY[Reason::Memory as usize]);
+    let c_overflow = SAMPLE as f64 * per_frame(&CONTENT_WHY[Reason::Overflow as usize]);
+    let c_written = SAMPLE as f64 * per_frame(&CONTENT_WHY[Reason::Written as usize]);
     let gaps = GAP
         .iter()
         .zip(GAP_NAMES)
         .filter_map(|(n, name)| {
-            let n = n.swap(0, Relaxed) as f64 / seconds;
+            let n = n.swap(0, Relaxed) as f64 * SAMPLE as f64 / seconds;
             (n > 0.0).then(|| format!("{name}: {n:.0}"))
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let us = TICKS.swap(0, Relaxed) as f64 * 1e6 / hz / seconds;
-    let calls = CALLS.swap(0, Relaxed) as f64 / seconds;
+    let sample_us = |i: usize| TICKS[i].swap(0, Relaxed) as f64 * 1e6 / hz / seconds;
+    let sample_calls = |i: usize| CALLS[i].swap(0, Relaxed) as f64 / seconds;
+    let detail_us = sample_us(1);
+    let detail_calls = sample_calls(1);
+    let cheap_us = sample_us(0);
+    let cheap_calls = sample_calls(0);
+    let detail_call = if detail_calls > 0.0 { detail_us / detail_calls } else { 0.0 };
+    let cheap_call = if cheap_calls > 0.0 { cheap_us / cheap_calls } else { 0.0 };
+    // Every detailed call is timed (they are already only one in SAMPLE),
+    // while the one cheap sample stands for the SAMPLE - 1 cheap calls
+    // around it. Cheap and detailed calls are priced separately: scaling
+    // the detailed sample as if it were every call was the old line's error.
+    let cost_us = detail_us + cheap_us * (SAMPLE - 1) as f64;
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    let frame_now = crate::frame::current();
+    let frame_before = LAST_FRAME.swap(frame_now, Relaxed);
+    let fps = frame_now.saturating_sub(frame_before) as f64 / seconds;
+    let cost_ms_frame = if fps > 0.0 { cost_us / 1000.0 / fps } else { 0.0 };
     tracing::info!(
         "table reuse (LARP_TABLE_REUSE) per second (wall clock), the last {seconds:.1} s: {seen:.0} table builds and \
          binds; {reuse:.0} would reuse ({reuse_share:.1}%), {other:.0} of them in another host list (per-list slots: \
@@ -1002,25 +1151,25 @@ pub(crate) fn report(seconds: f64) {
          at a new address: {matches:.0}, {c_reuse:.0} with their resources unchanged ({match_share:.1}%), \
          {c_count:.0} with only a count moved, {c_released:.0} released, {c_memory:.0} memory changed, \
          {c_overflow:.0} overflowed, {c_written:.0} written; repeats by frame gap: {gaps}; {persistent:.0} of \
-         persistent tables; memo {memo} entries (peak {peak}), {us:.2} us a call ({calls:.0} calls timed, one in \
-         {SAMPLE})",
+         persistent tables; memo {memo} entries (peak {peak}), {cost_ms_frame:.3} ms a frame ({cheap_call:.2} us a cheap \
+         call, {detail_call:.2} us a detailed one; one in {SAMPLE} of each timed)",
         reuse_share = share(reuse, seen),
         match_share = share(c_reuse, matches),
-        other = per_frame(&OTHER_LIST),
-        persistent = per_frame(&PERSISTENT),
+        other = SAMPLE as f64 * per_frame(&OTHER_LIST),
+        persistent = SAMPLE as f64 * per_frame(&PERSISTENT),
         memo = MEMO.load(Relaxed),
         peak = PEAK.load(Relaxed),
     );
     // Entry level: which entries of a table of the same layout differ.
-    let nearest = per_frame(&NEAREST_TABLES);
-    let nearest_none = per_frame(&NEAREST_NONE);
-    let nearest_diff: [f64; KINDS] = std::array::from_fn(|k| per_frame(&NEAREST_DIFF[k]));
-    let nearest_bc = per_frame(&NEAREST_ONLY_BC);
-    let nearest_entries = [per_frame(&NEAREST_ENTRIES[0]), per_frame(&NEAREST_ENTRIES[1])];
-    let binds = per_frame(&BIND_TABLES);
-    let bind_diff: [f64; KINDS] = std::array::from_fn(|k| per_frame(&BIND_DIFF[k]));
-    let bind_bc = per_frame(&BIND_ONLY_BC);
-    let bind_entries = [per_frame(&BIND_ENTRIES[0]), per_frame(&BIND_ENTRIES[1])];
+    let nearest = SAMPLE as f64 * per_frame(&NEAREST_TABLES);
+    let nearest_none = SAMPLE as f64 * per_frame(&NEAREST_NONE);
+    let nearest_diff: [f64; KINDS] = std::array::from_fn(|k| SAMPLE as f64 * per_frame(&NEAREST_DIFF[k]));
+    let nearest_bc = SAMPLE as f64 * per_frame(&NEAREST_ONLY_BC);
+    let nearest_entries = [SAMPLE as f64 * per_frame(&NEAREST_ENTRIES[0]), SAMPLE as f64 * per_frame(&NEAREST_ENTRIES[1])];
+    let binds = SAMPLE as f64 * per_frame(&BIND_TABLES);
+    let bind_diff: [f64; KINDS] = std::array::from_fn(|k| SAMPLE as f64 * per_frame(&BIND_DIFF[k]));
+    let bind_bc = SAMPLE as f64 * per_frame(&BIND_ONLY_BC);
+    let bind_entries = [SAMPLE as f64 * per_frame(&BIND_ENTRIES[0]), SAMPLE as f64 * per_frame(&BIND_ENTRIES[1])];
     tracing::info!(
         "table reuse entries (LARP_TABLE_REUSE) per second (wall clock): first sights with no content match: {nearest:.0} \
          compared with the nearest entry of their layout ({nearest_none:.0} had none), differing entries: \
@@ -1079,7 +1228,7 @@ pub(crate) fn report(seconds: f64) {
             if why.is_empty() { "none".to_owned() } else { why.join(", ") },
             if word_kind.is_empty() { "none".to_owned() } else { word_kind },
             if kind.is_empty() { "none".to_owned() } else { kind },
-            saved = crate::drawtime::entry_us_per_call() * reused
+            saved = crate::drawtime::entry_ticks_per_call() * 1e6 / hz * reused
         );
     }
 }
@@ -1111,7 +1260,11 @@ mod tests {
             filled: true,
             entries: entries.to_vec(),
             watches: watches.to_vec(),
+            watch_gen: None,
+            large_gen: 0,
+            entries_gen: 0,
             slots: Vec::new(),
+            slots_records: None,
         }
     }
 
@@ -1137,56 +1290,54 @@ mod tests {
 
     #[test]
     fn a_table_never_seen_is_first_sight() {
-        assert_eq!(classify(None, 1, 1, 0, [0; 4], Some(&[]), Some(&[])), Reason::First);
+        assert_eq!(classify(None, 1, 1, 0, [0; 4], Some(false), Some(false)), Reason::First);
     }
 
     #[test]
     fn nothing_named_since_is_a_reuse() {
         let e = entry(7, 3, 0xabc, 10, 20, [1, 2, 3, 4], &[5, 9], &[(0x100, 0x200)]);
-        assert_eq!(classify(Some(&e), 7, 0xabc, 0, [1, 2, 3, 4], Some(&[]), Some(&[])), Reason::Reuse);
+        assert_eq!(classify(Some(&e), 7, 0xabc, 0, [1, 2, 3, 4], Some(false), Some(false)), Reason::Reuse);
     }
 
     #[test]
     fn another_layout_is_named() {
         let e = entry(7, 3, 0, 0, 0, [0; 4], &[], &[]);
-        assert_eq!(classify(Some(&e), 8, 0, 0, [0; 4], Some(&[]), Some(&[])), Reason::Layout);
+        assert_eq!(classify(Some(&e), 8, 0, 0, [0; 4], Some(false), Some(false)), Reason::Layout);
     }
 
     #[test]
     fn changed_records_or_writes_are_a_write() {
         let e = entry(7, 3, 0xabc, 0, 0, [0; 4], &[], &[]);
-        assert_eq!(classify(Some(&e), 7, 0xabd, 0, [0; 4], Some(&[]), Some(&[])), Reason::Written);
-        assert_eq!(classify(Some(&e), 7, 0xabc, 1, [0; 4], Some(&[]), Some(&[])), Reason::Written);
+        assert_eq!(classify(Some(&e), 7, 0xabd, 0, [0; 4], Some(false), Some(false)), Reason::Written);
+        assert_eq!(classify(Some(&e), 7, 0xabc, 1, [0; 4], Some(false), Some(false)), Reason::Written);
     }
 
     #[test]
     fn an_overflowed_log_is_doubt() {
         let e = entry(7, 3, 0, 0, 0, [0; 4], &[], &[]);
-        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], None, Some(&[])), Reason::Overflow);
-        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(&[]), None), Reason::Overflow);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], None, Some(false)), Reason::Overflow);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(false), None), Reason::Overflow);
     }
 
     #[test]
     fn a_release_of_a_named_entry_is_named_a_release() {
         let e = entry(7, 3, 0, 0, 0, [0; 4], &[4, 8], &[]);
-        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(&[]), Some(&[8])), Reason::Released);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(false), Some(true)), Reason::Released);
         // An entry the table does not name is not its release.
-        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(&[]), Some(&[9])), Reason::Reuse);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(false), Some(false)), Reason::Reuse);
     }
 
     #[test]
     fn a_change_meeting_a_watch_is_a_memory_change() {
         let e = entry(7, 3, 0, 0, 0, [0; 4], &[], &[(0x100, 0x200)]);
-        let inside = [(0x180, 0x280)];
-        let outside = [(0x200, 0x300)];
-        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(&inside), Some(&[])), Reason::Memory);
-        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(&outside), Some(&[])), Reason::Reuse);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(true), Some(false)), Reason::Memory);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [0; 4], Some(false), Some(false)), Reason::Reuse);
     }
 
     #[test]
     fn a_moved_count_is_taken_again() {
         let e = entry(7, 3, 0, 0, 0, [1, 2, 3, 4], &[], &[]);
-        assert_eq!(classify(Some(&e), 7, 0, 0, [1, 2, 3, 5], Some(&[]), Some(&[])), Reason::CountMoved);
+        assert_eq!(classify(Some(&e), 7, 0, 0, [1, 2, 3, 5], Some(false), Some(false)), Reason::CountMoved);
     }
 
     #[test]
@@ -1194,13 +1345,13 @@ mod tests {
         let mut memo = Memo::new(2);
         let now = Now { seq: 0, ended: 0, writes: 0, counts: [0; 4] };
         for table in 0..3u64 {
-            memo.note(table, 1, table, now, 1, (1, 0), 0);
+            memo.note(table, 1, table, now, 1, (1, 0), 0, true, true);
         }
         assert_eq!(memo.map.len(), 2);
         assert!(!memo.map.contains_key(&0));
         assert!(memo.map.contains_key(&1) && memo.map.contains_key(&2));
         // A key noted again takes no second place in the order.
-        memo.note(2, 1, 9, now, 1, (1, 0), 0);
+        memo.note(2, 1, 9, now, 1, (1, 0), 0, true, true);
         assert_eq!(memo.order.len(), 2);
         assert_eq!(memo.map[&2].records, 9);
     }
@@ -1209,7 +1360,7 @@ mod tests {
     fn the_content_index_finds_a_filled_entry_and_drops_a_stale_key() {
         let mut memo = Memo::new(4);
         let now = Now { seq: 0, ended: 0, writes: 0, counts: [0; 4] };
-        memo.note(10, 7, 0xabc, now, 1, (1, 0), 0);
+        memo.note(10, 7, 0xabc, now, 1, (1, 0), 0, true, true);
         // Not filled: no content key yet.
         assert!(memo.content_at(7, 0xabc).is_none());
         memo.content.insert((7, 0xabc), 10);
@@ -1218,7 +1369,7 @@ mod tests {
         // Another layout is another key.
         assert!(memo.content_at(8, 0xabc).is_none());
         // A new records hash at the same address drops the old key.
-        memo.note(10, 7, 0xdef, now, 1, (1, 0), 0);
+        memo.note(10, 7, 0xdef, now, 1, (1, 0), 0, true, true);
         assert!(memo.content_at(7, 0xabc).is_none());
         assert!(memo.content_at(7, 0xdef).is_some());
     }
@@ -1244,15 +1395,15 @@ mod tests {
     #[test]
     fn a_clean_entry_needs_the_same_layout_counts_writes_and_logs() {
         let e = entry(7, 3, 0, 0, 0, [1, 2, 3, 4], &[5], &[(0x100, 0x200)]);
-        assert!(clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(&[]), Some(&[])));
-        assert!(!clean_entry(&e, 8, [1, 2, 3, 4], 0, Some(&[]), Some(&[])));
-        assert!(!clean_entry(&e, 7, [1, 2, 3, 5], 0, Some(&[]), Some(&[])));
-        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 1, Some(&[]), Some(&[])));
+        assert!(clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(false), Some(false)));
+        assert!(!clean_entry(&e, 8, [1, 2, 3, 4], 0, Some(false), Some(false)));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 5], 0, Some(false), Some(false)));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 1, Some(false), Some(false)));
         // A release of an entry it names, a change meeting a watch, or an
         // overflowed log: no.
-        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(&[]), Some(&[5])));
-        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(&[(0x180, 0x280)]), Some(&[])));
-        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, None, Some(&[])));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(false), Some(true)));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, Some(true), Some(false)));
+        assert!(!clean_entry(&e, 7, [1, 2, 3, 4], 0, None, Some(false)));
     }
 
     #[test]

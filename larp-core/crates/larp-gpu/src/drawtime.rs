@@ -96,13 +96,17 @@ fn sampled(section: Section) -> bool {
 
 static TICKS: [AtomicU64; SECTIONS] = [const { AtomicU64::new(0) }; SECTIONS];
 static CALLS: [AtomicU64; SECTIONS] = [const { AtomicU64::new(0) }; SECTIONS];
-/// The last window's microseconds a table entry cost, times 1000.
-static ENTRY_RATE: AtomicU64 = AtomicU64::new(0);
+/// All entry walks timed since start, and how many: unlike the windowed
+/// counters above these are kept when `LARP_DRAW_TIMES` itself is off, so
+/// `LARP_TABLE_REUSE=1` can price what its reused entries avoided.
+static ENTRY_TICKS_ALL: AtomicU64 = AtomicU64::new(0);
+static ENTRY_CALLS_ALL: AtomicU64 = AtomicU64::new(0);
 
-/// The last window's microseconds one table entry walk cost (0 if none was
-/// timed): what a reused entry is taken to save.
-pub(crate) fn entry_us_per_call() -> f64 {
-    ENTRY_RATE.load(Relaxed) as f64 / 1000.0
+/// The TSC ticks one table entry walk cost on average (0 if none was timed).
+/// The caller converts with its own calibrated TSC rate.
+pub(crate) fn entry_ticks_per_call() -> f64 {
+    let calls = ENTRY_CALLS_ALL.load(Relaxed);
+    if calls == 0 { 0.0 } else { ENTRY_TICKS_ALL.load(Relaxed) as f64 / calls as f64 }
 }
 
 /// The timer of one sampled section: [`end`] at the scope's drop, so an
@@ -113,8 +117,13 @@ pub(crate) struct Timed(Option<(Section, u64)>);
 impl Drop for Timed {
     fn drop(&mut self) {
         if let Some((section, at)) = self.0 {
-            TICKS[section as usize].fetch_add(tsc().wrapping_sub(at), Relaxed);
+            let taken = tsc().wrapping_sub(at);
+            TICKS[section as usize].fetch_add(taken, Relaxed);
             CALLS[section as usize].fetch_add(1, Relaxed);
+            if section == Section::Entry {
+                ENTRY_TICKS_ALL.fetch_add(taken, Relaxed);
+                ENTRY_CALLS_ALL.fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -122,7 +131,9 @@ impl Drop for Timed {
 /// Starts timing `section` if this call is a sample.
 #[inline]
 pub(crate) fn start(section: Section) -> Timed {
-    if !on() || !sampled(section) {
+    // Table reuse prices its saving even when the rest of draw timing is
+    // off: only entry walks are sampled then, one in SAMPLE as here.
+    if !(on() || (section == Section::Entry && crate::tablereuse::reusing())) || !sampled(section) {
         return Timed(None);
     }
     Timed(Some((section, tsc())))
@@ -154,9 +165,6 @@ pub(crate) fn report(frames: f64) {
     let mut text = String::new();
     for (i, name) in names.iter().enumerate() {
         let (us, calls) = per_frame(i);
-        if i == Section::Entry as usize && calls > 0.0 {
-            ENTRY_RATE.store((us / calls * 1000.0) as u64, Relaxed);
-        }
         if i > 0 {
             text.push_str(", ");
         }

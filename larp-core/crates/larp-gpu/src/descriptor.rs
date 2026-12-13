@@ -1119,12 +1119,7 @@ impl Views {
             self.bury(i, generation, view, now);
             self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
             self.placed_free.push_back(i);
-            let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-            if ended.len() == ENDED_LOG {
-                ended.pop_front();
-            }
-            ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
-            drop(ended);
+            note_ended(i);
             stage::forgot(i, generation);
         }
     }
@@ -1560,22 +1555,73 @@ pub(crate) fn records_line(frames: f64) {
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry), and in [`ENDED_COUNT`]
-/// how many there were. For what keeps, from one frame to the next, what a
-/// slot's view reads without a draw naming the slot (`crate::draw`'s pass
-/// over the buffer views shaders pick by index): it hears of a release
-/// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+/// [`ENDED_LOG`] of them in a ring a reader scans without a lock, and in
+/// [`ENDED_COUNT`] how many there were. One writer at a time fills a slot
+/// and only then publishes its count; the slot's version is the count times
+/// two (odd while it is being written), as in `stage`'s change ring. For
+/// what keeps, from one frame to the next, what a slot's view reads without
+/// a draw naming the slot (`crate::draw`'s pass over the buffer views
+/// shaders pick by index): it hears of a release here. A table's entry
+/// hears of it at once (`stage::forgot`).
+static ENDED_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
+/// Entries the ring keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
 const ENDED_LOG: usize = 1 << 14;
+static ENDED_VERSION: [std::sync::atomic::AtomicU64; ENDED_LOG] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; ENDED_LOG];
+static ENDED_ENTRY: [std::sync::atomic::AtomicU64; ENDED_LOG] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; ENDED_LOG];
+/// A coarse generation per view-table entry, hashed into buckets. A table
+/// memo keeps the sum of its entries' generations; because generations only
+/// increase, equality proves none of them ended (a collision only costs a
+/// precise scan).
+const ENDED_BUCKETS: usize = 1 << 12;
+static ENDED_GEN: [std::sync::atomic::AtomicU64; ENDED_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; ENDED_BUCKETS];
+
+fn ended_bucket(entry: u32) -> usize {
+    (entry as usize).wrapping_mul(0x9E37_79B9) & (ENDED_BUCKETS - 1)
+}
+
+/// The release-generation sum of `entries`.
+pub(crate) fn ended_generation_sum(entries: &[u32]) -> u64 {
+    entries.iter().fold(0u64, |sum, &entry| {
+        sum.wrapping_add(ENDED_GEN[ended_bucket(entry)].load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
 pub(crate) fn ended_count() -> u64 {
     ENDED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Notes entry `i` ending, publishing its count after the ring's slot.
+fn note_ended(i: u32) {
+    let _write = ENDED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = ENDED_COUNT.load(std::sync::atomic::Ordering::Relaxed) + 1;
+    let slot = seq as usize & (ENDED_LOG - 1);
+    ENDED_VERSION[slot].store(seq * 2 - 1, std::sync::atomic::Ordering::Release);
+    ENDED_ENTRY[slot].store(u64::from(i), std::sync::atomic::Ordering::Relaxed);
+    ENDED_VERSION[slot].store(seq * 2, std::sync::atomic::Ordering::Release);
+    // Before the count is published: a reader that sees the count must
+    // either see the generation move too, or ask the ring itself.
+    ENDED_GEN[ended_bucket(i)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ENDED_COUNT.store(seq, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The ring's entry of count `seq`, or `None` if it has been overwritten
+/// (or is being written: either way the safe answer is that the log does
+/// not have it).
+fn ended_at(seq: u64) -> Option<u32> {
+    let slot = seq as usize & (ENDED_LOG - 1);
+    let version = ENDED_VERSION[slot].load(std::sync::atomic::Ordering::Acquire);
+    if version != seq * 2 {
+        return None;
+    }
+    let entry = ENDED_ENTRY[slot].load(std::sync::atomic::Ordering::Relaxed);
+    (ENDED_VERSION[slot].load(std::sync::atomic::Ordering::Acquire) == version).then_some(entry as u32)
 }
 
 /// The table entries whose views releases ended with counts in
@@ -1584,11 +1630,32 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
+    if upto - after > ENDED_LOG as u64 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    let mut out = Vec::with_capacity((upto - after) as usize);
+    for at in after + 1..=upto {
+        out.push(ended_at(at)?);
+    }
+    Some(out)
+}
+
+/// Whether a release with a count in `(after, upto]` ended an entry
+/// `matches` says yes to: `Some(true)` at the first, `Some(false)` if none,
+/// `None` if the ring no longer has them all. Allocation-free, no lock.
+pub(crate) fn any_ended_in(after: u64, upto: u64, mut matches: impl FnMut(u32) -> bool) -> Option<bool> {
+    if upto <= after {
+        return Some(false);
+    }
+    if upto - after > ENDED_LOG as u64 {
+        return None;
+    }
+    for at in after + 1..=upto {
+        if matches(ended_at(at)?) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1621,7 +1688,6 @@ pub(crate) fn forget(resource: usize) {
     };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1635,11 +1701,9 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        // (The count is published after the ring's slot: a reader that has
+        // it has the entry too.)
+        note_ended(i);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
