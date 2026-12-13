@@ -143,7 +143,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    // Fence values are monotonic. With submissions queued for later, a CPU
+    // signal may pass a queue signal that has not run yet; the later job
+    // must not move the value back when it reaches the ordered thread.
+    let value = fence.value.fetch_max(value, Ordering::AcqRel).max(value);
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
@@ -156,10 +159,9 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
-    // A submission of ours before it must have run: no later job may set a
-    // lower value after this one. (The ordered thread's own calls do not
-    // come here.)
-    crate::asyncsubmit::flush_to_tail();
+    // A CPU signal is immediate. It does not drain the ordered submissions:
+    // fence values are monotonic, so a later queue signal cannot move the
+    // value back (`set`).
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
