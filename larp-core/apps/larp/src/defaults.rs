@@ -84,16 +84,20 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("RANGE_PATCH", "1"),
     ("ROWS_KEEP", "1"),
     ("JOIN_WAKE", "1"),
-    // v0.3.0 flight candidates, one line each: a loser is removed by
-    // deleting its line when the results are in.
-    ("ASYNC_SUBMIT", "1"),
-    ("TABLE_REUSE", "1"),
-    ("COMPUTE_QUEUE", "compute"),
-    ("BARRIER_MERGE", "1"),
+    // v0.3.0 flight-verified winners.
     ("RT_SCOPED_UAV", "1"),
     ("GPU_DETILE", "1"),
-    ("ALIAS_DIRECT", "1"),
     ("PIPE_AHEAD", "1"),
+    ("RT_KEEP_INDICES", "1"),
+    ("FAST_STAGE", "1"),
+    ("SPAN_MEMO", "1"),
+    ("OPUS", "lib"),
+    ("STREAM_FAST", "1"),
+    ("WDDM_BATCH", "1"),
+    ("ALLOCATOR_TRIM", "1"),
+    ("UAV_LIST_SCOPE", "1"),
+    ("LAYER_BARRIERS", "1"),
+    ("SCOPED_SYNC", "1"),
 ];
 
 /// Names whose parser takes `0` or `off` as off with a warning ("none of

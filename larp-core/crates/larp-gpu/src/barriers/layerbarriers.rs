@@ -443,7 +443,13 @@ pub(crate) fn clamp_after(list: &HostList, scratch: &ID3D12Resource, scratch_at:
         }
         Mode::Verify => {
             cause_seen(CLAMP_AFTER);
-            let mut buffers = [clamp_after_buffer(scratch)];
+            let mut b = clamp_after_buffer(scratch);
+            // `sample_copy_early` reads `scratch` via `CopyBufferRegion`; add
+            // copy sync/access in verify mode so the read-back itself does not
+            // race with the clamp compute write.
+            b.sync[1] |= SYNC_COPY;
+            b.access[1] |= ACCESS_COPY_SOURCE;
+            let mut buffers = [b];
             verify_or_full(list, Wait::ClampAfter, CLAMP_AFTER, scratch, scratch_at, &mut buffers);
         }
         Mode::On => {
