@@ -4,20 +4,24 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 
 ## Unreleased
 
-## v0.3.0 (draft)
+## v0.3.0
 
 ### Highlights
-- Candidate default, pending flight results: `LARP_ASYNC_SUBMIT=1` runs submissions on the ordered thread behind the lanes (`=0` or `off` opts out).
-- Candidate default, pending flight results: `LARP_TABLE_REUSE=1` reuses unchanged texture/sampler table entries (`=0` or `off` opts out).
-- Candidate default, pending flight results: `LARP_COMPUTE_QUEUE=compute` puts the title's compute work on a compute queue (`=0`, `off` or `direct` opts out).
-- Candidate default, pending flight results: `LARP_BARRIER_MERGE=1` merges compatible global barriers (`=0` or `off` opts out).
-- Candidate default, pending flight results: `LARP_RT_SCOPED_UAV=1` uses resource-scoped ray-tracing UAV barriers (`=0` or `off` opts out).
-- Candidate default, pending flight results: `LARP_GPU_DETILE=1` detiles eligible streamed BC mips on the GPU (`=0` or `off` opts out).
-- Candidate default, pending flight results: `LARP_ALIAS_DIRECT=1` copies compatible aliased textures directly GPU-to-GPU (`=0`, `off` or `false` opts out).
-- Candidate default, pending flight results: `LARP_PIPE_AHEAD=1` starts pipelines created or first bound in the world ahead of their first draw (`=0` or `off` opts out).
+- Enabled by default (`defaults.rs`):
+  - `LARP_RT_KEEP_INDICES=1` — reuses decoded BLAS index buffers across updates, skips redundant compacted-size queries, validates update compatibility, and deduplicates BLAS slab buffers (`=0` or `off` opts out).
+  - `LARP_FAST_STAGE=1` — zero-copy standing-table fast path with bloom-aware texture-write checks, per-list `byte_views` and multi-table `own_table_cache`, VB/IB dedup, and cached `DispatchMesh`/`ResolveSubresourceRegion` (`=0` or `off` opts out).
+  - `LARP_SPAN_MEMO=1` — SoA 16-entry buffer-span cache (`shadow::find_with_span`), inline 7-slot watch sets, and TLS object-set reuse (`=0` or `off` opts out).
+  - `LARP_OPUS=lib` — SIMD-accelerated native `libopus` 1.5.2 (AVX2/SSE4.1/FMA RTCD, BSD-3-Clause) replacing scalar `opus-pure` (`=pure` opts out).
+  - `LARP_STREAM_FAST=1` — 128 MiB power-of-two mip read-buffer pool, D3D12MA `INFO_CACHE`, and O(log N) idle-priority driver shader cache scanning (`=0` or `off` opts out).
+  - `LARP_WDDM_BATCH=1` — batches closed graphics prelude command lists to reduce `ExecuteCommandLists` overhead (`=0` or `off` opts out).
+  - `LARP_ALLOCATOR_TRIM=1` — trims spike command allocators (`>512` lists/reset or `>=96` free per kind) (`=0` or `off` opts out).
+  - `LARP_UAV_LIST_SCOPE=1`, `LARP_LAYER_BARRIERS=1`, `LARP_SCOPED_SYNC=1`, `LARP_RT_SCOPED_UAV=1`, `LARP_GPU_DETILE=1`, `LARP_PIPE_AHEAD=1` — scoped compute/copy/RT barriers, GPU BC detiling, and ahead-of-draw pipeline compilation (`=0` or `off` opts out).
+- Graphical fidelity fixes: secondary sampler LOD bias for sharper upscaled textures, linear-clamp fallback sampler preservation, SSR `WaveWide` + idle-lane LDS guards, compact sparse color exports (`cb_shader_mask`), bounded scalar buffer reads, `tbuffer_load_format_d16` packing fix, and cross-queue RT read/write ordering.
+- Launcher: full local save management (backup, shareable export, `.viksaves` and raw downloaded save-folder import, Recycle Bin delete, and optional pre-launch automatic backups) plus redesigned Settings and Game Properties UI.
 - The version is `0.3.0` across the launcher and runtime.
 
 ### Runtime
+- Off-lock heap creation and drops in `ownedslab`, 5-second cooldown replacing permanent pool refusal in `heaps`, and corrected `LARP_DRAW_TIMES` (×64 sample scaling and 5-second frame-window divisor).
 - `LARP_ASYNC_SUBMIT` no longer drains the ordered submission thread at every present or direct fence signal: presents are captured with their textures and queued in submission order at most one frame ahead, and fence values stay monotonic so immediate CPU signals cannot be overwritten. Fence queries flush only to pending signals that can still move the value, and the verify line reports present waits, ordered-queue depth in frames and how much ordered-thread time was spent waiting for lane capture.
 - `LARP_TABLE_REUSE` no longer takes the process-wide change and release log locks or allocates their entries on every table bind: the logs are reader rings with early-exit scans, watched-memory and release generation stamps reject unrelated events without scanning, and `=1` runs the report-only content and entry comparisons only on sampled calls. Its line now reports cheap and detailed cost as ms a frame and the measured entry-walk saving of reused entries.
 - New `LARP_BARRIER_MERGE=1` (off by default): global barriers of one title call with identical sync masks merge by unioning their access pairs where neither side is no-access and the pair stays one D3D12 takes, an entry covered on both sync and both access slots by another drops out, split-barrier halves are never merged or dropped and survive a full-barrier collapse, and with the switch unset the coalescing is unchanged; `LARP_BARRIER_MERGE=verify` adds a `barriers: merge verify:` line counting globals in and out.
