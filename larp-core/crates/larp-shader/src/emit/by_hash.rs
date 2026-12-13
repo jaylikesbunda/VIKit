@@ -421,6 +421,10 @@ pub(super) const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 pub(super) const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
 /// The lowering details switched on for one program. The default switches nothing on.
+/// Programs whose computed-offset scalar buffer reads (`s_buffer_load_dword*`)
+/// of a table SRV must stop at the title's view bounds (`HostShader::slot_views`).
+pub(super) const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
     /// [`ALIKE`].
@@ -444,6 +448,8 @@ pub(super) struct Lowering {
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -471,6 +477,7 @@ pub(super) fn lowering_from(h: u64, a: &super::title_pack::Active) -> Lowering {
         ordered_views: a.ordered_views.contains(&h),
         exchanged_adds: a.exchanged_adds.contains(&h),
         uint_buffer: a.uint_buffer.get(&h).copied(),
+        bounded_scalar_reads: a.bounded_scalar_reads.contains(&h),
     }
 }
 
@@ -491,6 +498,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
+            bounded_scalar_reads: false,
         }) };
 }
 
@@ -673,7 +681,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, batch_opt_out, f16_strict, lane_pairs_lds_opt_out, alike_opt_out, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer } =
+        let Lowering { alike, halves, batch, batch_opt_out, f16_strict, lane_pairs_lds_opt_out, alike_opt_out, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer, bounded_scalar_reads } =
             l;
         f.u64(4);
         for on in [alike, halves, batch, batch_opt_out, counted, chosen_samplers] {
@@ -692,6 +700,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if bounded_scalar_reads {
+            f.u64(9);
         }
         f.bool(f16_strict);
         f.bool(lane_pairs_lds_opt_out);

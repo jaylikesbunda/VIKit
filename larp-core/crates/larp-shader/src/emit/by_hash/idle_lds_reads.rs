@@ -46,4 +46,9 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // Out-of-bounds idle-lane LDS reads guarded on 32-lane hosts:
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
+    0xbad01f53f53248e5, // plane-shot
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
 ]

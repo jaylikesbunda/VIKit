@@ -27,8 +27,9 @@ use std::sync::OnceLock;
 use crate::ir::Reg;
 
 use super::by_hash::{
-    ALIKE, BATCHED_LANE_READS, CHOSEN_SAMPLERS, CODE, COUNTED_VIEWS, EXCHANGED_ADDS, HALF_WAVE_LDS, IDLE_LDS_READS, NO_VIGNETTE, NO_VIGNETTE_NAMES,
-    ORDERED_VIEWS, OWN_BARRIERS, Rules, STRIPPED_GONE, TABLE, Unread, WHOLE, Code, Rule,
+    ALIKE, BATCHED_LANE_READS, BOUNDED_SCALAR_READS, CHOSEN_SAMPLERS, CODE, COUNTED_VIEWS, EXCHANGED_ADDS,
+    HALF_WAVE_LDS, IDLE_LDS_READS, NO_VIGNETTE, NO_VIGNETTE_NAMES, ORDERED_VIEWS, OWN_BARRIERS, Rules,
+    STRIPPED_GONE, TABLE, Unread, WHOLE, Code, Rule,
 };
 use super::sites::{Body, Commit, Entry, Field, Meaning, Site, Tmin, TABLE as SITE_TABLE};
 
@@ -71,6 +72,7 @@ pub(super) struct Active {
     pub own_barriers: HashMap<u64, u32>,
     pub ordered_views: HashSet<u64>,
     pub exchanged_adds: HashSet<u64>,
+    pub bounded_scalar_reads: HashSet<u64>,
     pub idle_lds_reads: HashSet<u64>,
     pub stripped_gone: HashSet<u64>,
     pub tiled_shadow_pairs: HashSet<u64>,
@@ -112,6 +114,7 @@ impl Active {
         let own_barriers = pack.map_or(OWN_BARRIERS, |p| p.own_barriers);
         let ordered_views = pack.map_or(ORDERED_VIEWS, |p| p.ordered_views);
         let exchanged_adds = pack.map_or(EXCHANGED_ADDS, |p| p.exchanged_adds);
+        let bounded_scalar_reads = pack.map_or(BOUNDED_SCALAR_READS, |p| p.bounded_scalar_reads);
         let idle_lds_reads = pack.map_or(IDLE_LDS_READS, |p| p.idle_lds_reads);
         let stripped_gone = pack.map_or(STRIPPED_GONE, |p| p.stripped_gone);
         let sites = pack.map_or(SITE_TABLE, |p| p.sites);
@@ -181,6 +184,7 @@ impl Active {
             own_barriers: own_barriers_index,
             ordered_views: ordered_views.iter().copied().collect(),
             exchanged_adds: exchanged_adds.iter().copied().collect(),
+            bounded_scalar_reads: bounded_scalar_reads.iter().copied().collect(),
             idle_lds_reads: idle_lds_reads.iter().copied().collect(),
             stripped_gone: stripped_gone.iter().copied().collect(),
             tiled_shadow_pairs: pack.map_or_else(HashSet::new, |p| p.tiled_shadow_pairs.iter().copied().collect()),
@@ -223,6 +227,7 @@ struct Pack {
     own_barriers: &'static [(u64, u32)],
     ordered_views: &'static [u64],
     exchanged_adds: &'static [u64],
+    bounded_scalar_reads: &'static [u64],
     idle_lds_reads: &'static [u64],
     stripped_gone: &'static [u64],
     tiled_shadow_pairs: &'static [u64],
@@ -329,6 +334,11 @@ fn parse(bytes: &[u8]) -> Result<Pack, String> {
     let f16_strict_emulation = optional_list("f16_strict_emulation")?;
     let lane_pairs_lds_opt_out = optional_list("lane_pairs_lds_opt_out")?;
     let alike_opt_out = optional_list("alike_opt_out")?;
+    let bounded_scalar_reads = if o.iter().any(|(name, _)| name == "bounded_scalar_reads") {
+        parse_u64_list(arr(o, "bounded_scalar_reads")?)?
+    } else {
+        BOUNDED_SCALAR_READS.to_vec()
+    };
     let static_samplers = if o.iter().any(|(name, _)| name == "static_samplers") {
         parse_static_samplers(arr(o, "static_samplers")?)?
     } else {
@@ -377,6 +387,7 @@ fn parse(bytes: &[u8]) -> Result<Pack, String> {
         own_barriers: leak_slice(own_barriers),
         ordered_views: leak_slice(ordered_views),
         exchanged_adds: leak_slice(exchanged_adds),
+        bounded_scalar_reads: leak_slice(bounded_scalar_reads),
         idle_lds_reads: leak_slice(idle_lds_reads),
         stripped_gone: leak_slice(stripped_gone),
         tiled_shadow_pairs: leak_slice(tiled_shadow_pairs),
@@ -764,6 +775,7 @@ pub(super) fn current_tables_json() -> String {
     root.push(("own_barriers", own_barriers_json(OWN_BARRIERS)));
     root.push(("ordered_views", u64s_json(ORDERED_VIEWS)));
     root.push(("exchanged_adds", u64s_json(EXCHANGED_ADDS)));
+    root.push(("bounded_scalar_reads", u64s_json(BOUNDED_SCALAR_READS)));
     root.push(("idle_lds_reads", u64s_json(IDLE_LDS_READS)));
     root.push(("stripped_gone", u64s_json(STRIPPED_GONE)));
     root.push(("sites", sites_json(SITE_TABLE)));

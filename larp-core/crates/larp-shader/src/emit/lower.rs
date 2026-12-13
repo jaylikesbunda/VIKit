@@ -347,6 +347,40 @@ impl Readers {
     }
 }
 
+/// DXIL signature element for each hardware colour export. Sparse-target pixel
+/// shaders declaring e.g. `SV_Target0/2/4` can number hardware EXPs densely
+/// (`mrt0..mrtN-1`) across nonzero `CB_SHADER_MASK` nibbles; route compactly
+/// when exported colour slots cover exactly `0..count`.
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -371,6 +405,8 @@ struct Lower<'a> {
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     mask_phis: HashMap<Value, V>,
+    /// The signature element each colour export goes to ([`color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
@@ -3343,6 +3379,7 @@ impl<'a> Lower<'a> {
             mesh_call: None,
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
         }
     }
 
@@ -8974,6 +9011,12 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // For programs in `by_hash::BOUNDED_SCALAR_READS`, computed-offset
+            // scalar table SRV reads need a bounded raw view so D3D12 returns
+            // zero past the title view's end.
+            if super::by_hash::current_lowering().bounded_scalar_reads && !matches!(addr, V::Const(_)) {
+                self.note_slot(src);
+            }
             if super::view_cbvs()
                 && matches!(addr, V::Const(_))
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
@@ -14767,8 +14810,8 @@ impl<'a> Lower<'a> {
             "buffer_load_sshort" => Some((16, true)),
             _ => None,
         };
-        // d16: two 16-bit channels per VGPR, low half first.
-        let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
+        // d16: two 16-bit channels per VGPR, low half first (`tbuffer_load_format_d16_*` too).
+        let d16 = (name.starts_with("buffer_") || name.starts_with("tbuffer_")) && name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
@@ -15159,8 +15202,36 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            let vals = self.format_load(h, off, f, count)?;
+            if d16 {
+                let (_, numeric) = buffer_format(f).ok_or("a buffer format")?;
+                let is_int = matches!(numeric, Numeric::Uint | Numeric::Sint);
+                let k16 = self.s.m.i32(16);
+                let low_mask = self.s.m.i32(0xffff);
+                for k in 0..count.div_ceil(2) {
+                    let mut x = None;
+                    for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                        let val = vals[ch as usize];
+                        let half = if is_int {
+                            self.s.m.bin(c, Bin::And, val, low_mask)
+                        } else {
+                            let fv = self.as_float(val);
+                            self.f16_bits(fv, false, "buffer_d16", false)
+                        };
+                        x = Some(match x {
+                            Some(hi) => {
+                                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                                self.s.m.bin(c, Bin::Or, half, hi)
+                            }
+                            None => half,
+                        });
+                    }
+                    self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                }
+            } else {
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
@@ -15371,10 +15442,10 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .and_then(|&id| id.map(|id| (id, ch))),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
