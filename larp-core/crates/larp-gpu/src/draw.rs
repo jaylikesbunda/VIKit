@@ -82,15 +82,39 @@ pub(crate) fn fast_stage_on() -> bool {
     fast_stage_mode() != FastStageMode::Off
 }
 
-static FAST_STAGE_HITS: AtomicU64 = AtomicU64::new(0);
-static FAST_STAGE_OWN_HITS: AtomicU64 = AtomicU64::new(0);
-static FAST_STAGE_SLOW: AtomicU64 = AtomicU64::new(0);
-static FAST_STAGE_BYTE_HITS: AtomicU64 = AtomicU64::new(0);
-static FAST_STAGE_BYTE_MISSES: AtomicU64 = AtomicU64::new(0);
-static FAST_STAGE_VB_SKIPS: AtomicU64 = AtomicU64::new(0);
-static FAST_STAGE_IB_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static FAST_STAGE_VERIFY_CHECKS: AtomicU64 = AtomicU64::new(0);
 static FAST_STAGE_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+const FS_HITS: usize = 0;
+const FS_OWN_HITS: usize = 1;
+const FS_SLOW: usize = 2;
+const FS_BYTE_HITS: usize = 3;
+const FS_BYTE_MISSES: usize = 4;
+const FS_VB_SKIPS: usize = 5;
+const FS_IB_SKIPS: usize = 6;
+
+/// Batched TLS counter for `LARP_FAST_STAGE` hot paths (flushes every 256
+/// calls per thread to avoid cross-core atomic cache-line bouncing).
+#[inline]
+fn note_fast_stage_stat(idx: usize) -> u32 {
+    thread_local! {
+        static LOCAL: std::cell::Cell<[u32; 7]> = const { std::cell::Cell::new([0; 7]) };
+    }
+    LOCAL.with(|c| {
+        let mut counts = c.get();
+        let next = counts[idx] + 1;
+        if next >= 256 {
+            counts[idx] = 0;
+            c.set(counts);
+            FAST_STAGE_STATS[idx].fetch_add(u64::from(next), Ordering::Relaxed);
+        } else {
+            counts[idx] = next;
+            c.set(counts);
+        }
+        next
+    })
+}
 
 /// Logs the 5-second `LARP_FAST_STAGE` summary when enabled.
 pub(crate) fn fast_stage_report(frames: f64) {
@@ -98,13 +122,13 @@ pub(crate) fn fast_stage_report(frames: f64) {
     if mode == FastStageMode::Off || frames <= 0.0 {
         return;
     }
-    let hits = FAST_STAGE_HITS.swap(0, Ordering::Relaxed);
-    let own_hits = FAST_STAGE_OWN_HITS.swap(0, Ordering::Relaxed);
-    let slow = FAST_STAGE_SLOW.swap(0, Ordering::Relaxed);
-    let bv_hits = FAST_STAGE_BYTE_HITS.swap(0, Ordering::Relaxed);
-    let bv_misses = FAST_STAGE_BYTE_MISSES.swap(0, Ordering::Relaxed);
-    let vb_skips = FAST_STAGE_VB_SKIPS.swap(0, Ordering::Relaxed);
-    let ib_skips = FAST_STAGE_IB_SKIPS.swap(0, Ordering::Relaxed);
+    let hits = FAST_STAGE_STATS[FS_HITS].swap(0, Ordering::Relaxed);
+    let own_hits = FAST_STAGE_STATS[FS_OWN_HITS].swap(0, Ordering::Relaxed);
+    let slow = FAST_STAGE_STATS[FS_SLOW].swap(0, Ordering::Relaxed);
+    let bv_hits = FAST_STAGE_STATS[FS_BYTE_HITS].swap(0, Ordering::Relaxed);
+    let bv_misses = FAST_STAGE_STATS[FS_BYTE_MISSES].swap(0, Ordering::Relaxed);
+    let vb_skips = FAST_STAGE_STATS[FS_VB_SKIPS].swap(0, Ordering::Relaxed);
+    let ib_skips = FAST_STAGE_STATS[FS_IB_SKIPS].swap(0, Ordering::Relaxed);
     let checks = FAST_STAGE_VERIFY_CHECKS.swap(0, Ordering::Relaxed);
     let mismatches = FAST_STAGE_VERIFY_MISMATCHES.swap(0, Ordering::Relaxed);
     let f = frames;
@@ -164,11 +188,34 @@ pub(crate) fn span_memo_on() -> bool {
     span_memo_mode() != SpanMemoMode::Off
 }
 
-static SPAN_MEMO_RANGE_HITS: AtomicU64 = AtomicU64::new(0);
-static SPAN_MEMO_SLOT_HITS: AtomicU64 = AtomicU64::new(0);
-static SPAN_MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
+static SPAN_MEMO_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SPAN_MEMO_VERIFY_CHECKS: AtomicU64 = AtomicU64::new(0);
 static SPAN_MEMO_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+const SM_RANGE_HITS: usize = 0;
+const SM_SLOT_HITS: usize = 1;
+const SM_MISSES: usize = 2;
+
+/// Batched TLS counter for `LARP_SPAN_MEMO` hot paths.
+#[inline]
+fn note_span_memo_stat(idx: usize) -> u32 {
+    thread_local! {
+        static LOCAL: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+    LOCAL.with(|c| {
+        let mut counts = c.get();
+        let next = counts[idx] + 1;
+        if next >= 256 {
+            counts[idx] = 0;
+            c.set(counts);
+            SPAN_MEMO_STATS[idx].fetch_add(u64::from(next), Ordering::Relaxed);
+        } else {
+            counts[idx] = next;
+            c.set(counts);
+        }
+        next
+    })
+}
 
 /// Logs the 5-second `LARP_SPAN_MEMO` summary when enabled.
 pub(crate) fn span_memo_report(frames: f64) {
@@ -176,9 +223,9 @@ pub(crate) fn span_memo_report(frames: f64) {
     if mode == SpanMemoMode::Off || frames <= 0.0 {
         return;
     }
-    let rhits = SPAN_MEMO_RANGE_HITS.swap(0, Ordering::Relaxed);
-    let shits = SPAN_MEMO_SLOT_HITS.swap(0, Ordering::Relaxed);
-    let misses = SPAN_MEMO_MISSES.swap(0, Ordering::Relaxed);
+    let rhits = SPAN_MEMO_STATS[SM_RANGE_HITS].swap(0, Ordering::Relaxed);
+    let shits = SPAN_MEMO_STATS[SM_SLOT_HITS].swap(0, Ordering::Relaxed);
+    let misses = SPAN_MEMO_STATS[SM_MISSES].swap(0, Ordering::Relaxed);
     let checks = SPAN_MEMO_VERIFY_CHECKS.swap(0, Ordering::Relaxed);
     let mismatches = SPAN_MEMO_VERIFY_MISMATCHES.swap(0, Ordering::Relaxed);
     let f = frames;
@@ -1499,7 +1546,7 @@ impl Memo {
                         self.range_bounds[0] = b;
                     }
                     let shadow = self.range_shadows[0].as_ref().unwrap().clone();
-                    let hit_n = SPAN_MEMO_RANGE_HITS.fetch_add(1, Ordering::Relaxed);
+                    let hit_n = note_span_memo_stat(SM_RANGE_HITS);
                     if span_mode == SpanMemoMode::Verify && (hit_n & 63) == 0 {
                         SPAN_MEMO_VERIFY_CHECKS.fetch_add(1, Ordering::Relaxed);
                         let fresh = crate::shadow::find(address, len);
@@ -1542,7 +1589,7 @@ impl Memo {
             && *l == len
         {
             if span_mode != SpanMemoMode::Off {
-                SPAN_MEMO_SLOT_HITS.fetch_add(1, Ordering::Relaxed);
+                note_span_memo_stat(SM_SLOT_HITS);
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -1571,7 +1618,7 @@ impl Memo {
             1,
         );
         if span_mode != SpanMemoMode::Off {
-            SPAN_MEMO_MISSES.fetch_add(1, Ordering::Relaxed);
+            note_span_memo_stat(SM_MISSES);
             let (found, from, until, entry_end) = crate::shadow::find_with_span(address, len)?;
             if until > from.saturating_add(1) {
                 let limit = if self.range_count < MEMO_RANGES {
@@ -3981,7 +4028,7 @@ impl State {
             if changed {
                 self.input_vertex = None;
             } else {
-                FAST_STAGE_VB_SKIPS.fetch_add(1, Ordering::Relaxed);
+                note_fast_stage_stat(FS_VB_SKIPS);
             }
             return;
         }
@@ -4009,7 +4056,7 @@ impl State {
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let next = view.copied().unwrap_or_default();
         if fast_stage_on() && self.index == next {
-            FAST_STAGE_IB_SKIPS.fetch_add(1, Ordering::Relaxed);
+            note_fast_stage_stat(FS_IB_SKIPS);
             return;
         }
         self.input_index = None;
@@ -6999,8 +7046,8 @@ impl State {
             self.own_cache_list = list_id;
             self.own_table_cache.clear();
         }
-        let single_table_stage = plan.tables.len() == 1;
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut own_cache_pending: [(usize, (usize, u64, usize)); 8] = [(0, (0, 0, 0)); 8];
+        let mut own_cache_pending_len = 0usize;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -7085,7 +7132,6 @@ impl State {
                     && built.live == live_serial
                     && built.heap == heap_key
                     && built.writes == writes
-                    && built.counts == now
                     && built.shifts_gen == cur_shifts_gen
                     && table_plan.half_dwords.is_empty()
                     && reach as usize <= built.words.len()
@@ -7096,65 +7142,92 @@ impl State {
                                 .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
                             && picks.iter().all(|&k| !built.owes(k))))
                 {
-                    let needs_byte_views = !built.bytes.is_empty()
-                        && (table_plan.every_slot || !table_plan.slot_bits.is_empty())
-                        && built.bytes.iter().any(|&k| {
-                            let in_slot = table_plan.every_slot
-                                || table_plan
-                                    .slot_bits
-                                    .get(k as usize / 64)
-                                    .is_some_and(|w| w & (1u64 << (k % 64)) != 0);
-                            in_slot && reads.has(k)
-                        });
-                    let b_chunk = built.chunk;
-                    let b_offset = built.offset;
-                    let b_len = built.words.len();
-                    let b_owed = built.owed;
-                    let cached_own = if cfg!(not(feature = "diagnostics"))
-                        && needs_byte_views
-                        && single_table_stage
-                        && picks.is_empty()
+                    let mut advance_tex_writes: Option<u64> = None;
+                    let counts_ok = if built.counts == now {
+                        true
+                    } else if built.counts.moved == now.moved
+                        && built.counts.buffers == now.buffers
+                        && built.counts.objects == now.objects
                     {
-                        self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr)).copied()
-                    } else {
-                        None
-                    };
-                    if !needs_byte_views || cached_own.is_some() {
-                        let hit_n = FAST_STAGE_HITS.fetch_add(1, Ordering::Relaxed);
-                        let sample_verify = fast_mode == FastStageMode::Verify && !needs_byte_views && (hit_n & 63) == 0;
-                        if sample_verify {
-                            verify_expected = Some((b_chunk, b_offset, b_len));
+                        if built.tex_bloom == 0 {
+                            advance_tex_writes = Some(list.texture_writes());
+                            true
                         } else {
-                            if let Some(built) = self.built_mut_opt(compute, at) {
-                                crate::tablefill::add(crate::tablefill::N::Found, 1);
-                                if b_owed == 0 {
-                                    built.found.clear();
-                                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
-                                }
-                            }
-                            if let Some((own_chunk, own_offset, own_len)) = cached_own {
-                                FAST_STAGE_OWN_HITS.fetch_add(1, Ordering::Relaxed);
-                                starts.push(Placed {
-                                    slot,
-                                    source: Source::Table(at),
-                                    len: own_len,
-                                    chunk: own_chunk,
-                                    offset: own_offset,
-                                });
+                            let (now_tw, tw_bloom) = list.tex_written_bloom_since(built.tex_writes);
+                            if (tw_bloom & built.tex_bloom) == 0 {
+                                advance_tex_writes = Some(now_tw);
+                                true
                             } else {
-                                starts.push(Placed {
-                                    slot,
-                                    source: Source::Table(at),
-                                    len: b_len,
-                                    chunk: b_chunk,
-                                    offset: b_offset,
-                                });
+                                false
                             }
-                            continue;
+                        }
+                    } else {
+                        false
+                    };
+                    if counts_ok {
+                        let needs_byte_views = !built.bytes.is_empty()
+                            && (table_plan.every_slot || !table_plan.slot_bits.is_empty())
+                            && built.bytes.iter().any(|&k| {
+                                let in_slot = table_plan.every_slot
+                                    || table_plan
+                                        .slot_bits
+                                        .get(k as usize / 64)
+                                        .is_some_and(|w| w & (1u64 << (k % 64)) != 0);
+                                in_slot && reads.has(k)
+                            });
+                        let b_chunk = built.chunk;
+                        let b_offset = built.offset;
+                        let b_len = built.words.len();
+                        let b_owed = built.owed;
+                        let cached_own = if cfg!(not(feature = "diagnostics"))
+                            && needs_byte_views
+                            && picks.is_empty()
+                        {
+                            self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr)).copied()
+                        } else {
+                            None
+                        };
+                        if !needs_byte_views || cached_own.is_some() {
+                            let hit_n = note_fast_stage_stat(FS_HITS);
+                            let sample_verify = fast_mode == FastStageMode::Verify && !needs_byte_views && (hit_n & 63) == 0;
+                            if sample_verify {
+                                verify_expected = Some((b_chunk, b_offset, b_len));
+                            } else {
+                                if let Some(built) = self.built_mut_opt(compute, at) {
+                                    if let Some(now_tw) = advance_tex_writes {
+                                        built.counts = now;
+                                        built.tex_writes = now_tw;
+                                    }
+                                    crate::tablefill::add(crate::tablefill::N::Found, 1);
+                                    if b_owed == 0 {
+                                        built.found.clear();
+                                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                                    }
+                                }
+                                if let Some((own_chunk, own_offset, own_len)) = cached_own {
+                                    note_fast_stage_stat(FS_OWN_HITS);
+                                    starts.push(Placed {
+                                        slot,
+                                        source: Source::Table(at),
+                                        len: own_len,
+                                        chunk: own_chunk,
+                                        offset: own_offset,
+                                    });
+                                } else {
+                                    starts.push(Placed {
+                                        slot,
+                                        source: Source::Table(at),
+                                        len: b_len,
+                                        chunk: b_chunk,
+                                        offset: b_offset,
+                                    });
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
-                FAST_STAGE_SLOW.fetch_add(1, Ordering::Relaxed);
+                note_fast_stage_stat(FS_SLOW);
             }
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
@@ -7245,15 +7318,16 @@ impl State {
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if fast_enabled
                     && cfg!(not(feature = "diagnostics"))
-                    && single_table_stage
                     && twins.is_empty()
                     && !viewed.is_empty()
                     && !needs_unpacked
                     && picks.is_empty()
                     && reach as usize <= len
+                    && own_cache_pending_len < own_cache_pending.len()
                 {
                     let b = self.built_ref(compute, at);
-                    last_own_cache_key = Some((b.chunk, b.offset, table_plan_ptr));
+                    own_cache_pending[own_cache_pending_len] = (starts.len() - 1, (b.chunk, b.offset, table_plan_ptr));
+                    own_cache_pending_len += 1;
                 }
             }
             twins.clear();
@@ -7296,12 +7370,11 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            if fast_enabled
-                && cfg!(not(feature = "diagnostics"))
-                && starts.len() == 1
-                && let Some(key) = last_own_cache_key
-            {
-                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
+            if fast_enabled && cfg!(not(feature = "diagnostics")) && own_cache_pending_len > 0 {
+                for &(idx, key) in &own_cache_pending[..own_cache_pending_len] {
+                    let p = &starts[idx];
+                    self.own_table_cache.insert(key, (p.chunk, p.offset, p.len));
+                }
             }
         }
         // One chunk: that of the stage's own lists, written just now, else
@@ -8752,7 +8825,7 @@ impl State {
             };
             let key = (heap_key, crate::descriptor::read_record::<3>(handle), kind_tag);
             if let Some(&cached) = self.byte_views.get(&key) {
-                let hit_n = FAST_STAGE_BYTE_HITS.fetch_add(1, Ordering::Relaxed);
+                let hit_n = note_fast_stage_stat(FS_BYTE_HITS);
                 if mode == FastStageMode::Verify && (hit_n & 63) == 0 {
                     FAST_STAGE_VERIFY_CHECKS.fetch_add(1, Ordering::Relaxed);
                     if crate::descriptor::view(handle).is_none() {
@@ -8762,7 +8835,7 @@ impl State {
                 }
                 return Some(cached);
             }
-            FAST_STAGE_BYTE_MISSES.fetch_add(1, Ordering::Relaxed);
+            note_fast_stage_stat(FS_BYTE_MISSES);
             Some(key)
         } else {
             None
