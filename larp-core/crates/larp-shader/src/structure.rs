@@ -143,6 +143,40 @@ pub struct Meets {
 }
 
 impl Bools {
+    #[cfg(test)]
+    pub(crate) fn test_atom(&mut self, atom: Atom) -> Bool {
+        self.atom(atom, 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_not(&mut self, a: Bool) -> Bool {
+        self.not(a)
+    }
+
+    pub fn is_not(&self, a: Bool, b: Bool) -> bool {
+        let mut pending = vec![(a, b)];
+        let mut seen = Set::default();
+        while let Some((a, b)) = pending.pop() {
+            if !seen.insert((a, b)) {
+                continue;
+            }
+            if a == Bool::FALSE || a == Bool::TRUE || b == Bool::FALSE || b == Bool::TRUE {
+                if !((a == Bool::FALSE && b == Bool::TRUE) || (a == Bool::TRUE && b == Bool::FALSE)) {
+                    return false;
+                }
+                continue;
+            }
+            let (va, la, ha) = self.nodes[a.0 as usize];
+            let (vb, lb, hb) = self.nodes[b.0 as usize];
+            if va != vb {
+                return false;
+            }
+            pending.push((la, lb));
+            pending.push((ha, hb));
+        }
+        true
+    }
+
     fn new() -> Self {
         Bools {
             nodes: vec![
@@ -503,6 +537,23 @@ impl Bools {
         }
         b
     }
+}
+
+#[test]
+fn boolean_complements_are_recognized_without_changing_nodes() {
+    let mut bools = Bools::new();
+    let a = bools.atom(Atom::Lane(Value(1)), 0);
+    let b = bools.atom(Atom::Lane(Value(2)), 0);
+    let compound = bools.and(a, b);
+    let not_a = bools.not(a);
+    let not_compound = bools.not(compound);
+    let count = bools.nodes.len();
+    assert!(bools.is_not(Bool::TRUE, Bool::FALSE));
+    assert!(bools.is_not(a, not_a));
+    assert!(bools.is_not(compound, not_compound));
+    assert!(!bools.is_not(a, b));
+    assert!(!bools.is_not(a, Bool::FALSE));
+    assert_eq!(bools.nodes.len(), count);
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at

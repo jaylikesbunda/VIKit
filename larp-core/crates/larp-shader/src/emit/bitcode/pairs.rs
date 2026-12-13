@@ -32,6 +32,32 @@ use super::{Attr, Bin, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_ope
 
 type Why = &'static str;
 
+thread_local! {
+    static SELECTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAILURE_HEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::emit) fn with_selective<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { SELECTIVE.set(self.0); }
+    }
+    let _restore = Restore(SELECTIVE.replace(true));
+    FAILURE_HEAD.set(None);
+    f()
+}
+
+pub(in crate::emit) fn take_failure_head() -> Option<usize> {
+    FAILURE_HEAD.take()
+}
+
+fn at_head(why: Why, head: usize) -> Why {
+    if SELECTIVE.get() {
+        FAILURE_HEAD.set(Some(head));
+    }
+    why
+}
+
 // `dx.op` codes.
 const BARRIER: i64 = 80;
 const THREAD_ID: i64 = 93;
@@ -177,6 +203,9 @@ impl Module {
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>, threads: [u32; 3], allow_lds: bool) -> Result<(), Why> {
+        let report = SELECTIVE.get() && matches!(super::super::selective_lane_pairs(), super::super::OptMode::Report | super::super::OptMode::Verify);
+        let count_selects = |m: &Module| m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..))).count();
+        let before_selects = if report { count_selects(self) } else { 0 };
         let own = counter.map(|c| c.0);
         if threads.contains(&0) || (0..self.globals.len()).any(|g| {
             self.globals[g].init.is_none()
@@ -187,6 +216,12 @@ impl Module {
         }
         let (rpo, preds, _) = self.analyze();
         let n = self.blocks.len();
+        let mut order = vec![usize::MAX; n];
+        if SELECTIVE.get() {
+            for (i, &b) in rpo.iter().enumerate() {
+                order[b] = i;
+            }
+        }
         let count = self.insts.len();
         // post-dominators: the reversed graph from an exit node behind every return
         let mut back: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
@@ -260,7 +295,7 @@ impl Module {
                 }
                 let j = ipdom[h];
                 if j >= n {
-                    return Err(LEAVES);
+                    return Err(at_head(LEAVES, h));
                 }
                 let mut region = Vec::new();
                 let mut stack = vec![t, f];
@@ -269,21 +304,26 @@ impl Module {
                         continue;
                     }
                     if x == h {
-                        return Err(LOOPS);
+                        return Err(at_head(LOOPS, h));
                     }
                     if head[x].is_some() {
-                        return Err(ENTERED);
+                        return Err(at_head(ENTERED, h));
                     }
                     head[x] = Some(h);
                     region.push(x);
                     stack.extend(successors(self.blocks[x].term).iter().copied());
                 }
                 let inside = |p: usize| p == h || head[p] == Some(h);
+                if SELECTIVE.get() && region.iter().any(|&x| {
+                    successors(self.blocks[x].term).iter().any(|&y| head[y] == Some(h) && order[y] <= order[x])
+                }) {
+                    return Err(at_head(LOOPS, h));
+                }
                 if region.iter().any(|&x| !preds[x].iter().all(|&p| inside(p))) {
-                    return Err(ENTERED);
+                    return Err(at_head(ENTERED, h));
                 }
                 if !preds[j].iter().all(|&p| inside(p)) {
-                    return Err(JOINED);
+                    return Err(at_head(JOINED, h));
                 }
                 join.insert(h, j);
             }
@@ -318,7 +358,7 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER if head[b].is_some() => return Err(IN_REGION),
+                    BARRIER if head[b].is_some() => return Err(at_head(IN_REGION, head[b].unwrap())),
                     BARRIER if !allow_lds => return Err(MEMORY),
                     THREAD_ID_IN_GROUP => {
                         let Op::Call(_, args) = &inst.op else { unreachable!() };
@@ -332,7 +372,7 @@ impl Module {
                     | WAVE_PREFIX_OP
                         if head[b].is_some() =>
                     {
-                        return Err(IN_REGION);
+                        return Err(at_head(IN_REGION, head[b].unwrap()));
                     }
                     WAVE_BALLOT => {
                         ballots.insert(i);
@@ -364,8 +404,8 @@ impl Module {
                 }
             }
         }
-        if region_access.values().any(|&(read, write)| read && write) {
-            return Err(MEMORY);
+        if let Some(head) = region_access.iter().filter(|(_, (read, write))| *read && *write).map(|(&head, _)| head).min() {
+            return Err(at_head(MEMORY, head));
         }
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -476,7 +516,12 @@ impl Module {
             map_operands(&mut op, |v| *v = p.at(*v, lane));
             p.m.insts[i as usize].op = op;
         }
-        self.well_formed()
+        let result = self.well_formed();
+        if report {
+            let after_selects = count_selects(self);
+            eprintln!("selective lane pairs: selects {before_selects} -> {after_selects}, SSA {}", if result.is_ok() { "valid" } else { "invalid" });
+        }
+        result
     }
 
     /// The declaration of `dx.op.<name>` returning `ret` for `params` after the code.
@@ -524,7 +569,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(in crate::emit) fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {
@@ -963,5 +1008,74 @@ mod tests {
         m.terminate(entry, Term::Ret);
         assert!(m.pair_lanes(None, [8, 8, 1], true).is_ok());
         assert!(!m.blocks.iter().flat_map(|b| &b.body).any(|&i| m.dx_code(i) == Some(BARRIER)));
+    }
+
+    #[test]
+    fn selective_rewrite_identifies_inner_loop_head() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let entry = m.new_block();
+        let header = m.new_block();
+        let body = m.new_block();
+        let end = m.new_block();
+        let f = m.dx_func("waveGetLaneIndex", Attr::ReadOnly, i32t, &[]);
+        let code = m.i32(WAVE_LANE_INDEX as u32);
+        let lane = m.call(entry, V::Func(f), vec![code]);
+        let zero = m.i32(0);
+        let condition = m.cmp(entry, pred::NE, lane, zero);
+        m.terminate(entry, Term::CondBr(condition, header, end));
+        m.terminate(header, Term::CondBr(condition, body, end));
+        m.terminate(body, Term::Br(header));
+        m.terminate(end, Term::Ret);
+        assert_eq!(with_selective(|| m.pair_lanes(None, [64, 1, 1], false)), Err(LOOPS));
+        assert_eq!(take_failure_head(), Some(entry));
+    }
+
+    #[test]
+    fn selective_rewrite_keeps_two_safe_regions_after_widening_one() {
+        fn module(widened: bool) -> crate::emit::shader::Shader {
+            let mut shader = crate::emit::shader::Shader::new(false);
+            shader.threads = Some([64, 1, 1]);
+            shader.wave_size = Some(64);
+            let entry = shader.entry;
+            let m = &mut shader.m;
+            let i32t = m.int(32);
+            let i1t = m.int(1);
+            let wave_block = m.new_block();
+            let first = m.new_block();
+            let pure_one = m.new_block();
+            let second = m.new_block();
+            let pure_two = m.new_block();
+            let end = m.new_block();
+            let wave = m.dx_func("waveGetLaneIndex", Attr::ReadOnly, i32t, &[]);
+            let code = m.i32(WAVE_LANE_INDEX as u32);
+            let lane = m.call(entry, V::Func(wave), vec![code]);
+            let zero = m.i32(0);
+            let per_lane = m.cmp(entry, pred::NE, lane, zero);
+            let any = m.dx_func("waveAnyTrue", Attr::ReadNone, i1t, &[i1t]);
+            let any_code = m.i32(WAVE_ANY as u32);
+            let condition = if widened { m.call(entry, V::Func(any), vec![any_code, per_lane]) } else { per_lane };
+            m.terminate(entry, Term::CondBr(condition, wave_block, first));
+            m.call(wave_block, V::Func(any), vec![any_code, per_lane]);
+            m.terminate(wave_block, Term::Br(first));
+            m.terminate(first, Term::CondBr(per_lane, pure_one, second));
+            m.bin(pure_one, Bin::Add, lane, zero);
+            m.terminate(pure_one, Term::Br(second));
+            m.terminate(second, Term::CondBr(per_lane, pure_two, end));
+            m.bin(pure_two, Bin::Add, lane, zero);
+            m.terminate(pure_two, Term::Br(end));
+            m.terminate(end, Term::Ret);
+            shader
+        }
+        let mut initial = module(false);
+        assert_eq!(with_selective(|| initial.pair_lanes(9)), Err(IN_REGION));
+        assert_eq!(take_failure_head(), Some(0));
+        let mut widened = module(true);
+        assert!(with_selective(|| widened.pair_lanes(9)).is_ok());
+        assert!(widened.m.blocks.len() >= 11);
+        assert!(widened.m.well_formed().is_ok());
+        let dxil = widened.finish();
+        let container = crate::Container::parse(&dxil).unwrap();
+        assert_eq!(&container.part(crate::FourCC::DXIL).unwrap().data[8..12], b"DXIL");
     }
 }

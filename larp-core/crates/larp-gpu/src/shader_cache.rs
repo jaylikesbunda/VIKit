@@ -164,6 +164,9 @@ fn translation(
     interp_report_start();
     vignette_report_start();
     f16_report_start();
+    if larp_shader::emit::direct_table_slots_suppressed() {
+        return translate(container);
+    }
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -628,4 +631,53 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         table_cbvs,
         slot_views,
     })
+}
+
+#[test]
+fn direct_words_and_graphics_cbvs_round_trip() {
+    for stage in [HwStage::Ps, HwStage::Vs, HwStage::Ms] {
+        let shader = HostShader {
+            stage,
+            dxil: vec![1, 2, 3],
+            user_data: vec![UserData {
+                index: 5,
+                slot: 2,
+                root: RootType::Other(larp_shader::emit::USER_TABLE_WORD),
+                dword: 24,
+            }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![0x80],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: vec![(2, 24)],
+            half_accesses: 1,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            table_cbvs: vec![(0x80, 2, 3)],
+            slot_views: vec![(2, 3)],
+        };
+        let restored = decode(&encode(&shader)).expect("round trip");
+        assert_eq!(restored.stage, stage);
+        assert_eq!(restored.user_data, shader.user_data);
+        assert_eq!(restored.table_cbvs, shader.table_cbvs);
+        assert_eq!(restored.slot_views, shader.slot_views);
+        assert_eq!(restored.half_views, shader.half_views);
+    }
+}
+
+#[test]
+fn replacement_interface_translation_bypasses_cache() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let result = larp_shader::emit::without_direct_table_slots(|| {
+        translation(&[], "replacement-interface-test", |_| {
+            assert!(larp_shader::emit::direct_table_slots_suppressed());
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err("deliberate test error".to_owned())
+        })
+    });
+    assert!(result.is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!larp_shader::emit::direct_table_slots_suppressed());
 }

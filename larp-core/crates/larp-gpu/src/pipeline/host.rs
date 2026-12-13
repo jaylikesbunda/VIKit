@@ -396,6 +396,7 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    pub(crate) direct_table_words: Vec<(u32, u8, u32)>,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -444,10 +445,18 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
+    pub(crate) fn has_table_views(&self) -> bool {
+        self.lists || !self.direct_table_words.is_empty()
+    }
+
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_TABLE_WORD, USER_VIEW_BIAS, sites};
         let host = &t.host;
+        let direct_table_words: Vec<_> = host.user_data.iter()
+            .filter(|u| u.root == RootType::Other(USER_TABLE_WORD))
+            .map(|u| (u.index, u.slot, u.dword / 8))
+            .collect();
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
             biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
@@ -466,6 +475,7 @@ impl Plan {
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
+            .chain(direct_table_words.iter().map(|&(_, slot, _)| slot))
             .chain(table_used.iter().map(|u| u.slot))
             .collect();
         slots.sort_unstable();
@@ -481,6 +491,22 @@ impl Plan {
                         named.resize(k + 1, None);
                     }
                     named[k].get_or_insert(u.kind);
+                }
+                for &(_, direct_slot, entry) in &direct_table_words {
+                    if direct_slot != slot {
+                        continue;
+                    }
+                    if let Some(kind) = used.iter()
+                        .filter(|u| u.table_offset_dwords / 8 <= entry)
+                        .max_by_key(|u| u.table_offset_dwords)
+                        .map(|u| u.kind)
+                    {
+                        let k = entry as usize;
+                        if named.len() <= k {
+                            named.resize(k + 1, None);
+                        }
+                        named[k].get_or_insert(kind);
+                    }
                 }
                 let mut named_bits = vec![0u64; named.len().div_ceil(64)];
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
@@ -522,6 +548,7 @@ impl Plan {
             .collect();
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
+            direct_table_words,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -535,6 +562,48 @@ impl Plan {
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
     }
+}
+
+#[test]
+fn direct_table_plan_marks_exact_entry_and_unknown_reach() {
+    use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+    use larp_shader::emit::{HostShader, USER_TABLE_WORD, UserData};
+    let host = HostShader {
+        stage: HwStage::Ps,
+        dxil: Vec::new(),
+        user_data: vec![UserData { index: 4, slot: 2, root: RootType::Other(USER_TABLE_WORD), dword: 24 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: vec![(2, 24)],
+        half_accesses: 1,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
+        slot_views: vec![(2, 3)],
+    };
+    let translated = Translated {
+        host,
+        used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 8, user_data: 0, slot: 2 }],
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced: false,
+        code: crate::memman::Spillable::empty(),
+    };
+    let plan = Plan::of(&translated);
+    assert!(!plan.lists);
+    assert!(plan.has_table_views());
+    assert_eq!(plan.direct_table_words, vec![(4, 2, 3)]);
+    let table = plan.tables.iter().find(|t| t.slot == 2).expect("table plan");
+    assert_eq!(table.named[3], Some(ResourceType::Srv));
+    assert_ne!(table.named_bits[0] & (1 << 3), 0);
+    assert_ne!(table.slot_bits[0] & (1 << 3), 0);
+    assert_eq!(table.halves, vec![3]);
 }
 
 impl Stage {
@@ -1022,6 +1091,14 @@ impl HostPipeline {
             stage.console_cbvs = console_cbvs.into_boxed_slice();
             stage.bound_table_cbvs = bound_table_cbvs.into_boxed_slice();
             bound.push(stage);
+        }
+        let root_dwords: u32 = stages.iter()
+            .filter_map(|&(shader, _, quad)| translation(shader, quad))
+            .map(|translated| larp_shader::emit::root_signature_dwords(&translated.host))
+            .sum();
+        if root_dwords > 64 {
+            tracing::warn!(root_dwords, ?shaders, "host root signature exceeds the DWORD limit");
+            return None;
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,

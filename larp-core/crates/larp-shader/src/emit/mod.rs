@@ -134,9 +134,9 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DIRECT_TABLE_ENTRY_LIMIT, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLE_INDEX_MASK, SLOT_TABLE_SHIFT_POS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, fed_uav_bytes, heap_uav_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_TABLE_WORD, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_SHIFT_BITS, VIEW_PACKED_STRIDE_BITS, VIEW_SHIFT_POS, fed_uav_bytes, heap_uav_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -152,6 +152,388 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
 fn opt_in(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptMode {
+    Off,
+    On,
+    Report,
+    Verify,
+}
+
+fn parse_opt_mode(value: Option<&str>) -> OptMode {
+    match value.map(str::trim) {
+        Some("1" | "on") => OptMode::On,
+        Some("report") => OptMode::Report,
+        Some("verify") => OptMode::Verify,
+        _ => OptMode::Off,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuardRegions {
+    mode: OptMode,
+    threshold: Option<usize>,
+}
+
+fn parse_guard_regions(value: Option<&str>) -> GuardRegions {
+    let mode = parse_opt_mode(value);
+    let threshold = value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| (2..=64).contains(n));
+    GuardRegions { mode: if threshold.is_some() { OptMode::On } else { mode }, threshold }
+}
+
+fn parse_lane_pairs_lds_max_group(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1" | "on" | "report" | "verify") => 1024,
+        Some(value) => value.parse::<u32>().ok().filter(|n| (256..=1024).contains(n) && n % 64 == 0).unwrap_or(256),
+        None => 256,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRACK2: std::cell::Cell<Option<(GuardRegions, OptMode, u32)>> = const { std::cell::Cell::new(None) };
+    static TEST_SELECTIVE_WIDE: std::cell::RefCell<Option<std::collections::HashSet<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_test_track2<T>(guard: GuardRegions, selective: OptMode, group: u32, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(GuardRegions, OptMode, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_TRACK2.set(self.0); }
+    }
+    let _restore = Restore(TEST_TRACK2.replace(Some((guard, selective, group))));
+    f()
+}
+
+fn guard_regions() -> GuardRegions {
+    #[cfg(test)]
+    if let Some((guard, _, _)) = TEST_TRACK2.get() { return guard; }
+    static CONFIG: std::sync::OnceLock<GuardRegions> = std::sync::OnceLock::new();
+    *CONFIG.get_or_init(|| parse_guard_regions(std::env::var("LARP_CFG_GUARD_REGIONS").ok().as_deref()))
+}
+
+fn selective_lane_pairs() -> OptMode {
+    #[cfg(test)]
+    if let Some((_, selective, _)) = TEST_TRACK2.get() { return selective; }
+    static MODE: std::sync::OnceLock<OptMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_opt_mode(std::env::var("LARP_LANE_PAIRS_SELECTIVE").ok().as_deref()))
+}
+
+fn lane_pairs_lds_max_group() -> u32 {
+    #[cfg(test)]
+    if let Some((_, _, group)) = TEST_TRACK2.get() { return group; }
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| parse_lane_pairs_lds_max_group(std::env::var("LARP_LANE_PAIRS_LDS_MAX_GROUP").ok().as_deref()))
+}
+
+fn lane_pairs_lds_max_mode() -> OptMode {
+    static MODE: std::sync::OnceLock<OptMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_opt_mode(std::env::var("LARP_LANE_PAIRS_LDS_MAX_GROUP").ok().as_deref()))
+}
+
+fn lane_pairs_lds_group_allowed(enabled: bool, opt_out: bool, group: Option<u32>, max: u32) -> bool {
+    enabled && !opt_out && group.is_some_and(|g| g != 0 && g <= max && g % 64 == 0)
+}
+
+fn note_lane_pairs_lds_group(group: u32) {
+    let mode = lane_pairs_lds_max_mode();
+    if matches!(mode, OptMode::Report | OptMode::Verify) {
+        if mode == OptMode::Verify {
+            assert!(lane_pairs_lds_group_allowed(true, false, Some(group), lane_pairs_lds_max_group()));
+        }
+        eprintln!("lane pairs LDS: group {group}, maximum {}", lane_pairs_lds_max_group());
+    }
+}
+
+#[test]
+fn track2_switch_modes_are_opt_in_and_registered() {
+    assert_eq!(parse_guard_regions(None).mode, OptMode::Off);
+    assert_eq!(parse_opt_mode(None), OptMode::Off);
+    assert_eq!(parse_lane_pairs_lds_max_group(None), 256);
+    for value in ["1", "on", "report", "verify"] {
+        assert_ne!(parse_guard_regions(Some(value)).mode, OptMode::Off);
+        assert_ne!(parse_opt_mode(Some(value)), OptMode::Off);
+        assert_eq!(parse_lane_pairs_lds_max_group(Some(value)), 1024);
+    }
+    assert_eq!(parse_guard_regions(Some("4")).threshold, Some(4));
+    assert_eq!(parse_guard_regions(Some("65")).mode, OptMode::Off);
+    assert_eq!(parse_lane_pairs_lds_max_group(Some("512")), 512);
+    assert_eq!(parse_lane_pairs_lds_max_group(Some("1024")), 1024);
+    assert_eq!(parse_lane_pairs_lds_max_group(Some("513")), 256);
+    assert!(!lane_pairs_lds_group_allowed(false, false, Some(1024), 1024));
+    assert!(!lane_pairs_lds_group_allowed(true, true, Some(1024), 1024));
+    assert!(!lane_pairs_lds_group_allowed(true, false, Some(512), 256));
+    assert!(lane_pairs_lds_group_allowed(true, false, Some(1024), 1024));
+    for name in ["LARP_CFG_GUARD_REGIONS", "LARP_LANE_PAIRS_SELECTIVE", "LARP_LANE_PAIRS_LDS_MAX_GROUP"] {
+        assert!(crate::SWITCHES.contains(&name));
+    }
+    with_test_track2(parse_guard_regions(Some("4")), OptMode::Verify, 512, || {
+        assert_eq!(guard_regions().threshold, Some(4));
+        assert_eq!(selective_lane_pairs(), OptMode::Verify);
+        assert_eq!(lane_pairs_lds_max_group(), 512);
+    });
+}
+
+#[test]
+fn selective_lane_pairs_widens_cross_lane_branch_only() {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let words: [u32; 18] = [
+        0x7e70_0300, 0x7d84_0080, 0xbe82_246a, 0xbf88_0002, 0xd760_003b, 0x0001_0b38, 0xbefe_0402,
+        0x7d84_0080, 0xbe82_246a, 0xbf88_0001, 0x7e16_0280, 0xbefe_0402,
+        0x7d84_0080, 0xbe82_246a, 0xbf88_0001, 0x7e16_0280, 0xbefe_0402,
+        0xbf81_0000,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = crate::ir::build(&code, true, 57).expect("synthetic program");
+    let st = structure::structure(&p).expect("structured program");
+    let branches: Vec<_> = st.wave_any.iter().enumerate().filter_map(|(b, any)| any.map(|_| b)).collect();
+    assert_eq!(branches.len(), 3);
+    let native = NativeProgram {
+        stage: HwStage::Cs, wave64: true, vgprs: 57, layout: Vec::new(), used: Vec::new(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }), code,
+    };
+    let mut fixture = shader::Shader::new(false);
+    fixture.threads = Some([64, 1, 1]);
+    fixture.wave_size = Some(64);
+    fixture.m.terminate(fixture.entry, bitcode::Term::Ret);
+    let bytes = fixture.finish();
+    let container = Container::parse(&bytes).expect("synthetic container");
+    with_test_track2(parse_guard_regions(None), OptMode::Verify, 256, || {
+        TEST_SELECTIVE_WIDE.take();
+        let (translated, wave) = lane_pairs(&container, &native, &p).expect("selective lane-pair translation");
+        assert_eq!(wave, Some(32));
+        let selected = TEST_SELECTIVE_WIDE.take().expect("selective translation without fallback");
+        assert_eq!(selected, [branches[0]].into_iter().collect());
+        assert!(Container::parse(&translated.dxil).unwrap().part(FourCC::DXIL).is_some());
+    });
+}
+
+#[test]
+fn selective_lane_pairs_widens_only_branch_containing_inner_loop() {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    let words: [u32; 21] = [
+        0x7e70_0300, 0xd760_003b, 0x0001_0b38,
+        0x7d84_0080, 0xbe82_246a, 0xbf88_0001, 0x7e16_0280, 0xbefe_0402,
+        0x7d84_0080, 0xbe82_246a, 0xbf88_0003, 0xbe84_0381, 0x8084_8104, 0xbf85_fffe, 0xbefe_0402,
+        0x7d84_0080, 0xbe82_246a, 0xbf88_0001, 0x7e16_0280, 0xbefe_0402, 0xbf81_0000,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = crate::ir::build(&code, true, 57).expect("synthetic program");
+    let st = structure::structure(&p).expect("structured program");
+    let branches: Vec<_> = p.blocks.iter().enumerate()
+        .filter_map(|(b, block)| block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz").then_some(b))
+        .collect();
+    assert_eq!(branches.len(), 3);
+    assert!(branches.iter().all(|&b| st.wave_any[b].is_some()));
+    let native = NativeProgram {
+        stage: HwStage::Cs, wave64: true, vgprs: 57, layout: Vec::new(), used: Vec::new(),
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }), code,
+    };
+    let mut fixture = shader::Shader::new(false);
+    fixture.threads = Some([64, 1, 1]);
+    fixture.wave_size = Some(64);
+    fixture.m.terminate(fixture.entry, bitcode::Term::Ret);
+    let bytes = fixture.finish();
+    let container = Container::parse(&bytes).expect("synthetic container");
+    with_test_track2(parse_guard_regions(None), OptMode::Verify, 256, || {
+        TEST_SELECTIVE_WIDE.take();
+        let (translated, wave) = lane_pairs(&container, &native, &p).expect("selective loop translation");
+        assert_eq!(wave, Some(32));
+        let selected = TEST_SELECTIVE_WIDE.take().expect("selective translation without fallback");
+        assert_eq!(selected, [branches[1]].into_iter().collect());
+        assert!(Container::parse(&translated.dxil).unwrap().part(FourCC::DXIL).is_some());
+    });
+}
+
+fn packed_heap_shifts_mode() -> OptMode {
+    static MODE: std::sync::OnceLock<OptMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_opt_mode(std::env::var("LARP_PACKED_HEAP_SHIFTS").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PACKED_HEAP_SHIFTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_test_packed_heap_shifts<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PACKED_HEAP_SHIFTS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PACKED_HEAP_SHIFTS.replace(Some(enabled)));
+    f()
+}
+
+pub fn packed_heap_shifts() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_PACKED_HEAP_SHIFTS.get() {
+        return enabled;
+    }
+    packed_heap_shifts_mode() != OptMode::Off
+}
+
+pub fn packed_heap_shifts_report() -> bool {
+    matches!(packed_heap_shifts_mode(), OptMode::Report | OptMode::Verify)
+}
+
+pub fn packed_heap_shifts_verify() -> bool {
+    packed_heap_shifts_mode() == OptMode::Verify
+}
+
+fn const_shift_fold_mode() -> OptMode {
+    static MODE: std::sync::OnceLock<OptMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_opt_mode(std::env::var("LARP_CONST_SHIFT_FOLD").ok().as_deref()))
+}
+
+pub fn const_shift_fold() -> bool {
+    const_shift_fold_mode() != OptMode::Off
+}
+
+fn const_shift_fold_report() -> bool {
+    matches!(const_shift_fold_mode(), OptMode::Report | OptMode::Verify)
+}
+
+fn parse_gfx_table_cbvs(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1" | "on" | "report" | "verify") => 6,
+        Some(v) => v.parse::<u32>().ok().filter(|&n| (2..=16).contains(&n)).unwrap_or(0),
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GFX_CBVS: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_test_gfx_cbvs<T>(table: u32, view: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u32, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GFX_CBVS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_GFX_CBVS.replace(Some((table, view))));
+    f()
+}
+
+pub fn gfx_table_cbvs() -> u32 {
+    #[cfg(test)]
+    if let Some((table, _)) = TEST_GFX_CBVS.get() {
+        return table;
+    }
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_gfx_table_cbvs(std::env::var("LARP_GFX_TABLE_CBVS").ok().as_deref()))
+}
+
+pub fn gfx_view_cbvs() -> bool {
+    #[cfg(test)]
+    if let Some((_, view)) = TEST_GFX_CBVS.get() {
+        return view;
+    }
+    static MODE: std::sync::OnceLock<OptMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_opt_mode(std::env::var("LARP_GFX_VIEW_CBVS").ok().as_deref())) != OptMode::Off
+}
+
+fn parse_direct_table_slots(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1" | "on" | "report" | "verify") => u32::MAX,
+        Some(v) => v.parse::<u32>().unwrap_or(0),
+        None => 0,
+    }
+}
+
+thread_local! {
+    static NO_DIRECT_TABLE_SLOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn direct_table_slots_suppressed() -> bool {
+    NO_DIRECT_TABLE_SLOTS.get()
+}
+
+pub fn without_direct_table_slots<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_DIRECT_TABLE_SLOTS.set(self.0);
+        }
+    }
+    let _restore = Restore(NO_DIRECT_TABLE_SLOTS.replace(true));
+    f()
+}
+
+pub fn direct_table_slots() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if direct_table_slots_suppressed() {
+        0
+    } else {
+        *CAP.get_or_init(|| parse_direct_table_slots(std::env::var("LARP_DIRECT_TABLE_SLOTS").ok().as_deref()))
+    }
+}
+
+fn direct_table_slots_mode() -> OptMode {
+    static MODE: std::sync::OnceLock<OptMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_opt_mode(std::env::var("LARP_DIRECT_TABLE_SLOTS").ok().as_deref()))
+}
+
+pub fn direct_table_slots_report() -> bool {
+    matches!(direct_table_slots_mode(), OptMode::Report | OptMode::Verify)
+}
+
+pub fn direct_table_slots_verify() -> bool {
+    direct_table_slots_mode() == OptMode::Verify
+}
+
+pub fn gfx_cbvs_report() -> bool {
+    static REPORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REPORT.get_or_init(|| ["LARP_GFX_TABLE_CBVS", "LARP_GFX_VIEW_CBVS"].iter().any(|name| {
+        matches!(std::env::var(name).ok().as_deref().map(str::trim), Some("report" | "verify"))
+    }))
+}
+
+pub fn gfx_cbvs_verify() -> bool {
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VERIFY.get_or_init(|| ["LARP_GFX_TABLE_CBVS", "LARP_GFX_VIEW_CBVS"].iter()
+        .any(|name| std::env::var(name).is_ok_and(|v| v.trim() == "verify")))
+}
+
+#[test]
+fn shift_switch_modes_are_opt_in() {
+    for value in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+        assert_eq!(parse_opt_mode(value), OptMode::Off);
+    }
+    assert_eq!(parse_opt_mode(Some("1")), OptMode::On);
+    assert_eq!(parse_opt_mode(Some(" on ")), OptMode::On);
+    assert_eq!(parse_opt_mode(Some("report")), OptMode::Report);
+    assert_eq!(parse_opt_mode(Some("verify")), OptMode::Verify);
+    for v in [None, Some("0"), Some("off"), Some("17"), Some("-1")] {
+        assert_eq!(parse_gfx_table_cbvs(v), 0);
+    }
+    for v in ["1", "on", "report", "verify"] {
+        assert_eq!(parse_gfx_table_cbvs(Some(v)), 6);
+    }
+    assert_eq!(parse_gfx_table_cbvs(Some("16")), 16);
+    assert_eq!(parse_direct_table_slots(None), 0);
+    assert_eq!(parse_direct_table_slots(Some("1")), u32::MAX);
+    assert_eq!(parse_direct_table_slots(Some("16")), 16);
+    assert_eq!(parse_direct_table_slots(Some("on")), u32::MAX);
+    assert_eq!(parse_direct_table_slots(Some("report")), u32::MAX);
+    assert_eq!(parse_direct_table_slots(Some("verify")), u32::MAX);
+    assert!(!direct_table_slots_suppressed());
+    without_direct_table_slots(|| {
+        assert!(direct_table_slots_suppressed());
+        without_direct_table_slots(|| assert!(direct_table_slots_suppressed()));
+        assert!(direct_table_slots_suppressed());
+    });
+    assert!(!direct_table_slots_suppressed());
+    let _ = std::panic::catch_unwind(|| without_direct_table_slots(|| panic!("scope test")));
+    assert!(!direct_table_slots_suppressed());
 }
 
 fn lane_pairs_lds() -> bool {
@@ -422,6 +804,10 @@ pub struct HostShader {
 /// up to `n` of its tables' constant views as root constant buffers
 /// (`cbufferLoadLegacy` on `b<0x80 + k>`, [`HostShader::table_cbvs`]).
 pub fn table_cbvs() -> u32 {
+    #[cfg(test)]
+    if let Some(cap) = TEST_COMPUTE_CBVS.get() {
+        return cap;
+    }
     static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("LARP_SHADER_TABLE_CBVS")
@@ -429,6 +815,21 @@ pub fn table_cbvs() -> u32 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPUTE_CBVS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_test_compute_cbvs<T>(cap: u32, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_COMPUTE_CBVS.set(self.0); }
+    }
+    let _restore = Restore(TEST_COMPUTE_CBVS.replace(Some(cap)));
+    f()
 }
 
 /// `LARP_SHADER_VIEW_CBVS=1` (off unless set; shares registers with
@@ -459,6 +860,42 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+}
+
+pub fn root_signature_dwords(shader: &HostShader) -> u32 {
+    root_dword_cost(
+        shader.user_data.iter().map(|u| u.index),
+        &shader.root_cbvs,
+        &shader.root_srvs,
+        &shader.root_uavs,
+    )
+}
+
+fn root_dword_cost(
+    indices: impl Iterator<Item = u32>,
+    cbvs: &[u8],
+    srvs: &[u8],
+    uavs: &[u8],
+) -> u32 {
+    let user = indices.map(|i| i + 1).max().unwrap_or(0).next_multiple_of(4);
+    user + 2 * cbvs.len() as u32
+        + srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum::<u32>()
+        + uavs.iter().map(|&s| {
+            if s == SLOT_FAULTS || s == sites::SLOT_RT_COUNTS || s == 254 || sites::is_rtas_slot(s) {
+                2
+            } else {
+                1
+            }
+        }).sum::<u32>()
+}
+
+#[test]
+fn root_cost_accounts_for_padding_and_root_descriptors() {
+    assert_eq!(root_dword_cost(std::iter::empty(), &[], &[], &[]), 0);
+    assert_eq!(
+        root_dword_cost([0, 5].into_iter(), &[1, 2], &[SLOT_TABLES, SLOT_STRIDES], &[SLOT_FAULTS, sites::SLOT_RT_COUNTS, 254, sites::SLOT_RTAS, 3]),
+        8 + 4 + 3 + 9
+    );
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -732,14 +1169,13 @@ fn emit_forms(
         _ => None,
     };
     let meetings = original.as_ref().is_ok_and(|(shader, _)| shader.lds_meetings[0] != 0);
-    if lane_pairs_lds()
-        && !by_hash::current_lowering().lane_pairs_lds_opt_out
+    if lane_pairs_lds_group_allowed(lane_pairs_lds(), by_hash::current_lowering().lane_pairs_lds_opt_out, group, lane_pairs_lds_max_group())
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
-        && group.is_some_and(|g| g != 0 && g <= 256 && g % 64 == 0)
         && (reads >= 8 || meetings)
     {
+        note_lane_pairs_lds_group(group.expect("checked group"));
         if let Ok((shader, Some(32))) = lane_pairs(c, native, p) {
             return Ok(shader);
         }
@@ -754,6 +1190,24 @@ fn emit_forms(
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
+    let no_title_lds = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0);
+    let selective_group = group.is_some_and(|g| g != 0 && g <= 1024 && g % 64 == 0)
+        && (no_title_lds || lane_pairs_lds() && group.is_some_and(|g| g <= lane_pairs_lds_max_group()));
+    if selective_lane_pairs() != OptMode::Off
+        && !by_hash::current_lowering().lane_pairs_lds_opt_out
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+        && selective_group
+        && (stuck || meetings)
+    {
+        if !no_title_lds {
+            note_lane_pairs_lds_group(group.expect("checked group"));
+        }
+        if let Ok((shader, Some(32))) = lane_pairs(c, native, p) {
+            return Ok(shader);
+        }
+    }
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
@@ -1071,6 +1525,44 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
+    let mode = selective_lane_pairs();
+    if mode != OptMode::Off {
+        let io = io::raise(p, native)?;
+        let mut chosen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let Ok(st) = structure::structure_wide(p, &chosen) else { break };
+            let Ok(res) = resource::track(p, &native.layout, native.stage, Some(&st)) else { break };
+            lower::take_needs();
+            let r = bitcode::pairs::with_selective(|| lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res)));
+            let needs = lower::take_needs();
+            if matches!(mode, OptMode::Report | OptMode::Verify) {
+                if let Err(error) = &r {
+                    eprintln!("selective lane pairs: attempt with {} widened: {error}; needs {needs:?}", chosen.len());
+                }
+            }
+            if matches!(&r, Ok((_, Some(32)))) {
+                #[cfg(test)]
+                TEST_SELECTIVE_WIDE.with_borrow_mut(|selected| *selected = Some(chosen.clone()));
+                if matches!(mode, OptMode::Report | OptMode::Verify) {
+                    eprintln!("selective lane pairs: {} per-lane branches, {} widened", wide.len().saturating_sub(chosen.len()), chosen.len());
+                }
+                return r;
+            }
+            if needs.is_empty() {
+                break;
+            }
+            let Some(mut more) = lower::branches_around_of(p, &st, &res, native, &needs) else { break };
+            more.extend(needs.iter().copied().filter(|b| wide.contains(b)));
+            let before = chosen.len();
+            chosen.extend(more.into_iter().filter(|b| wide.contains(b)));
+            if chosen.len() == before {
+                break;
+            }
+        }
+        if matches!(mode, OptMode::Report | OptMode::Verify) {
+            eprintln!("selective lane pairs: falling back to {} widened branches", wide.len());
+        }
+    }
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;

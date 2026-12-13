@@ -865,6 +865,13 @@ impl Module {
                     mode &= !BARRIER_SYNC;
                 }
 
+                if mode == BARRIER_SYNC {
+                    mode |= if orig & BARRIER_TGSM != 0 || orig & (BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP) == 0 {
+                        BARRIER_TGSM
+                    } else {
+                        orig & (BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP)
+                    };
+                }
                 if mode == 0 {
                     removed[i as usize] = true;
                     changed = true;
@@ -2984,6 +2991,27 @@ mod tests {
             .collect();
         assert_eq!(modes, [BARRIER_TGSM]);
         m.write();
+    }
+
+    #[test]
+    fn d2_1_sync_retains_a_memory_fence_when_writes_follow() {
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let void = m.void();
+        let arr = m.array(64, i32t);
+        let lds = m.global("lds", arr, 3);
+        let bty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(bty);
+        let bar = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let (op80, mode, zero, one) = (m.i32(80), m.i32(1 | 8), m.i32(0), m.i32(1));
+        let barrier = m.call(b, bar, vec![op80, mode]);
+        let ptr = m.element(b, lds, zero);
+        m.store(b, ptr, one);
+        m.terminate(b, Term::Ret);
+        let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+        m.pass_barrier(&ctx);
+        let V::Inst(barrier) = barrier else { unreachable!() };
+        assert_eq!(m.barrier_mode(barrier), Some(BARRIER_SYNC | BARRIER_TGSM));
     }
 
     #[test]

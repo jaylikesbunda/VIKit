@@ -90,7 +90,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -113,6 +113,18 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+#[test]
+fn signature_preserves_element_order_within_a_register() {
+    let element = |name: &str, row, col, cols| SigElement {
+        name: name.to_owned(), index: 0, kind: 0, comp: 9, interp: 0,
+        row: Some(row), col, cols, usage: 0, half: false,
+    };
+    let elements = vec![element("A", 1, 3, 1), element("B", 1, 0, 3), element("C", 0, 0, 1)];
+    let encoded = signature(&elements, true);
+    let decoded = super::signature(&encoded).unwrap();
+    assert_eq!(decoded.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["C", "A", "B"]);
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).

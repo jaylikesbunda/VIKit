@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 mod d2;
 pub mod opt;
-mod pairs;
+pub(super) mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -320,6 +320,24 @@ impl Module {
                 Const::Int(x) => Some(x),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bin_parts(&self, v: V) -> Option<(Bin, V, V)> {
+        let V::Inst(index) = v else { return None };
+        match self.insts.get(index as usize)?.op {
+            Op::Bin(op, a, b) => Some((op, a, b)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn phi_parts(&self, v: V) -> Option<Vec<(V, usize)>> {
+        let V::Inst(index) = v else { return None };
+        match &self.insts.get(index as usize)?.op {
+            Op::Phi(incoming) => Some(incoming.clone()),
             _ => None,
         }
     }

@@ -27,6 +27,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_SHIFT_BITS: u32 = 0x3000_0000;
+pub const VIEW_PACKED_STRIDE_BITS: u32 = 0x0fff_ffff;
+pub const VIEW_SHIFT_POS: u32 = 26;
+pub const DIRECT_TABLE_ENTRY_LIMIT: u32 = 1 << 14;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 
@@ -264,6 +268,7 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+pub const USER_TABLE_WORD: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -305,6 +310,51 @@ pub(crate) mod flags {
         native_16bit(&mut value, false);
         assert_eq!(value, RAW_BUFFERS);
     }
+
+    #[cfg(test)]
+    #[test]
+    fn raw_buffer_flag_tracks_bound_raw_resources() {
+        let mut shader = super::Shader::new(false);
+        shader.rtas_handle(super::super::sites::SLOT_RTAS);
+        assert_ne!(shader.flags & RAYTRACING_TIER_1_1, 0);
+        assert_eq!(shader.flags & RAW_BUFFERS, 0);
+        shader.mesh_report_handle(shader.entry);
+        shader.report_loop(shader.entry, 0, 0);
+        assert_ne!(shader.flags & RESOURCE_HEAP, 0);
+        assert_eq!(shader.flags & RAW_BUFFERS, 0);
+        shader.root_srv_handle(0);
+        assert_ne!(shader.flags & RAW_BUFFERS, 0);
+    }
+}
+
+fn harmonize_unused_interpolants(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        if inputs[i].usage != 0 || inputs[i].kind != 0 || inputs[i].comp != 9 {
+            continue;
+        }
+        let Some(row) = inputs[i].row else { continue };
+        let mut modes = inputs.iter().filter(|e| e.row == Some(row) && e.usage != 0).map(|e| e.interp);
+        if let Some(mode) = modes.next()
+            && modes.all(|other| other == mode)
+        {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unused_interpolants_follow_the_used_elements_in_their_row() {
+    let element = |row, col, comp, interp, usage| SigElement {
+        name: String::new(), index: 0, kind: 0, comp, interp, row: Some(row), col, cols: 1, usage, half: false,
+    };
+    let mut inputs = vec![
+        element(2, 0, 9, 1, 1), element(2, 3, 9, 2, 0),
+        element(3, 0, 9, 2, 1), element(3, 1, 9, 1, 1), element(3, 2, 9, 2, 0),
+        element(4, 0, 9, 2, 1), element(4, 1, 5, 1, 0),
+    ];
+    harmonize_unused_interpolants(&mut inputs);
+    assert_eq!(inputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2, 1, 2, 2, 1]);
 }
 
 pub(crate) struct Types {
@@ -701,7 +751,7 @@ impl Shader {
         );
         // (shape 16: a ray-tracing structure)
         let h = self.annotate(block, h, 16, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
         h
     }
@@ -871,7 +921,7 @@ impl Shader {
         let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        self.flags |= flags::RESOURCE_HEAP;
         let at = self.m.i32(entry * 16);
         let undef = self.m.undef(self.t.i32);
         let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
@@ -888,7 +938,7 @@ impl Shader {
         let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        self.flags |= flags::RESOURCE_HEAP;
         h
     }
 
@@ -998,6 +1048,9 @@ impl Shader {
             }
         }
         flags::native_16bit(&mut self.flags, self.m.usage().native_16bit);
+        if self.pixel {
+            harmonize_unused_interpolants(&mut self.inputs);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

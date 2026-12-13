@@ -196,7 +196,17 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container.get(crate::memman::Kind::Container), false);
+                let container = self.container.get(crate::memman::Kind::Container);
+                let mut done = if (larp_shader::emit::direct_table_slots() != 0
+                    || larp_shader::emit::gfx_table_cbvs() != 0
+                    || larp_shader::emit::gfx_view_cbvs())
+                    && crate::shader_replace::has(&self.hash, self.stage)
+                {
+                    larp_shader::emit::without_direct_table_slots(|| translate(&container, false))
+                } else {
+                    translate(&container, false)
+                };
+                drop(container);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).

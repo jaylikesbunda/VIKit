@@ -121,10 +121,29 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut gfx_limit = 16usize;
+    let mut direct_plan: Option<Vec<(u8, u32)>> = (super::direct_table_slots() == 0).then(Vec::new);
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
+        match Lower::new(parts, &bad, &ask, &together, &wavewise, gfx_limit, direct_plan.as_deref().unwrap_or_default()).run() {
+            Ok(l) if direct_plan.is_none() => {
+                let plan = plan_direct_table_slots(parts.native, parts.p, parts.res, &l, super::direct_table_slots());
+                direct_plan = Some(plan);
+            }
+            Ok(l) if direct_plan.as_ref().is_some_and(|p| !p.is_empty())
+                && super::root_dword_cost(l.user_data.iter().map(|u| u.index), &l.root_cbvs, &l.root_srvs, &l.root_uavs)
+                    > stage_root_budget(parts.native.stage) =>
+            {
+                direct_plan.as_mut().expect("direct plan").pop();
+            }
+            Ok(l) if parts.native.stage != HwStage::Cs
+                && !l.table_cbvs.is_empty()
+                && super::root_dword_cost(l.user_data.iter().map(|u| u.index), &l.root_cbvs, &l.root_srvs, &l.root_uavs)
+                    > stage_root_budget(parts.native.stage) =>
+            {
+                gfx_limit = l.table_cbvs.len().saturating_sub(1);
+            }
             Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
                 meshcounts::settled(parts, &l);
                 return Ok(l);
@@ -156,6 +175,121 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
+
+fn plan_direct_table_slots(native: &NativeProgram, p: &Program, res: &Resources, baseline: &Lowered, cap: u32) -> Vec<(u8, u32)> {
+    if cap == 0 || !baseline.root_srvs.contains(&super::SLOT_TABLES) {
+        return Vec::new();
+    }
+    let scalar: HashMap<_, _> = res.scalar.iter().copied().collect();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    let mut dynamic = false;
+    let mut scores = BTreeMap::<(u8, u32), (u64, u32)>::new();
+    for d in res.descriptors.iter().filter(|d| d.role != Role::Sampler) {
+        for leaf in d.source.leaves() {
+            let (load, first, fetched) = match *leaf {
+                Source::Loaded { load, first } => (load, first, false),
+                Source::Fetched { load, first } => (load, first, true),
+                _ => continue,
+            };
+            let Some(address) = scalar.get(&load) else { continue };
+            let Some(rp) = native.layout.get(address.param) else { continue };
+            if rp.root != RootType::Table {
+                continue;
+            }
+            let byte = address.offset.checked_add(4 * u32::from(first));
+            if fetched || address.dynamic.is_some() || res.waterfall.loads.contains(&load)
+                || byte.is_none_or(|n| n >= 0x8000_0000 || n / 32 >= super::DIRECT_TABLE_ENTRY_LIMIT)
+                || !native.used.iter().any(|u| {
+                    u.root == RootType::Table && u.user_data == rp.user_data
+                        && byte.is_some_and(|n| u.table_offset_dwords <= n / 4)
+                })
+            {
+                dynamic = true;
+                continue;
+            }
+            let entry = byte.expect("checked") >> 5;
+            let promoted = baseline.table_cbvs.iter().any(|&(_, slot, k)| slot == rp.slot && k == entry);
+            let kind = native.used.iter()
+                .filter(|u| u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords <= byte.expect("checked") / 4)
+                .max_by_key(|u| u.table_offset_dwords)
+                .map(|u| u.kind);
+            let cbv_read = p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1)).is_some_and(|inst| {
+                matches!(inst.fields, Fields::Smem { .. }) && kind == Some(ResourceType::Cbv)
+                    || kind == Some(ResourceType::Srv) && scalar_view_cbv_read(inst, native.stage)
+            });
+            if promoted && cbv_read {
+                continue;
+            }
+            let at = rpo[d.site.0];
+            let depth = p.blocks.iter().enumerate().map(|(head, b)| {
+                b.preds.iter().filter(|&&back| rpo[head] <= at && at <= rpo[back] && rpo[head] <= rpo[back]).count()
+            }).sum::<usize>().min(8);
+            let score = scores.entry((rp.slot, entry)).or_default();
+            score.0 += 1u64 << depth;
+            score.1 += 1;
+        }
+    }
+    let mut ranked: Vec<_> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total = ranked.len();
+    let places: Vec<_> = ranked.into_iter().map(|(p, _)| p).take(cap as usize).collect();
+    let first = if crate::spill::is_spilled(native) { 16 } else { 0 };
+    let layout_end = native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0).saturating_sub(first);
+    let old_user = baseline.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    let cost = super::root_dword_cost(baseline.user_data.iter().map(|u| u.index), &baseline.root_cbvs, &baseline.root_srvs, &baseline.root_uavs);
+    let other_end = baseline.user_data.iter().filter(|u| u.root != RootType::Table)
+        .map(|u| u.index + 1).max().unwrap_or(0).max(layout_end);
+    if !dynamic && places.len() == total && places.len() <= cap as usize
+        && cost.saturating_sub(old_user).saturating_sub(1) + (other_end + places.len() as u32).next_multiple_of(4)
+            <= stage_root_budget(native.stage)
+    {
+        return places;
+    }
+    let end = baseline.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).max(layout_end);
+    places.into_iter().enumerate().take_while(|(n, _)| {
+        cost - old_user + (end + *n as u32 + 1).next_multiple_of(4) <= stage_root_budget(native.stage)
+    }).map(|(_, p)| p).collect()
+}
+
+fn stage_root_budget(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => 60,
+        HwStage::Ps => 34,
+        HwStage::Vs | HwStage::Ms => 28,
+        HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs => 16,
+    }
+}
+
+fn scalar_view_cbv_fits(offset: i32, count: u32) -> bool {
+    let base = offset as u32;
+    base.is_multiple_of(4)
+        && count.checked_mul(4).and_then(|bytes| base.checked_add(bytes))
+            .is_some_and(|end| end <= super::VIEW_CBV_REACH)
+}
+
+fn scalar_view_cbv_read(inst: &Inst, stage: HwStage) -> bool {
+    let enabled = if stage == HwStage::Cs {
+        super::view_cbvs()
+    } else {
+        super::gfx_view_cbvs() && !super::by_hash::current_lowering().bounded_scalar_reads
+    };
+    let Fields::Smem { data: Some(Operand::Scalar { .. }), offset, soffset: Operand::Scalar { code: NULL, .. }, .. } = inst.fields else {
+        return false;
+    };
+    let count = match inst.name() {
+        "s_buffer_load_dword" => 1,
+        "s_buffer_load_dwordx2" => 2,
+        "s_buffer_load_dwordx4" => 4,
+        "s_buffer_load_dwordx8" => 8,
+        "s_buffer_load_dwordx16" => 16,
+        _ => return false,
+    };
+    enabled && scalar_view_cbv_fits(offset, count)
+}
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
@@ -317,6 +451,54 @@ struct Readers {
     taken: HashMap<Site, HashSet<Site>>,
 }
 
+#[derive(Clone, Copy)]
+struct GuardRegion {
+    guard: Bool,
+    start: usize,
+    middle: usize,
+    else_start: usize,
+    end: usize,
+    otherwise: Option<Bool>,
+}
+
+fn region_mask_transition(inst: &Inst, wave64: bool) -> bool {
+    let name = if wave64 { "s_andn2_b64" } else { "s_andn2_b32" };
+    inst.name() == name
+        && matches!(inst.fields, Fields::Sop { dst: Some(Operand::Scalar { code: EXEC, .. }), .. })
+        && inst.reads.iter().all(|(reg, _)| matches!(reg, Reg::S(_) | Reg::Scc))
+        && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::Scc | Reg::S(EXEC) | Reg::S(127)))
+}
+
+fn region_instruction(inst: &Inst, pixel: bool) -> Option<bool> {
+    if inst.writes.iter().any(|(r, _)| !matches!(r, Reg::V(_))) {
+        return None;
+    }
+    let name = inst.name();
+    if name.contains("lane") || name.contains("permute") || name.contains("swizzle")
+        || name.starts_with("v_interp") || name.starts_with("v_mbcnt")
+        || name.starts_with("v_movrel") || name.starts_with("v_cndmask") || name.contains("bvh")
+    {
+        return None;
+    }
+    match &inst.fields {
+        Fields::Valu(v) if v.dpp.is_none() && !inst.writes.is_empty() => Some(false),
+        Fields::Buffer { lds: false, .. } => Some(true),
+        Fields::Flat { lds: false, .. } if name.starts_with("global_") => Some(true),
+        Fields::Image { .. } => {
+            if pixel && (name.starts_with("image_sample") || name.starts_with("image_get_lod")) {
+                let explicit = name.strip_prefix("image_sample").is_some_and(|suffix| {
+                    suffix.split('_').any(|part| matches!(part, "l" | "lz" | "d"))
+                });
+                if !explicit {
+                    return None;
+                }
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 impl Readers {
     fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
@@ -387,6 +569,8 @@ struct Lower<'a> {
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
+    guard_override: Option<Bool>,
+    guard_regions: [u32; 4],
     floats: HashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
@@ -424,6 +608,9 @@ struct Lower<'a> {
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
     /// Tables' constant/buffer views promoted to root CBVs (`b<0x80 + n>`).
     table_cbvs: Vec<(u8, u32)>,
+    gfx_limit: usize,
+    gfx_rank: Vec<(u8, u32)>,
+    direct_table_slots: Vec<(u8, u32)>,
     /// Canonical RDNA2 IEEE fdiv DAGs matched on this program.
     fdiv: fdiv::FdivMatches,
     /// Table entries (root parameter, entry) whose word the code takes as
@@ -446,6 +633,8 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    shift_folds: [u32; 2],
+    packed_shift_reads: u32,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -1187,6 +1376,30 @@ fn auto_alike_candidate(
 fn static_heap_shift(entry: Option<i64>) -> Option<u32> {
     let entry = entry? as u32;
     (entry & super::shader::BYTES_IN_HEAP != 0).then_some(entry << 4)
+}
+
+fn shifted_value(
+    m: &mut super::bitcode::Module,
+    block: usize,
+    off: V,
+    shift: V,
+    fold: bool,
+) -> (V, Option<bool>) {
+    if m.int_value(off) == Some(0) {
+        return (shift, None);
+    }
+    if m.int_value(shift) == Some(0) {
+        return (off, None);
+    }
+    let biased = m.bin(block, Bin::Add, off, shift);
+    if fold
+        && m.int_value(off).is_some_and(|k| (0..=i64::from(i32::MAX)).contains(&k))
+        && m.int_value(shift).is_none_or(|k| (0..=i64::from(i32::MAX)).contains(&k))
+    {
+        return (biased, Some(true));
+    }
+    let wrapped = m.cmp(block, pred::IULT, biased, shift);
+    (m.select(block, wrapped, off, biased), Some(false))
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -2878,6 +3091,8 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        gfx_limit: usize,
+        direct_table_slots: &[(u8, u32)],
     ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
@@ -3237,6 +3452,9 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             table_cbvs: Vec::new(),
+            gfx_limit,
+            gfx_rank: Vec::new(),
+            direct_table_slots: direct_table_slots.to_vec(),
             fdiv: fdiv::find(p, x.st),
             slot_entries: Default::default(),
             halves_only: Default::default(),
@@ -3268,6 +3486,8 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            shift_folds: [0; 2],
+            packed_shift_reads: 0,
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -3329,6 +3549,8 @@ impl<'a> Lower<'a> {
             made: HashMap::new(),
             made_phis: Vec::new(),
             unguarded: false,
+            guard_override: None,
+            guard_regions: [0; 4],
             cur_inst: 0,
             scalars,
             free: HashMap::new(),
@@ -4044,6 +4266,9 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        if self.x.native.stage != HwStage::Cs && (super::gfx_table_cbvs() != 0 || super::gfx_view_cbvs()) {
+            self.gfx_rank = self.rank_gfx_cbvs();
+        }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -4099,9 +4324,14 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        let mut block_owner = HashMap::new();
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            let first_new = self.s.m.block_count();
+            if super::selective_lane_pairs() != super::OptMode::Off && LANE_PAIRS.get() {
+                block_owner.insert(self.cur, b);
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -4152,6 +4382,10 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                if let Some(region) = self.guard_region(b, i) {
+                    i = self.emit_guard_region(b, region)?;
+                    continue;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -4179,6 +4413,11 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
+            if super::selective_lane_pairs() != super::OptMode::Off && LANE_PAIRS.get() {
+                for block in first_new..self.s.m.block_count() {
+                    block_owner.insert(block, b);
+                }
+            }
         }
         self.fill_phis()?;
         self.settle_left()?;
@@ -4192,6 +4431,25 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         let mesh_shape = self.mesh_shape_now();
+        if matches!(super::guard_regions().mode, super::OptMode::Report | super::OptMode::Verify) {
+            let [regions_if, regions_ifelse, insts, selects] = self.guard_regions;
+            eprintln!("guard regions: {regions_if} if, {regions_ifelse} if-else, {insts} instructions, {selects} selects avoided");
+        }
+        if super::const_shift_fold_report() {
+            eprintln!("constant shift folds: {} folded, {} guarded", self.shift_folds[0], self.shift_folds[1]);
+        }
+        if super::packed_heap_shifts_report() {
+            let shifts = self.s.root_srvs.iter().any(|&(slot, _)| slot == super::SLOT_SHIFTS);
+            eprintln!("packed heap shifts: {} loads replaced, shift table {}", self.packed_shift_reads, if shifts { "retained" } else { "omitted" });
+        }
+        if super::direct_table_slots_report() {
+            let direct = self.user_reads.values().filter(|u| u.root == RootType::Other(super::USER_TABLE_WORD)).count();
+            let lists = self.s.root_srvs.iter().any(|&(slot, _)| slot == super::SLOT_TABLES);
+            eprintln!("direct table slots: {direct} promoted, table lists {}", if lists { "retained" } else { "omitted" });
+        }
+        if super::gfx_cbvs_report() && self.x.native.stage != HwStage::Cs {
+            eprintln!("graphics table CBVs: {} promoted", self.table_cbvs.len());
+        }
         if self.wave_base.is_none()
             && self
                 .halves
@@ -4199,10 +4457,16 @@ impl<'a> Lower<'a> {
         {
             self.s.trim_last_lds();
         }
+        if super::guard_regions().mode == super::OptMode::Verify {
+            self.s.m.well_formed().map_err(|w| unsupported(0, w))?;
+        }
         if LANE_PAIRS.get() {
-            self.s
-                .pair_lanes(MEETING_MODE)
-                .map_err(|w| unsupported(0, w))?;
+            if let Err(w) = self.s.pair_lanes(MEETING_MODE) {
+                if let Some(b) = super::bitcode::pairs::take_failure_head().and_then(|head| block_owner.get(&head).copied()) {
+                    need(b);
+                }
+                return Err(unsupported(0, w));
+            }
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -6295,8 +6559,190 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(at, pred::NE, t, z)
     }
 
+    fn region_eligible(&self, b: usize, i: usize) -> Option<bool> {
+        let inst = &self.x.p.blocks[b].insts[i];
+        if round16_after(inst, self.mode16) != self.mode16
+            || self.fdiv.dead.contains(&(b, i))
+            || self.made_of.evals.contains(&(b, i))
+            || super::sites::Synthetic::of(&inst.machine).is_some()
+            || self.x.res.bvh.iter().any(|(site, _)| *site == (b, i))
+            || inst.writes.iter().any(|(_, v)| self.scalars.needed.contains(v) || self.made_of.makes.contains(v) || self.bad.contains_key(v))
+        {
+            return None;
+        }
+        let memory = region_instruction(inst, self.s.pixel)?;
+        if memory && self.x.res.descriptors.iter().filter(|d| d.site == (b, i)).any(|d| {
+            match &d.source {
+                Source::Loaded { load, .. } => self.x.res.waterfall.loads.contains(load),
+                Source::Built { .. } | Source::Constant(_) => false,
+                _ => true,
+            }
+        }) {
+            return None;
+        }
+        Some(memory)
+    }
+
+    fn guard_region(&self, b: usize, start: usize) -> Option<GuardRegion> {
+        let config = super::guard_regions();
+        if config.mode == super::OptMode::Off || self.unguarded || !self.left.is_empty() || self.span.is_some()
+            || self.sections.get(&b).is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        let guards = &self.x.st.guards[b];
+        let guard = guards.get(start).copied().flatten()?;
+        if guard == Bool::FALSE || guard == Bool::TRUE {
+            return None;
+        }
+        let mut end = start;
+        let mut mem = 0;
+        let mut valu = 0;
+        while guards.get(end).copied().flatten() == Some(guard) {
+            let Some(memory) = self.region_eligible(b, end) else { break };
+            mem += u32::from(memory);
+            valu += u32::from(!memory);
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        let middle = end;
+        let mut else_start = middle;
+        let direct = guards.get(middle).copied().flatten().filter(|&g| self.x.st.bools.is_not(guard, g));
+        let otherwise = direct.or_else(|| {
+            let inst = self.x.p.blocks[b].insts.get(middle)?;
+            if !region_mask_transition(inst, self.x.p.wave64) {
+                return None;
+            }
+            let next = middle + 1;
+            let other = guards.get(next).copied().flatten().filter(|&g| self.x.st.bools.is_not(guard, g))?;
+            self.region_eligible(b, next)?;
+            else_start = next;
+            Some(other)
+        });
+        if let Some(other) = otherwise {
+            end = else_start;
+            while guards.get(end).copied().flatten() == Some(other) {
+                let Some(memory) = self.region_eligible(b, end) else { break };
+                mem += u32::from(memory);
+                valu += u32::from(!memory);
+                end += 1;
+            }
+        }
+        let threshold = config.threshold.unwrap_or(if LANE_PAIRS.get() { 4 } else { 8 }) as u32;
+        if !(mem >= 2 || mem >= 1 && valu >= 4 || valu >= threshold) {
+            return None;
+        }
+        Some(GuardRegion { guard, start, middle, else_start, end, otherwise: otherwise.filter(|_| end > else_start) })
+    }
+
+    fn emit_guard_region(&mut self, b: usize, region: GuardRegion) -> Result<usize, Stop> {
+        let p = self.x.p;
+        let insts = &p.blocks[b].insts;
+        let cond = match self.boolean(region.guard, self.cur) {
+            Ok(cond) => cond,
+            Err(_) => {
+                self.inst(b, region.start)?;
+                self.mode16 = round16_after(&insts[region.start], self.mode16);
+                return Ok(region.start + 1);
+            }
+        };
+        if region.otherwise.is_some() && region.else_start != region.middle {
+            self.inst(b, region.middle)?;
+        }
+        let mut pre = HashMap::new();
+        for i in (region.start..region.middle).chain(region.else_start..region.end) {
+            let inst = &insts[i];
+            for &(reg, value) in &inst.writes {
+                let kept = inst.read(reg).and_then(|old| pre.get(&old).copied())
+                    .unwrap_or_else(|| self.kept(inst, reg, false));
+                pre.insert(value, kept);
+            }
+        }
+        let before_floats = self.floats.clone();
+        let head = self.cur;
+        let then_block = self.s.m.new_block();
+        let else_block = region.otherwise.map(|_| self.s.m.new_block());
+        let join = self.s.m.new_block();
+        self.s.m.terminate(head, Term::CondBr(cond, then_block, else_block.unwrap_or(join)));
+        self.cur = then_block;
+        self.guard_override = Some(region.guard);
+        for i in region.start..region.middle {
+            self.inst(b, i)?;
+        }
+        self.guard_override = None;
+        let then_tail = self.cur;
+        let mut then_values = HashMap::new();
+        let mut then_last = HashMap::new();
+        for inst in &insts[region.start..region.middle] {
+            for &(reg, value) in &inst.writes {
+                let val = self.vals.get(&value).copied().unwrap_or(Val::Missing("a guarded value"));
+                then_values.insert(value, val);
+                then_last.insert(reg, val);
+            }
+        }
+        self.s.m.terminate(then_tail, Term::Br(join));
+        let else_tail = if let (Some(other), Some(block)) = (region.otherwise, else_block) {
+            self.cur = block;
+            self.floats = before_floats.clone();
+            for (&value, &kept) in &pre {
+                if then_values.contains_key(&value) {
+                    self.vals.insert(value, Val::I32(kept));
+                }
+            }
+            self.guard_override = Some(other);
+            for i in region.else_start..region.end {
+                self.inst(b, i)?;
+            }
+            self.guard_override = None;
+            let tail = self.cur;
+            self.s.m.terminate(tail, Term::Br(join));
+            tail
+        } else {
+            head
+        };
+        let mut else_values = HashMap::new();
+        for inst in &insts[region.else_start..region.end] {
+            for &(_, value) in &inst.writes {
+                else_values.insert(value, self.vals.get(&value).copied().unwrap_or(Val::Missing("a guarded value")));
+            }
+        }
+        self.cur = join;
+        self.floats = before_floats;
+        for i in (region.start..region.middle).chain(region.else_start..region.end) {
+            let inst = &insts[i];
+            for &(reg, value) in &inst.writes {
+                self.floats.remove(&value);
+                let (then_value, else_value) = if i < region.middle {
+                    (then_values[&value], Val::I32(pre[&value]))
+                } else {
+                    (then_last.get(&reg).copied().unwrap_or(Val::I32(pre[&value])), else_values[&value])
+                };
+                let joined = match (then_value, else_value) {
+                    (Val::I32(a), Val::I32(z)) => {
+                        let phi = self.s.m.phi(join, self.s.t.i32);
+                        self.s.m.set_phi(phi, vec![(a, then_tail), (z, else_tail)]);
+                        Val::I32(phi)
+                    }
+                    (Val::Missing(w), _) | (_, Val::Missing(w)) => Val::Missing(w),
+                    _ => Val::Missing("a guarded vector value"),
+                };
+                self.vals.insert(value, joined);
+            }
+        }
+        self.guard_regions[usize::from(region.otherwise.is_some())] += 1;
+        self.guard_regions[2] += (region.middle - region.start + region.end - region.else_start) as u32;
+        self.guard_regions[3] += (region.start..region.middle).chain(region.else_start..region.end)
+            .map(|i| insts[i].writes.len() as u32).sum::<u32>();
+        Ok(region.end)
+    }
+
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         if self.unguarded {
+            return Ok(None);
+        }
+        if self.guard_override.is_some() && self.guard_override == self.x.st.guards[b][i] {
             return Ok(None);
         }
         let g = match self.x.st.guards[b][i] {
@@ -9017,16 +9463,19 @@ impl<'a> Lower<'a> {
             if super::by_hash::current_lowering().bounded_scalar_reads && !matches!(addr, V::Const(_)) {
                 self.note_slot(src);
             }
-            if super::view_cbvs()
+            if (if self.x.native.stage == HwStage::Cs {
+                super::view_cbvs()
+            } else {
+                super::gfx_view_cbvs() && !super::by_hash::current_lowering().bounded_scalar_reads
+            })
                 && matches!(addr, V::Const(_))
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && extra.is_none()
+                && scalar_view_cbv_fits(*offset, count)
                 && let base = *offset as u32
-                && base.is_multiple_of(4)
-                && base.checked_add(4 * count).is_some_and(|end| end <= super::VIEW_CBV_REACH)
                 && let Source::Loaded { load, first } = src
                 && let Some((param, entry)) = self.fixed_table_place(*load, *first, false)
-                && let Some(h) = self.table_cbv(param, entry)
+                && let Some(h) = self.table_cbv(param, entry, true)
             {
                 let zero = self.s.m.i32(0);
                 let mut rows: HashMap<u32, V> = HashMap::new();
@@ -10179,7 +10628,7 @@ impl<'a> Lower<'a> {
                     return Ok(Some(found));
                 }
                 if let Some((param, entry)) = self.fixed_table_place(*load, *first, false)
-                    && let Some(h) = self.table_cbv(param, entry)
+                    && let Some(h) = self.table_cbv(param, entry, false)
                 {
                     let zero = self.s.m.i32(0);
                     self.constants.insert(key, (h, zero));
@@ -10227,16 +10676,71 @@ impl<'a> Lower<'a> {
         Some((a.param, byte_off >> 5))
     }
 
-    fn table_cbv(&mut self, param: usize, entry: u32) -> Option<V> {
-        let most = super::table_cbvs() as usize;
-        if most == 0 || self.x.native.stage != HwStage::Cs {
+    fn current_root_dwords(&self) -> u32 {
+        let cbvs: Vec<_> = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let srvs: Vec<_> = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let uavs: Vec<_> = self.s.root_uavs.iter().map(|r| r.0).collect();
+        super::root_dword_cost(self.user_reads.values().map(|u| u.index), &cbvs, &srvs, &uavs)
+    }
+
+    fn rank_gfx_cbvs(&self) -> Vec<(u8, u32)> {
+        let mut scores = BTreeMap::<(u8, u32), (u64, u32)>::new();
+        for d in &self.x.res.descriptors {
+            if d.role != Role::Resource {
+                continue;
+            }
+            let Source::Loaded { load, first } = d.source else { continue };
+            let Some((param, entry)) = self.fixed_table_place(load, first, false) else { continue };
+            let Some(kind) = self.used_kind(&d.source).map(|u| u.kind) else { continue };
+            let scalar = self.x.p.blocks.get(d.site.0)
+                .and_then(|b| b.insts.get(d.site.1))
+                .is_some_and(|i| matches!(i.fields, Fields::Smem { .. }));
+            if !(kind == ResourceType::Cbv && super::gfx_table_cbvs() > 0
+                || kind == ResourceType::Srv && scalar && super::gfx_view_cbvs()
+                    && !super::by_hash::current_lowering().bounded_scalar_reads)
+            {
+                continue;
+            }
+            let at = self.rpo[d.site.0];
+            let depth = self.x.p.blocks.iter().enumerate().map(|(head, b)| {
+                b.preds.iter().filter(|&&back| {
+                    self.rpo[head] <= at && at <= self.rpo[back] && self.rpo[head] <= self.rpo[back]
+                }).count()
+            }).sum::<usize>().min(8);
+            let score = scores.entry((self.x.native.layout[param].slot, entry)).or_default();
+            score.0 += 1u64 << depth;
+            score.1 += 1;
+        }
+        let mut ranked: Vec<_> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.into_iter().map(|(place, _)| place).collect()
+    }
+
+    fn table_cbv(&mut self, param: usize, entry: u32, view: bool) -> Option<V> {
+        let graphics = self.x.native.stage != HwStage::Cs;
+        let most = if graphics && super::direct_table_slots_suppressed() {
+            0
+        } else if !graphics {
+            super::table_cbvs() as usize
+        } else if view && (!super::gfx_view_cbvs() || super::by_hash::current_lowering().bounded_scalar_reads)
+            || !view && super::gfx_table_cbvs() == 0
+        {
+            0
+        } else {
+            let cap = super::gfx_table_cbvs().max(if super::gfx_view_cbvs() { 6 } else { 0 }) as usize;
+            cap.min(self.gfx_limit)
+        };
+        if most == 0 {
             return None;
         }
         let slot = self.x.native.layout.get(param)?.slot;
         let place = (slot, entry);
         let n = match self.table_cbvs.iter().position(|&p| p == place) {
             Some(n) => n,
-            None if self.table_cbvs.len() < most.min(0x60) => {
+            None if self.table_cbvs.len() < most.min(0x60)
+                && (!graphics || self.gfx_rank.iter().position(|&p| p == place).is_some_and(|n| n < most))
+                && (!graphics || self.current_root_dwords() + 2 <= stage_root_budget(self.x.native.stage)) =>
+            {
                 self.table_cbvs.push(place);
                 self.table_cbvs.len() - 1
             }
@@ -10523,7 +11027,11 @@ impl<'a> Lower<'a> {
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let word = self.slot_word(src)?;
         Ok(word.map(|word| {
-            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            let bits = self.s.m.i32(if super::packed_heap_shifts() {
+                super::shader::VIEW_PACKED_STRIDE_BITS
+            } else {
+                super::shader::VIEW_STRIDE_BITS
+            });
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
     }
@@ -10601,6 +11109,14 @@ impl<'a> Lower<'a> {
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
+                if super::packed_heap_shifts()
+                    && let Some(word) = self.slot_word(src)?
+                {
+                    let v = self.unpack_heap_shift(word);
+                    self.packed_shift_reads += 1;
+                    self.shifts.insert(key, v);
+                    return Ok(Some(v));
+                }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
                 self.shifts.insert(key, v);
@@ -10655,7 +11171,23 @@ impl<'a> Lower<'a> {
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
+        let packed = super::packed_heap_shifts()
+            && (self.s.root_srvs.iter().any(|&(slot, _)| slot == super::shader::SLOT_STRIDES)
+                || self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource).any(|d| {
+                    d.source.leaves().iter().any(|leaf| {
+                        let load = match leaf {
+                            Source::Loaded { load, .. } | Source::Fetched { load, .. } => load,
+                            _ => return false,
+                        };
+                        self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param))
+                            .is_some_and(|rp| rp.root == RootType::ResourceHeap)
+                    })
+                }));
+        let h = self.s.root_srv_handle(if packed {
+            super::shader::SLOT_STRIDES
+        } else {
+            super::shader::SLOT_SHIFTS
+        });
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -10668,7 +11200,20 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let word = self.as_int(f);
+        if packed {
+            self.packed_shift_reads += 1;
+            self.unpack_heap_shift(word)
+        } else {
+            word
+        }
+    }
+
+    fn unpack_heap_shift(&mut self, word: V) -> V {
+        let pos = self.s.m.i32(super::shader::VIEW_SHIFT_POS);
+        let shifted = self.s.m.bin(self.cur, Bin::LShr, word, pos);
+        let mask = self.s.m.i32(12);
+        self.s.m.bin(self.cur, Bin::And, shifted, mask)
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -10677,16 +11222,11 @@ impl<'a> Lower<'a> {
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
-        if self.s.m.int_value(off) == Some(0) {
-            return shift;
+        let (value, folded) = shifted_value(&mut self.s.m, self.cur, off, shift, super::const_shift_fold());
+        if super::const_shift_fold_report() && let Some(folded) = folded {
+            self.shift_folds[usize::from(!folded)] += 1;
         }
-        if self.s.m.int_value(shift) == Some(0) {
-            return off;
-        }
-        let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        value
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -10796,6 +11336,13 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        if !sampler
+            && let Some((param, entry)) = self.fixed_table_place(load, first, false)
+            && let slot = self.x.native.layout[param].slot
+            && self.direct_table_slots.contains(&(slot, entry))
+        {
+            return Ok(self.host_word(RootType::Other(super::USER_TABLE_WORD), slot, entry * 8));
+        }
         let a = *self
             .scalar
             .get(&load)
@@ -16284,7 +16831,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod auto_selection_tests {
-    use super::{auto_alike_candidate, static_heap_shift};
+    use super::{auto_alike_candidate, plan_direct_table_slots, shifted_value, stage_root_budget, static_heap_shift};
 
     #[test]
     fn auto_alike_requires_the_complete_candidate_shape() {
@@ -16368,5 +16915,550 @@ mod auto_selection_tests {
         assert_eq!(static_heap_shift(Some(17)), None);
         assert_eq!(static_heap_shift(Some(0x8000_0000)), Some(0));
         assert_eq!(static_heap_shift(Some(0x8000_0003)), Some(48));
+    }
+
+    #[test]
+    fn constant_shift_folding_keeps_wrap_guards_where_needed() {
+        use super::super::bitcode::Module;
+        for (offset, enabled, expected) in [
+            (Some(4), true, 1),
+            (Some(64), true, 1),
+            (Some(4096), true, 1),
+            (Some(0x7fff_ffff), true, 1),
+            (Some(0x8000_0000), true, 3),
+            (Some(0xffff_fffc), true, 3),
+            (None, true, 3),
+            (Some(4), false, 3),
+        ] {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let ty = m.int(32);
+            let off = match offset {
+                Some(k) => m.i32(k),
+                None => m.undef(ty),
+            };
+            let shift = m.undef(ty);
+            shifted_value(&mut m, b, off, shift, enabled);
+            assert_eq!(m.inst_count(), expected, "{offset:?}, {enabled}");
+        }
+        let mut m = Module::default();
+        let b = m.new_block();
+        let off = m.i32(4);
+        let shift = m.i32(0x8000_0000);
+        shifted_value(&mut m, b, off, shift, true);
+        assert_eq!(m.inst_count(), 3);
+    }
+
+    #[test]
+    fn packed_shift_bits_round_trip() {
+        use super::super::shader::{VIEW_INTEGER, VIEW_PACKED_STRIDE_BITS, VIEW_SHIFT_BITS, VIEW_SHIFT_POS, VIEW_SIGNED};
+        for shift in [0, 4, 8, 12] {
+            for kind in [0, VIEW_INTEGER, VIEW_SIGNED, VIEW_INTEGER | VIEW_SIGNED] {
+                for stride in [0, 1, 16383] {
+                    let word = stride | kind | ((shift & 12) << VIEW_SHIFT_POS);
+                    assert_eq!((word & VIEW_SHIFT_BITS) >> VIEW_SHIFT_POS, shift);
+                    assert_eq!(word & VIEW_PACKED_STRIDE_BITS, stride);
+                    assert_eq!(word & (VIEW_INTEGER | VIEW_SIGNED), kind);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_heap_lowering_reuses_stride_and_keeps_table_only_legacy() {
+        use crate::emit::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, VIEW_PACKED_STRIDE_BITS, VIEW_SHIFT_POS, with_test_packed_heap_shifts};
+        use crate::emit::bitcode::Bin;
+        use crate::gfx10::{Cache, Encoding, Fields, Instruction, Operand, NULL};
+        use crate::ir::{Block, Exit, Inst, Program, Reg, Value};
+        use crate::native::{HwStage, NativeProgram, RootParam, RootType, StageIo};
+        use crate::resource::{Address, Resources, Source};
+
+        with_test_packed_heap_shifts(true, || {
+            for root in [RootType::ResourceHeap, RootType::Table] {
+                let p = Program {
+                    wave64: false,
+                    vgprs: 0,
+                    blocks: vec![Block {
+                        offset: 0, preds: Vec::new(), phis: Vec::new(),
+                        insts: vec![Inst {
+                            machine: Instruction { offset: 0, encoding: Encoding::Smem, opcode: 0, words: Vec::new() },
+                            fields: Fields::Smem { data: None, base: Operand::Scalar { code: 0, dwords: 2 }, offset: 0, soffset: Operand::Scalar { code: NULL, dwords: 1 }, cache: Cache::default() },
+                            reads: vec![(Reg::S(0), Value(0))], writes: Vec::new(),
+                        }],
+                        exit: Exit::End,
+                    }],
+                    inputs: vec![(Reg::S(0), Value(0))],
+                };
+                let native = NativeProgram {
+                    stage: HwStage::Vs, wave64: false, vgprs: 0,
+                    layout: vec![RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 2 }],
+                    used: Vec::new(), io: StageIo::None, code: Vec::new(),
+                };
+                let mut res = Resources::default();
+                res.scalar.push(((0, 0), Address { param: 0, offset: 0, dynamic: None }));
+                res.params.push((Value(0), 0, 0));
+                let st = crate::structure::structure(&p).expect("single block");
+                let io = crate::io::Io { inputs: Vec::new(), interps: Vec::new(), exports: Vec::new(), initialized_sgprs: None };
+                let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+                let bad = Default::default();
+                let ask = Default::default();
+                let together = Default::default();
+                let wavewise = Default::default();
+                let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                let src = Source::Loaded { load: (0, 0), first: 0 };
+                let shift = lower.view_shift(&src).expect("shift").expect("view");
+                if root == RootType::ResourceHeap {
+                    assert!(lower.s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_STRIDES));
+                    assert!(lower.s.root_srvs.iter().all(|&(slot, _)| slot != SLOT_SHIFTS));
+                    assert_eq!(lower.view_shift(&src).unwrap(), Some(shift));
+                    let stride = lower.slot_stride(&src).unwrap().unwrap();
+                    assert_eq!(lower.strides.len(), 1);
+                    let (op, _, mask) = lower.s.m.bin_parts(stride).unwrap();
+                    assert_eq!(op, Bin::And);
+                    assert_eq!(lower.s.m.int_value(mask), Some(i64::from(VIEW_PACKED_STRIDE_BITS)));
+                    let (op, shifted, mask) = lower.s.m.bin_parts(shift).unwrap();
+                    assert_eq!(op, Bin::And);
+                    assert_eq!(lower.s.m.int_value(mask), Some(12));
+                    let (op, _, pos) = lower.s.m.bin_parts(shifted).unwrap();
+                    assert_eq!(op, Bin::LShr);
+                    assert_eq!(lower.s.m.int_value(pos), Some(i64::from(VIEW_SHIFT_POS)));
+                } else {
+                    assert!(lower.s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_TABLES));
+                    assert!(lower.s.root_srvs.iter().all(|&(slot, _)| slot != SLOT_STRIDES));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn direct_table_planning_respects_scores_dynamic_entries_and_budget() {
+        use crate::emit::{SLOT_TABLES, UserData};
+        use crate::ir::{Block, Exit, Program, Value};
+        use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        use crate::resource::{Address, Descriptor, Resources, Role, Source};
+        use super::Lowered;
+
+        let p = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: Vec::new(), exit: Exit::End }],
+            inputs: Vec::new(),
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 0,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 2 }],
+            used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 8, user_data: 0, slot: 2 }],
+            io: StageIo::None,
+            code: Vec::new(),
+        };
+        let mut resources = Resources::default();
+        for (i, offset) in [0, 32, 32].into_iter().enumerate() {
+            resources.scalar.push(((0, i), Address { param: 0, offset, dynamic: None }));
+            resources.descriptors.push(Descriptor { site: (0, i), role: Role::Resource, source: Source::Loaded { load: (0, i), first: 0 } });
+        }
+        let mut baseline = Lowered {
+            dxil: Vec::new(), cmp_samplers: 0, root_cbvs: Vec::new(), root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(), half_views: Vec::new(), half_accesses: 0, constant_reads: Vec::new(),
+            table_cbvs: Vec::new(), slot_views: Vec::new(), lds_meetings: [0; 2],
+            user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 }],
+            samplers: Vec::new(), wave_size: None, mesh_class: None, mesh_shape: None,
+            f16_sites: Default::default(),
+        };
+        assert_eq!(plan_direct_table_slots(&native, &p, &resources, &baseline, 1), vec![(2, 1)]);
+        assert_eq!(plan_direct_table_slots(&native, &p, &resources, &baseline, 2), vec![(2, 1), (2, 0)]);
+        baseline.user_data.push(UserData { index: 27, slot: 3, root: RootType::Constants, dword: 0 });
+        baseline.root_srvs.push(1);
+        assert_eq!(plan_direct_table_slots(&native, &p, &resources, &baseline, 2).len(), 2);
+        resources.scalar.push(((0, 3), Address { param: 0, offset: 64, dynamic: Some(Value(0)) }));
+        resources.descriptors.push(Descriptor { site: (0, 3), role: Role::Resource, source: Source::Loaded { load: (0, 3), first: 0 } });
+        assert!(plan_direct_table_slots(&native, &p, &resources, &baseline, 2).is_empty());
+        let structured = crate::structure::structure(&p).expect("single block");
+        let io = crate::io::Io { inputs: Vec::new(), interps: Vec::new(), exports: Vec::new(), initialized_sgprs: None };
+        let parts = super::Parts { native: &native, p: &p, st: &structured, io: &io, res: &resources, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+        let bad = Default::default();
+        let ask = Default::default();
+        let together = Default::default();
+        let wavewise = Default::default();
+        let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[(2, 1)]);
+        let word = lower.heap_index((0, 1), 0, false).expect("direct fixed entry");
+        assert!(lower.s.root_srvs.iter().all(|&(slot, _)| slot != SLOT_TABLES));
+        assert!(lower.user_reads.values().any(|u| u.root == RootType::Other(crate::emit::USER_TABLE_WORD) && u.slot == 2 && u.dword == 8));
+        assert!(lower.user_reads.values().all(|u| u.root != RootType::Table));
+        lower.note_slot(&Source::Loaded { load: (0, 1), first: 0 });
+        assert!(lower.slot_entries.contains(&(2, 1)));
+        let _ = lower.in_heap(word, false);
+        assert_eq!(stage_root_budget(HwStage::Ps) + stage_root_budget(HwStage::Vs), 62);
+        assert_eq!(stage_root_budget(HwStage::Ps) + stage_root_budget(HwStage::Ms), 62);
+        assert_eq!(stage_root_budget(HwStage::Cs), 60);
+    }
+
+    #[test]
+    fn graphics_cbvs_follow_caps_ranking_and_bounded_view_guard() {
+        use crate::emit::{UserData, with_test_gfx_cbvs};
+        use crate::ir::{Block, Exit, Program};
+        use crate::native::{HwStage, NativeProgram, RootParam, RootType, StageIo};
+        use crate::resource::Resources;
+        assert!(super::scalar_view_cbv_fits(0, 1));
+        assert!(super::scalar_view_cbv_fits(65532, 1));
+        assert!(!super::scalar_view_cbv_fits(65532, 2));
+        assert!(!super::scalar_view_cbv_fits(2, 1));
+        assert!(!super::scalar_view_cbv_fits(-4, 1));
+        assert!(!super::scalar_view_cbv_fits(0, u32::MAX));
+        let p = Program {
+            wave64: false, vgprs: 0,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts: Vec::new(), exit: Exit::End }],
+            inputs: Vec::new(),
+        };
+        let st = crate::structure::structure(&p).unwrap();
+        let io = crate::io::Io { inputs: Vec::new(), interps: Vec::new(), exports: Vec::new(), initialized_sgprs: None };
+        let res = Resources::default();
+        for stage in [HwStage::Ps, HwStage::Ms, HwStage::Vs] {
+            let native = NativeProgram {
+                stage, wave64: false, vgprs: 0,
+                layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 2 }],
+                used: Vec::new(), io: StageIo::None, code: Vec::new(),
+            };
+            let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+            let bad = Default::default();
+            let ask = Default::default();
+            let together = Default::default();
+            let wavewise = Default::default();
+            with_test_gfx_cbvs(2, false, || {
+                let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                lower.gfx_rank = vec![(2, 1), (2, 0), (2, 2)];
+                assert!(lower.table_cbv(0, 2, false).is_none());
+                assert!(lower.table_cbv(0, 1, false).is_some());
+                assert!(lower.table_cbv(0, 0, false).is_some());
+                assert!(lower.current_root_dwords() <= stage_root_budget(stage));
+                assert!(lower.table_cbv(0, 2, false).is_none());
+            });
+            with_test_gfx_cbvs(6, true, || {
+                let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                lower.gfx_rank = (0..7).map(|entry| (2, entry)).collect();
+                for entry in 0..6 {
+                    assert!(lower.table_cbv(0, entry, entry % 2 != 0).is_some());
+                }
+                assert!(lower.table_cbv(0, 6, true).is_none());
+                assert_eq!(lower.table_cbvs.len(), 6);
+            });
+            with_test_gfx_cbvs(0, true, || {
+                let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                lower.gfx_rank = vec![(2, 0)];
+                assert!(lower.table_cbv(0, 0, false).is_none());
+                assert!(lower.table_cbv(0, 0, true).is_some());
+                let mut bounded = super::super::by_hash::current_lowering();
+                bounded.bounded_scalar_reads = true;
+                let _guard = super::super::by_hash::enter_lowering(bounded);
+                let mut bounded_lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                bounded_lower.gfx_rank = vec![(2, 0)];
+                assert!(bounded_lower.table_cbv(0, 0, true).is_none());
+            });
+            with_test_gfx_cbvs(2, false, || {
+                let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                lower.gfx_rank = vec![(2, 0)];
+                let index = stage_root_budget(stage) - 1;
+                lower.user_reads.insert(index, UserData { index, slot: 3, root: RootType::Constants, dword: 0 });
+                assert!(lower.table_cbv(0, 0, false).is_none());
+            });
+            with_test_gfx_cbvs(0, false, || {
+                let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+                lower.gfx_rank = vec![(2, 0)];
+                assert!(lower.table_cbv(0, 0, false).is_none());
+                assert!(lower.table_cbv(0, 0, true).is_none());
+            });
+        }
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 0,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 2 }],
+            used: Vec::new(), io: StageIo::None, code: Vec::new(),
+        };
+        let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+        let bad = Default::default();
+        let ask = Default::default();
+        let together = Default::default();
+        let wavewise = Default::default();
+        super::super::with_test_compute_cbvs(2, || super::super::without_direct_table_slots(|| {
+            let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+            assert!(lower.table_cbv(0, 0, false).is_some());
+        }));
+    }
+
+    #[test]
+    fn guarded_if_else_uses_pre_region_values_and_valid_phis() {
+        use crate::emit::{GuardRegions, OptMode, with_test_track2};
+        use crate::emit::bitcode::Term;
+        use crate::gfx10::{Encoding, Fields, Instruction, Operand, Valu};
+        use crate::ir::{Block, Exit, Inst, Program, Reg, Value};
+        use crate::native::{HwStage, NativeProgram, StageIo};
+        use crate::resource::Resources;
+        use crate::structure::Atom;
+
+        fn mov(old: Value, new: Value, source: Operand) -> Inst {
+            Inst {
+                machine: Instruction { offset: 0, encoding: Encoding::Vop1, opcode: 1, words: Vec::new() },
+                fields: Fields::Valu(Valu { dst: Some(Operand::Vector { reg: 0, dwords: 1 }), src: vec![source], ..Valu::default() }),
+                reads: vec![(Reg::V(0), old)], writes: vec![(Reg::V(0), new)],
+            }
+        }
+        let v = |n| Value(n);
+        let one = Operand::Const(129);
+        let two = Operand::Const(130);
+        let vgpr = Operand::Vector { reg: 0, dwords: 1 };
+        let p = Program {
+            wave64: false, vgprs: 1,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(),
+                insts: vec![mov(v(10), v(1), one), mov(v(1), v(2), two), mov(v(2), v(3), vgpr), mov(v(3), v(4), vgpr),
+                    Inst { machine: Instruction { offset: 4, encoding: Encoding::Sopp, opcode: 1, words: Vec::new() }, fields: Fields::Sopp { imm: 0 }, reads: vec![(Reg::V(0), v(2)), (Reg::V(1), v(4))], writes: Vec::new() }],
+                exit: Exit::End }],
+            inputs: Vec::new(),
+        };
+        let native = NativeProgram { stage: HwStage::Vs, wave64: false, vgprs: 1, layout: Vec::new(), used: Vec::new(), io: StageIo::None, code: Vec::new() };
+        let mut st = crate::structure::structure(&p).unwrap();
+        let g = st.bools.test_atom(Atom::Uniform(v(20)));
+        let not_g = st.bools.test_not(g);
+        st.guards[0] = vec![Some(g), Some(g), Some(not_g), Some(not_g), None];
+        let io = crate::io::Io { inputs: Vec::new(), interps: Vec::new(), exports: Vec::new(), initialized_sgprs: None };
+        let res = Resources::default();
+        let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+        let bad = Default::default();
+        let ask = Default::default();
+        let together = Default::default();
+        let wavewise = Default::default();
+        with_test_track2(GuardRegions { mode: OptMode::On, threshold: None }, OptMode::Off, 256, || {
+            let lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+            assert!(lower.guard_region(0, 0).is_none());
+            super::with_lane_pairs(|| assert!(lower.guard_region(0, 0).is_some()));
+        });
+        with_test_track2(GuardRegions { mode: OptMode::Verify, threshold: Some(4) }, OptMode::Off, 256, || {
+            let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+            let initial = lower.s.m.i32(42);
+            let condition = lower.s.m.i32(1);
+            lower.vals.insert(v(10), super::Val::I32(initial));
+            lower.vals.insert(v(20), super::Val::I32(condition));
+            let region = lower.guard_region(0, 0).expect("profitable region");
+            assert_eq!((region.middle, region.end), (2, 4));
+            let head = lower.cur;
+            assert_eq!(lower.emit_guard_region(0, region).ok(), Some(4));
+            let Term::CondBr(_, then_block, else_block) = lower.s.m.term(head).unwrap() else { panic!("branch") };
+            let super::Val::I32(first) = lower.vals[&v(2)] else { panic!("then phi") };
+            let super::Val::I32(second) = lower.vals[&v(4)] else { panic!("else phi") };
+            for value in [v(1), v(3)] {
+                let super::Val::I32(phi) = lower.vals[&value] else { panic!("internal value phi") };
+                assert!(lower.s.m.phi_parts(phi).is_some());
+            }
+            let first = lower.s.m.phi_parts(first).unwrap();
+            let second = lower.s.m.phi_parts(second).unwrap();
+            assert_eq!(first[0].1, then_block);
+            assert_eq!(first[1], (initial, else_block));
+            assert_eq!(second[0], first[0]);
+            assert_eq!(second[1], (initial, else_block));
+            lower.s.m.terminate(lower.cur, Term::Ret);
+            assert!(lower.s.m.well_formed().is_ok());
+        });
+        st.guards[0] = vec![Some(g), Some(g), Some(g), Some(g), None];
+        let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+        with_test_track2(GuardRegions { mode: OptMode::Verify, threshold: Some(4) }, OptMode::Off, 256, || {
+            let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+            let initial = lower.s.m.i32(42);
+            let condition = lower.s.m.i32(1);
+            lower.vals.insert(v(10), super::Val::I32(initial));
+            lower.vals.insert(v(20), super::Val::I32(condition));
+            let region = lower.guard_region(0, 0).expect("single if");
+            assert!(region.otherwise.is_none());
+            let head = lower.cur;
+            assert_eq!(lower.emit_guard_region(0, region).ok(), Some(4));
+            assert!(matches!(lower.s.m.term(head), Some(Term::CondBr(_, _, join)) if join == lower.cur));
+            lower.s.m.terminate(lower.cur, Term::Ret);
+            assert!(lower.s.m.well_formed().is_ok());
+        });
+    }
+
+    #[test]
+    fn guarded_if_else_bridges_only_an_exec_mask_transition() {
+        use crate::emit::{GuardRegions, OptMode, with_test_track2};
+        use crate::ir::{Reg, Value};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        let words: [u32; 28] = [
+            0xbe82_0380, 0xbe83_0380, 0x3402_0082, 0x7e04_0300,
+            0x3606_0081, 0x7d84_0680, 0xbe84_3c6a,
+            0x4a04_0481, 0x4a04_0481, 0x4a04_0481, 0x4a04_0481,
+            0x4a04_0481, 0x4a04_0481, 0x4a04_0481, 0x4a04_0481,
+            0x8a7e_6a04,
+            0x4a04_0482, 0x4a04_0482, 0x4a04_0482, 0x4a04_0482,
+            0x4a04_0482, 0x4a04_0482, 0x4a04_0482, 0x4a04_0482,
+            0xbefe_0304, 0xe070_1000, 0x8000_0201, 0xbf81_0000,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 4,
+            layout: vec![RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }],
+            used: vec![UsedResource { kind: ResourceType::Uav, root: RootType::Descriptor, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0 }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 4, threads: [64, 1, 1] }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+        let (block, middle) = p.blocks.iter().enumerate().find_map(|(b, block)| {
+            block.insts.iter().position(|i| i.name() == "s_andn2_b32").map(|i| (b, i))
+        }).unwrap();
+        let transition = &p.blocks[block].insts[middle];
+        assert!(super::region_mask_transition(transition, false));
+        assert!(!super::region_mask_transition(transition, true));
+        let mut other_write = transition.clone();
+        other_write.writes.push((Reg::S(8), Value(9999)));
+        assert!(!super::region_mask_transition(&other_write, false));
+        let mut vector_read = transition.clone();
+        vector_read.reads.push((Reg::V(2), Value(9999)));
+        assert!(!super::region_mask_transition(&vector_read, false));
+        let bad = Default::default();
+        let ask = Default::default();
+        let together = Default::default();
+        let wavewise = Default::default();
+        with_test_track2(GuardRegions { mode: OptMode::Verify, threshold: None }, OptMode::Off, 256, || {
+            let lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+            let region = lower.guard_region(block, middle - 8).expect("complementary region");
+            assert!(region.otherwise.is_some());
+            assert_eq!((region.middle, region.else_start, region.end), (middle, middle + 1, middle + 9));
+        });
+    }
+
+    #[test]
+    fn guarded_region_safety_rejects_scalar_cross_lane_and_implicit_derivatives() {
+        use crate::gfx10::{Cache, Encoding, Fields, Instruction, Operand, Valu};
+        use crate::ir::{Inst, Reg, Value};
+        let vector = Operand::Vector { reg: 0, dwords: 1 };
+        let valu = |opcode, writes| Inst {
+            machine: Instruction { offset: 0, encoding: Encoding::Vop1, opcode, words: Vec::new() },
+            fields: Fields::Valu(Valu { dst: Some(vector), ..Valu::default() }),
+            reads: Vec::new(), writes,
+        };
+        assert_eq!(super::region_instruction(&valu(1, vec![(Reg::V(0), Value(1))]), true), Some(false));
+        assert_eq!(super::region_instruction(&valu(1, vec![(Reg::S(106), Value(1))]), false), None);
+        assert_eq!(super::region_instruction(&valu(2, vec![(Reg::V(0), Value(1))]), false), None);
+        let image = |opcode| Inst {
+            machine: Instruction { offset: 0, encoding: Encoding::Mimg, opcode, words: Vec::new() },
+            fields: Fields::Image { data: vector, addr: vec![vector], rsrc: vector, sampler: None, dmask: 1, dim: 1, unorm: false, r128: false, a16: false, d16: false, tfe: false, lwe: false, cache: Cache::default() },
+            reads: Vec::new(), writes: vec![(Reg::V(0), Value(1))],
+        };
+        assert_eq!(super::region_instruction(&image(0x20), true), None);
+        assert_eq!(super::region_instruction(&image(0x24), true), Some(true));
+        assert_eq!(super::region_instruction(&image(0), true), Some(true));
+        let scalar = Inst {
+            machine: Instruction { offset: 0, encoding: Encoding::Sop1, opcode: 0, words: Vec::new() },
+            fields: Fields::Sop { dst: None, src: Vec::new(), imm: None },
+            reads: Vec::new(), writes: Vec::new(),
+        };
+        assert_eq!(super::region_instruction(&scalar, false), None);
+    }
+
+    #[test]
+    fn two_guarded_memory_operations_are_profitable() {
+        use crate::emit::{GuardRegions, OptMode, with_test_track2};
+        use crate::emit::bitcode::{Term, V};
+        use crate::gfx10::{Cache, Encoding, Fields, Instruction, Operand, Valu};
+        use crate::ir::{Block, Exit, Inst, Program, Reg, Value};
+        use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        use crate::resource::{Address, Descriptor, Resources, Role, Source};
+        let vector = Operand::Vector { reg: 0, dwords: 1 };
+        let load = |n| Inst {
+            machine: Instruction { offset: 0, encoding: Encoding::Mubuf, opcode: 0x0c, words: Vec::new() },
+            fields: Fields::Buffer { data: Some(vector), addr: vector, rsrc: vector, soffset: Operand::Const(128), offset: 0, offen: false, idxen: false, format: None, lds: false, tfe: false, cache: Cache::default() },
+            reads: Vec::new(), writes: vec![(Reg::V(0), Value(n))],
+        };
+        let mut insts = vec![load(1), load(2)];
+        for n in 10..14 {
+            insts.push(Inst {
+                machine: Instruction { offset: 0, encoding: Encoding::Vop1, opcode: 1, words: Vec::new() },
+                fields: Fields::Valu(Valu { dst: Some(vector), src: vec![Operand::Const(129)], ..Valu::default() }),
+                reads: Vec::new(), writes: vec![(Reg::V(0), Value(n))],
+            });
+        }
+        let p = Program { wave64: false, vgprs: 1, blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(), insts, exit: Exit::End }], inputs: Vec::new() };
+        let native = NativeProgram {
+            stage: HwStage::Vs, wave64: false, vgprs: 1,
+            layout: vec![RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 2 }],
+            used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Descriptor, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 2 }],
+            io: StageIo::None, code: Vec::new(),
+        };
+        let mut st = crate::structure::structure(&p).unwrap();
+        let guard = st.bools.test_atom(crate::structure::Atom::Uniform(Value(3)));
+        st.guards[0] = vec![Some(guard); 6];
+        let io = crate::io::Io { inputs: Vec::new(), interps: Vec::new(), exports: Vec::new(), initialized_sgprs: None };
+        let mut res = Resources::default();
+        for i in 0..2 {
+            res.descriptors.push(Descriptor { site: (0, i), role: Role::Resource,
+                source: Source::Built { address: Address { param: 0, offset: 0, dynamic: None }, bits: 0, words: [0, 0] } });
+        }
+        let parts = super::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+        let bad = Default::default();
+        let ask = Default::default();
+        let together = Default::default();
+        let wavewise = Default::default();
+        with_test_track2(GuardRegions { mode: OptMode::On, threshold: Some(64) }, OptMode::Off, 256, || {
+            let mut lower = super::Lower::new(&parts, &bad, &ask, &together, &wavewise, 16, &[]);
+            let condition = lower.s.m.i32(1);
+            lower.vals.insert(Value(3), super::Val::I32(condition));
+            let region = lower.guard_region(0, 0).expect("memory region");
+            assert_eq!(region.end, 6);
+            let head = lower.cur;
+            assert_eq!(lower.emit_guard_region(0, region).ok(), Some(6));
+            assert!(matches!(lower.s.m.term(head), Some(Term::CondBr(_, _, _))));
+            assert_eq!(lower.s.m.block_count(), 3);
+            assert!(matches!(lower.vals.get(&Value(1)), Some(super::Val::I32(V::Inst(_)))));
+            assert!(matches!(lower.vals.get(&Value(2)), Some(super::Val::I32(V::Inst(_)))));
+            lower.s.m.terminate(lower.cur, Term::Ret);
+            assert!(lower.s.m.well_formed().is_ok());
+            let dxil = lower.s.finish();
+            let container = crate::Container::parse(&dxil).unwrap();
+            assert_eq!(&container.part(crate::FourCC::DXIL).unwrap().data[8..12], b"DXIL");
+        });
+    }
+
+    #[test]
+    fn direct_plan_omits_promoted_scalar_view_only_for_eligible_reads() {
+        use crate::emit::{SLOT_TABLES, UserData, with_test_gfx_cbvs};
+        use crate::gfx10::{Cache, Encoding, Fields, Instruction, Operand, NULL};
+        use crate::ir::{Block, Exit, Inst, Program};
+        use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        use crate::resource::{Address, Descriptor, Resources, Role, Source};
+        let mut p = Program {
+            wave64: false, vgprs: 0,
+            blocks: vec![Block { offset: 0, preds: Vec::new(), phis: Vec::new(),
+                insts: vec![Inst {
+                    machine: Instruction { offset: 0, encoding: Encoding::Smem, opcode: 8, words: Vec::new() },
+                    fields: Fields::Smem { data: Some(Operand::Scalar { code: 0, dwords: 1 }), base: Operand::Scalar { code: 0, dwords: 4 }, offset: 0, soffset: Operand::Scalar { code: NULL, dwords: 1 }, cache: Cache::default() },
+                    reads: Vec::new(), writes: Vec::new(),
+                }], exit: Exit::End }],
+            inputs: Vec::new(),
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ps, wave64: false, vgprs: 0,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 2 }],
+            used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 8, user_data: 0, slot: 2 }],
+            io: StageIo::None, code: Vec::new(),
+        };
+        let mut res = Resources::default();
+        res.scalar.push(((0, 0), Address { param: 0, offset: 0, dynamic: None }));
+        res.descriptors.push(Descriptor { site: (0, 0), role: Role::Resource, source: Source::Loaded { load: (0, 0), first: 0 } });
+        let baseline = super::Lowered {
+            dxil: Vec::new(), cmp_samplers: 0, root_cbvs: vec![0x80], root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(), half_views: Vec::new(), half_accesses: 0, constant_reads: Vec::new(),
+            table_cbvs: vec![(0x80, 2, 0)], slot_views: Vec::new(), lds_meetings: [0; 2],
+            user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 }],
+            samplers: Vec::new(), wave_size: None, mesh_class: None, mesh_shape: None,
+            f16_sites: Default::default(),
+        };
+        with_test_gfx_cbvs(6, true, || {
+            assert!(plan_direct_table_slots(&native, &p, &res, &baseline, 4).is_empty());
+            if let Fields::Smem { offset, .. } = &mut p.blocks[0].insts[0].fields {
+                *offset = 65536;
+            }
+            assert_eq!(plan_direct_table_slots(&native, &p, &res, &baseline, 4), vec![(2, 0)]);
+        });
     }
 }
