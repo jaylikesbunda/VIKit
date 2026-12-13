@@ -588,6 +588,14 @@ export function Settings({ settings, hardware, cacheStats, victory, runtimes, ac
                       <div className="flex w-80 items-center gap-2"><input type="number" min={1} max={4096} value={draft.dstorageCacheGb} onChange={(e) => set({ dstorageCacheGb: Number(e.target.value) })} className={inputClass} /><span className="text-xs text-mist-500">GB</span></div>
                     </Row>
                   )}
+                  {isLarp && (
+                    <ToggleRow checked={draft.saveBackupEnabled} onChange={(saveBackupEnabled) => set({ saveBackupEnabled })} label="Back up saves before launch" description="Writes a full automatic save archive before the runtime starts. Failure is logged but does not stop the game." />
+                  )}
+                  {isLarp && (
+                    <Row label="Save backups kept" description="Older automatic save archives are removed after a successful backup.">
+                      <div className="flex w-80 items-center gap-2"><input type="number" min={1} max={50} value={draft.saveBackupKeep} onChange={(e) => set({ saveBackupKeep: Number(e.target.value) })} className={inputClass} /><span className="text-xs text-mist-500">archives</span></div>
+                    </Row>
+                  )}
                 </Group>
               </Section>
               <Section title="Open folder">

@@ -19,6 +19,13 @@ import type {
   RuntimeProfile,
   RuntimeStatusEntry,
   ScanCandidate,
+  SaveOverview,
+  SaveContainerSelector,
+  SaveConflictChoice,
+  ImportResult,
+  ExternalSaveLocation,
+  ArchiveWriteResult,
+  ArchiveInspection,
   TitlePackStatus,
   UltrawideOptions,
   UpscalerStatus,
@@ -127,6 +134,22 @@ const realApi = {
   openConfigFolder: () => invoke<void>('open_config_folder'),
   getSaveDir: (gameId: string) => invoke<string>('get_save_dir', { gameId }),
   openSavesFolder: (gameId: string) => invoke<void>('open_saves_folder', { gameId }),
+  getSaveOverview: (gameId: string) => invoke<SaveOverview>('get_save_overview', { gameId }),
+  backupGameSaves: (gameId: string, destination: string, containers?: SaveContainerSelector[] | null, includeTitleData?: boolean) =>
+    invoke<ArchiveWriteResult>('backup_game_saves', { gameId, destination, containers: containers ?? null, includeTitleData: includeTitleData ?? null }),
+  exportSaveContainer: (gameId: string, container: SaveContainerSelector, destination: string) =>
+    invoke<ArchiveWriteResult>('export_save_container', { gameId, container, destination }),
+  inspectSaveArchive: (gameId: string, path: string) =>
+    invoke<ArchiveInspection>('inspect_save_archive', { gameId, path }),
+  importSaveArchive: (gameId: string, path: string, conflictChoice: SaveConflictChoice) =>
+    invoke<ImportResult>('import_save_archive', { gameId, path, conflictChoice }),
+  deleteSaveContainer: (gameId: string, container: SaveContainerSelector) =>
+    invoke<void>('delete_save_container', { gameId, container }),
+  discoverGameSaves: (gameId: string) =>
+    invoke<ExternalSaveLocation[]>('discover_game_saves', { gameId }),
+  importExternalSaves: (gameId: string, sourcePath: string, conflictChoice: SaveConflictChoice) =>
+    invoke<ImportResult>('import_external_saves', { gameId, sourcePath, conflictChoice }),
+  openSaveBackupsFolder: (gameId: string) => invoke<void>('open_save_backups_folder', { gameId }),
   copyDiagnostics: (gameId: string) => invoke<string>('copy_diagnostics', { gameId }),
   inspectTitlePack: (path: string | null) =>
     invoke<TitlePackStatus>('inspect_title_pack', { path }),
@@ -141,7 +164,7 @@ function mockGame(id: string, title: string, addedDaysAgo: number, playedAgo: nu
     metadata: prepared ? { steamAppId: null, description: 'A short store description appears here once metadata has been fetched for this title.', developers: ['Example Studio'], publishers: ['Example Publisher'], releaseDate: 'Mar 3, 2025', genres: ['Action', 'Adventure'], website: null, fetchedAt: now } : null,
     addedAt: now - addedDaysAgo * 86400, lastPlayedAt: playedAgo == null ? null : now - playedAgo, playtimeSeconds: playtime,
     preparedShadersAt: prepared ? now - 86400 : null, preparedWarmUsedAt: prepared ? now - 80000 : null, preparedWarmFullAt: null,
-    runtimeOverride: null, titlePackDirOverride: null, profileOverride: null, resolutionOverride: null, displayRefreshOverride: null, fpsCapOverride: null, renderScaleOverride: null, rayTracingOverride: null, dlssModeOverride: null, dlssPresetOverride: null, fsrSharpnessOverride: null, frameGenOverride: null, frameGenMultiplierOverride: null, menuOverride: null, upscalerOverride: null, frameGenModeOverride: null, textureDetailOverride: null, cardBudgetMbOverride: null, borderlessOverride: null, motionBlurOverride: null, disableVignetteOverride: null, weatherFixOverride: null, dualsenseOverride: null, suppressSdlRumbleOverride: null, fastWarmOverride: null, dstorageCacheGbOverride: null, saveDataDirOverride: null, perfHudOverride: null, psoBlobsOverride: null, dstorageStoreOverride: null, reflexModeOverride: null, sdlPadsOverride: null, envOverrides: {},
+    runtimeOverride: null, titlePackDirOverride: null, profileOverride: null, resolutionOverride: null, displayRefreshOverride: null, fpsCapOverride: null, renderScaleOverride: null, rayTracingOverride: null, dlssModeOverride: null, dlssPresetOverride: null, fsrSharpnessOverride: null, frameGenOverride: null, frameGenMultiplierOverride: null, menuOverride: null, upscalerOverride: null, frameGenModeOverride: null, textureDetailOverride: null, cardBudgetMbOverride: null, borderlessOverride: null, motionBlurOverride: null, disableVignetteOverride: null, weatherFixOverride: null, dualsenseOverride: null, suppressSdlRumbleOverride: null, fastWarmOverride: null, dstorageCacheGbOverride: null, saveDataDirOverride: null, saveBackupEnabledOverride: null, saveBackupKeepOverride: null, perfHudOverride: null, psoBlobsOverride: null, dstorageStoreOverride: null, reflexModeOverride: null, sdlPadsOverride: null, envOverrides: {},
   };
 }
 
@@ -188,6 +211,8 @@ const browserConfig: LauncherConfig = {
     fastWarm: true,
     dstorageCacheGb: 64,
     saveDataDir: null,
+    saveBackupEnabled: false,
+    saveBackupKeep: 5,
     perfHud: false,
     psoBlobs: true,
     dstorageStore: true,
@@ -319,6 +344,21 @@ const browserApi: typeof realApi = {
   },
   getSaveDir: async () => 'Browser preview saves',
   openSavesFolder: async () => { throw new Error('Opening the saves folder requires the desktop app.'); },
+  getSaveOverview: async () => ({
+    titleId: '00000000', dataDir: 'Browser preview saves', titleDir: 'Browser preview saves/00000000', backupDir: 'Browser preview saves/00000000/save-backups', running: false,
+    containers: [{ userId: '0009000000000001', serviceConfigId: 'default', containerName: 'savegame', displayName: 'Story progress', version: 7, sizeBytes: 1048576, modifiedAt: Math.floor(Date.now() / 1000) - 3600, blobCount: 2 }],
+    totalSizeBytes: 1048576, backupCount: 1, backupBytes: 524288,
+    backups: [{ path: 'Browser preview backups/example.viksaves', createdAt: Math.floor(Date.now() / 1000) - 7200, sizeBytes: 524288, valid: true }],
+    lastBackupAt: Math.floor(Date.now() / 1000) - 7200,
+  }),
+  backupGameSaves: async () => ({ path: 'Browser preview backup.viksaves', bytes: 524288, containers: 1, storageFiles: 1 }),
+  exportSaveContainer: async () => ({ path: 'Browser preview export.viksaves', bytes: 524288, containers: 1, storageFiles: 0 }),
+  inspectSaveArchive: async () => { throw new Error('Archive inspection requires the desktop app.'); },
+  importSaveArchive: async () => { throw new Error('Save import requires the desktop app.'); },
+  deleteSaveContainer: async () => { throw new Error('Save deletion requires the desktop app.'); },
+  discoverGameSaves: async () => [],
+  importExternalSaves: async () => { throw new Error('Save import requires the desktop app.'); },
+  openSaveBackupsFolder: async () => { throw new Error('Opening the backup folder requires the desktop app.'); },
   copyDiagnostics: async (gameId) => `VIKit Launcher diagnostics\nbrowser preview\n${gameId}`,
   inspectTitlePack: async (path) => ({
     path,

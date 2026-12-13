@@ -199,6 +199,96 @@ export interface CatalogFetchResult {
   errors: string[];
 }
 
+export type SaveConflictChoice = 'replace' | 'keepBoth' | 'skip';
+
+export interface SaveContainerSelector {
+  userId: string;
+  serviceConfigId: string;
+  containerName: string;
+}
+
+export interface SaveContainerInfo extends SaveContainerSelector {
+  displayName: string;
+  version: number;
+  sizeBytes: number;
+  modifiedAt: number | null;
+  blobCount: number;
+}
+
+export interface SaveBackupInfo {
+  path: string;
+  createdAt: number;
+  sizeBytes: number;
+  valid: boolean;
+}
+
+export interface SaveOverview {
+  titleId: string;
+  dataDir: string;
+  titleDir: string;
+  backupDir: string;
+  containers: SaveContainerInfo[];
+  totalSizeBytes: number;
+  backupCount: number;
+  backupBytes: number;
+  backups: SaveBackupInfo[];
+  lastBackupAt: number | null;
+  running: boolean;
+}
+
+export interface ArchiveWriteResult {
+  path: string;
+  bytes: number;
+  containers: number;
+  storageFiles: number;
+}
+
+export interface ImportContainerSummary extends SaveContainerSelector {
+  displayName: string;
+  version: number;
+  blobCount: number;
+  sizeBytes: number;
+  conflict: boolean;
+}
+
+export interface ArchiveInspection {
+  path: string;
+  kind: string;
+  titleId: string;
+  createdAt: number;
+  launcherVersion: string;
+  titleExeBlake3: string | null;
+  containers: ImportContainerSummary[];
+  containerCount: number;
+  conflictCount: number;
+  totalBytes: number;
+  includesStorage: boolean;
+  includesSettings: boolean;
+  storageFileCount: number;
+}
+
+export interface ImportResult {
+  importedContainers: number;
+  skippedContainers: number;
+  renamedContainers: number;
+  bytesWritten: number;
+  backupPath: string | null;
+  copiedStorage: boolean;
+  copiedSettings: boolean;
+}
+
+export interface ExternalSaveLocation {
+  source: string;
+  root: string;
+  path: string;
+  current: boolean;
+  containerCount: number;
+  totalSizeBytes: number;
+  newestModifiedAt: number | null;
+  storageBytes: number;
+  hasSettings: boolean;
+}
+
 export interface GlobalSettings {
   victoryPath: string | null;
   cacheDir: string | null;
@@ -244,6 +334,8 @@ export interface GlobalSettings {
   fastWarm: boolean;
   dstorageCacheGb: number;
   saveDataDir: string | null;
+  saveBackupEnabled: boolean;
+  saveBackupKeep: number;
   perfHud: boolean;
   psoBlobs: boolean;
   dstorageStore: boolean;
@@ -314,6 +406,8 @@ export interface GameEntry {
   fastWarmOverride: boolean | null;
   dstorageCacheGbOverride: number | null;
   saveDataDirOverride: string | null;
+  saveBackupEnabledOverride: boolean | null;
+  saveBackupKeepOverride: number | null;
   perfHudOverride: boolean | null;
   psoBlobsOverride: boolean | null;
   dstorageStoreOverride: boolean | null;

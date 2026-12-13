@@ -5,6 +5,7 @@ import { clsx } from '../utils';
 import { EnvEditor } from './EnvEditor';
 import { Card, Group, PathInput, Row, Section, Segmented } from './form';
 import { Icon, type IconName } from './Icon';
+import { SavesPanel } from './SavesPanel';
 import { Button, IconButton, inputClass, labelClass, selectClass } from './ui';
 
 interface Props {
@@ -26,12 +27,13 @@ const emptyMetadata: GameMetadata = {
   fetchedAt: null,
 };
 
-type Cat = 'details' | 'files' | 'display' | 'upscaling' | 'framegen' | 'picture' | 'input' | 'environment';
+type Cat = 'details' | 'files' | 'saves' | 'display' | 'upscaling' | 'framegen' | 'picture' | 'input' | 'environment';
 type OverrideKey = Extract<keyof GameEntry, `${string}Override`>;
 
 const cats: Array<{ key: Cat; label: string; icon: IconName; hint: string; keys: OverrideKey[]; larpOnly?: boolean }> = [
   { key: 'details', label: 'Details', icon: 'info', hint: 'Shown in the library and on the game page.', keys: [] },
   { key: 'files', label: 'Files & runtime', icon: 'folder', hint: 'What VIKit runs and where it keeps the game’s data.', keys: ['runtimeOverride', 'profileOverride', 'titlePackDirOverride', 'saveDataDirOverride', 'fastWarmOverride'] },
+  { key: 'saves', label: 'Saves', icon: 'drive', hint: 'Inspect, back up, restore, share and import save containers.', keys: ['saveBackupEnabledOverride', 'saveBackupKeepOverride'] },
   { key: 'display', label: 'Display', icon: 'monitor', hint: 'The display mode the title sees.', keys: ['resolutionOverride', 'displayRefreshOverride', 'borderlessOverride'] },
   { key: 'upscaling', label: 'Upscaling', icon: 'bolt', hint: 'Render size and the upscaler that fills the output.', keys: ['upscalerOverride', 'dlssModeOverride', 'dlssPresetOverride', 'renderScaleOverride', 'fsrSharpnessOverride'] },
   { key: 'framegen', label: 'Frame generation', icon: 'gauge', hint: 'Generated frames, latency and the frame cap.', keys: ['frameGenModeOverride', 'frameGenOverride', 'frameGenMultiplierOverride', 'reflexModeOverride', 'fpsCapOverride'] },
@@ -184,6 +186,22 @@ export function GameSettingsModal({ game, runtimes, settings, onClose, onSave }:
                     )}
                   </Group>
                 </Section>
+              </div>
+            )}
+
+            {cat === 'saves' && (
+              <div className="space-y-8">
+                <Section title="Automatic backup settings">
+                  <Group>
+                    <Row label="Back up before launch" description="Writes a full archive before the runtime starts. Backup failure is logged but does not stop the launch." marked={draft.saveBackupEnabledOverride != null}>
+                      <Tri value={draft.saveBackupEnabledOverride} global={settings.saveBackupEnabled} onChange={(v) => patch({ saveBackupEnabledOverride: v })} />
+                    </Row>
+                    <Row label="Backups kept" description="Older automatic archives for this game are removed after a successful backup." marked={draft.saveBackupKeepOverride != null}>
+                      <Amount value={draft.saveBackupKeepOverride} global={String(settings.saveBackupKeep)} min={1} max={50} unit="archives" onChange={(v) => patch({ saveBackupKeepOverride: v })} />
+                    </Row>
+                  </Group>
+                </Section>
+                <SavesPanel gameId={game.id} />
               </div>
             )}
 

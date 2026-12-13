@@ -13,6 +13,7 @@ mod jobs;
 mod metadata;
 mod mods;
 mod runtime;
+mod saves;
 mod sha256;
 mod streamline_setup;
 mod util;
@@ -1130,6 +1131,235 @@ fn open_saves_folder(state: State<'_, AppState>, game_id: String) -> Result<(), 
     runtime::open_folder(&path)
 }
 
+fn save_context(config: &LauncherConfig, game: &GameEntry) -> Result<(PathBuf, u32), String> {
+    let title_id = saves::title_id_for_exe(&game.exe_path).ok_or_else(|| {
+        "could not read this game's title id from MicrosoftGame.config".to_string()
+    })?;
+    let profile = runtime::resolve_runtime_for_game(&config.settings, Some(game))
+        .and_then(|(_, profile)| profile);
+    Ok((
+        env::effective_save_data_dir(&config.settings, profile.as_ref(), game),
+        title_id,
+    ))
+}
+
+fn game_is_running(jobs: &jobs::ProcessManager, game_id: &str) -> bool {
+    jobs.list().iter().any(|job| {
+        job.game_id == game_id
+            && job.kind == jobs::JobKind::Run
+            && (job.status.active() || job.status == jobs::JobStatus::Paused)
+    })
+}
+
+fn save_context_for(
+    state: &AppState,
+    game_id: &str,
+) -> Result<(LauncherConfig, GameEntry, PathBuf, u32), String> {
+    let config = state.config.get();
+    let game = config
+        .games
+        .iter()
+        .find(|g| g.id == game_id)
+        .cloned()
+        .ok_or_else(|| "game not found".to_string())?;
+    let (root, title_id) = save_context(&config, &game)?;
+    Ok((config, game, root, title_id))
+}
+
+#[tauri::command]
+async fn get_save_overview(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<saves::SaveOverview, String> {
+    let (_, _, root, title_id) = save_context_for(&state, &game_id)?;
+    let running = game_is_running(&state.jobs, &game_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut overview = saves::scan_overview(&root, title_id);
+        overview.running = running;
+        overview
+    })
+    .await
+    .map_err(|e| format!("save scan failed: {e}"))
+}
+
+#[tauri::command]
+async fn backup_game_saves(
+    state: State<'_, AppState>,
+    game_id: String,
+    destination: String,
+    containers: Option<Vec<saves::SaveContainerSelector>>,
+    include_title_data: Option<bool>,
+) -> Result<saves::ArchiveWriteResult, String> {
+    let (_, game, root, title_id) = save_context_for(&state, &game_id)?;
+    let destination = normalize_path_input(&destination);
+    let include = include_title_data.unwrap_or(containers.is_none());
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::create_archive(
+            &root,
+            title_id,
+            Some(&game.exe_path),
+            &destination,
+            containers.as_deref(),
+            include,
+            if containers.is_some() {
+                "containers"
+            } else {
+                "full"
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("save backup failed: {e}"))?
+}
+
+#[tauri::command]
+async fn export_save_container(
+    state: State<'_, AppState>,
+    game_id: String,
+    container: saves::SaveContainerSelector,
+    destination: String,
+) -> Result<saves::ArchiveWriteResult, String> {
+    let (_, game, root, title_id) = save_context_for(&state, &game_id)?;
+    let destination = normalize_path_input(&destination);
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::create_archive(
+            &root,
+            title_id,
+            Some(&game.exe_path),
+            &destination,
+            Some(std::slice::from_ref(&container)),
+            false,
+            "container",
+        )
+    })
+    .await
+    .map_err(|e| format!("save export failed: {e}"))?
+}
+
+#[tauri::command]
+async fn inspect_save_archive(
+    state: State<'_, AppState>,
+    game_id: String,
+    path: String,
+) -> Result<saves::ArchiveInspection, String> {
+    let (_, _, root, title_id) = save_context_for(&state, &game_id)?;
+    let path = normalize_path_input(&path);
+    tauri::async_runtime::spawn_blocking(move || saves::inspect_archive(&root, title_id, &path))
+        .await
+        .map_err(|e| format!("save archive validation failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_save_archive(
+    state: State<'_, AppState>,
+    game_id: String,
+    path: String,
+    conflict_choice: saves::ConflictChoice,
+) -> Result<saves::ImportResult, String> {
+    saves::ensure_not_running(game_is_running(&state.jobs, &game_id))?;
+    let (_, game, root, title_id) = save_context_for(&state, &game_id)?;
+    mods::ensure_game_stopped(&game)?;
+    let path = normalize_path_input(&path);
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::import_archive(
+            &root,
+            title_id,
+            Some(&game.exe_path),
+            &path,
+            conflict_choice,
+        )
+    })
+    .await
+    .map_err(|e| format!("save import failed: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_save_container(
+    state: State<'_, AppState>,
+    game_id: String,
+    container: saves::SaveContainerSelector,
+) -> Result<(), String> {
+    saves::ensure_not_running(game_is_running(&state.jobs, &game_id))?;
+    let (_, game, root, title_id) = save_context_for(&state, &game_id)?;
+    mods::ensure_game_stopped(&game)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::delete_container(&root, title_id, &container)
+    })
+    .await
+    .map_err(|e| format!("save deletion failed: {e}"))?
+}
+
+fn discovery_candidates(
+    config: &LauncherConfig,
+    game: &GameEntry,
+    current: &PathBuf,
+) -> Vec<(String, PathBuf)> {
+    let mut out = vec![("Current location".to_string(), current.clone())];
+    out.push((
+        "Launcher default".to_string(),
+        config::default_config_dir().join("data").join(&game.id),
+    ));
+    if let Some(path) = &config.settings.save_data_dir {
+        out.push(("Configured global folder".to_string(), path.clone()));
+    }
+    if let Some(path) = &game.save_data_dir_override {
+        out.push(("Configured game folder".to_string(), path.clone()));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        out.push(("larp data".to_string(), local.join("larp").join("data")));
+        out.push((
+            "victory data".to_string(),
+            local.join("victory").join("data"),
+        ));
+    }
+    out
+}
+
+#[tauri::command]
+async fn discover_game_saves(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<Vec<saves::ExternalSaveLocation>, String> {
+    let (config, game, root, title_id) = save_context_for(&state, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::discover_locations(discovery_candidates(&config, &game, &root), &root, title_id)
+    })
+    .await
+    .map_err(|e| format!("save discovery failed: {e}"))
+}
+
+#[tauri::command]
+async fn import_external_saves(
+    state: State<'_, AppState>,
+    game_id: String,
+    source_path: String,
+    conflict_choice: saves::ConflictChoice,
+) -> Result<saves::ImportResult, String> {
+    saves::ensure_not_running(game_is_running(&state.jobs, &game_id))?;
+    let (_, game, root, title_id) = save_context_for(&state, &game_id)?;
+    mods::ensure_game_stopped(&game)?;
+    let source = normalize_path_input(&source_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        saves::import_external(
+            &root,
+            title_id,
+            Some(&game.exe_path),
+            &saves::title_dir(&source, title_id),
+            conflict_choice,
+        )
+    })
+    .await
+    .map_err(|e| format!("save import failed: {e}"))?
+}
+
+#[tauri::command]
+fn open_save_backups_folder(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    let (_, _, root, title_id) = save_context_for(&state, &game_id)?;
+    let path = saves::backup_dir(&root, title_id);
+    std::fs::create_dir_all(&path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+    runtime::open_folder(&path)
+}
+
 /// A short, plain-text bundle for the Copy diagnostics button: paths, the
 /// last job's command and its tail. Written to the clipboard by the UI.
 #[tauri::command]
@@ -1317,6 +1547,15 @@ fn main() {
             open_config_folder,
             get_save_dir,
             open_saves_folder,
+            get_save_overview,
+            backup_game_saves,
+            export_save_container,
+            inspect_save_archive,
+            import_save_archive,
+            delete_save_container,
+            discover_game_saves,
+            import_external_saves,
+            open_save_backups_folder,
             copy_diagnostics,
             inspect_title_pack,
             embedded_bundle_manifest,

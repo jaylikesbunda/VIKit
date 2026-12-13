@@ -94,6 +94,11 @@ See `NOTICE` for the summary.
   (SFL-Larp / larp `#3259`–`#3261`), and `tbuffer_load_format_d16` packing
   (Legend `e0d3a88`): adapted via `cuddlyblanket/larp-frontier`, GPL-3.0-or-later.
 
+## Launcher dependencies
+
+- **zip 2.6.1** (MIT): reads and writes the save-backup archives created by
+  the launcher. The MIT licence text is in `LICENSES/zip-2.6.1-LICENSE.txt`.
+
 ## Modification notice (GPL-3.0 section 5(a))
 
 For every adapted file in this repository:

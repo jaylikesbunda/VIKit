@@ -37,6 +37,9 @@ modification notices, and the GPL-3.0 §5(a) statements for adapted files are in
 
 ## Included Dependencies and Reference Data (MIT / Permissive)
 
+- **zip 2.6.1**: save-backup archive reading and writing in the launcher
+  (MIT). <https://github.com/zip-rs/zip2>; licence text in
+  `LICENSES/zip-2.6.1-LICENSE.txt`.
 - **AMD AddrLib** (GPUOpen-Drivers/pal): GFX10 swizzle patterns (MIT). Ported
   in `tools/detile` and `tools/texture-boot`; see `tools/detile/NOTICE.md` and
   `tools/texture-boot/NOTICE.md`.

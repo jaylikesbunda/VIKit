@@ -450,6 +450,12 @@ pub struct GlobalSettings {
     /// folder under the launcher data directory (kept across runtime switches).
     #[serde(default)]
     pub save_data_dir: Option<PathBuf>,
+    /// Back up save data before each launch.
+    #[serde(default)]
+    pub save_backup_enabled: bool,
+    /// Newest automatic save backups kept per game.
+    #[serde(default = "default_save_backup_keep")]
+    pub save_backup_keep: u32,
     /// Release performance HUD (`VICTORY_PERF_HUD=1`). Off by default; F10/F3 toggles.
     #[serde(default)]
     pub perf_hud: bool,
@@ -530,6 +536,10 @@ fn default_dstorage_cache_gb() -> u32 {
     64
 }
 
+fn default_save_backup_keep() -> u32 {
+    5
+}
+
 impl Default for GlobalSettings {
     fn default() -> Self {
         Self {
@@ -566,6 +576,8 @@ impl Default for GlobalSettings {
             fast_warm: true,
             dstorage_cache_gb: default_dstorage_cache_gb(),
             save_data_dir: None,
+            save_backup_enabled: false,
+            save_backup_keep: default_save_backup_keep(),
             perf_hud: false,
             pso_blobs: true,
             dstorage_store: true,
@@ -682,6 +694,10 @@ pub struct GameEntry {
     #[serde(default)]
     pub save_data_dir_override: Option<PathBuf>,
     #[serde(default)]
+    pub save_backup_enabled_override: Option<bool>,
+    #[serde(default)]
+    pub save_backup_keep_override: Option<u32>,
+    #[serde(default)]
     pub perf_hud_override: Option<bool>,
     #[serde(default)]
     pub pso_blobs_override: Option<bool>,
@@ -746,6 +762,8 @@ impl GameEntry {
             fast_warm_override: None,
             dstorage_cache_gb_override: None,
             save_data_dir_override: None,
+            save_backup_enabled_override: None,
+            save_backup_keep_override: None,
             perf_hud_override: None,
             pso_blobs_override: None,
             dstorage_store_override: None,
@@ -916,6 +934,9 @@ pub fn validate_settings(settings: &GlobalSettings) -> Result<(), String> {
     if settings.prepare_jobs.is_some_and(|n| n == 0 || n > 128) {
         return Err("prepare jobs must be between 1 and 128".into());
     }
+    if settings.save_backup_keep == 0 || settings.save_backup_keep > 50 {
+        return Err("automatic save backups must keep between 1 and 50 archives".into());
+    }
     validate_larp_tuning(
         settings.display_refresh,
         settings.frame_gen_multiplier,
@@ -957,6 +978,9 @@ pub fn validate_game(game: &GameEntry) -> Result<(), String> {
     }
     if game.fsr_sharpness_override.is_some_and(|v| v > 100) {
         return Err("per-game upscaler sharpening must be between 0 and 100%".into());
+    }
+    if game.save_backup_keep_override.is_some_and(|v| v == 0 || v > 50) {
+        return Err("per-game automatic save backups must keep between 1 and 50 archives".into());
     }
     Ok(())
 }

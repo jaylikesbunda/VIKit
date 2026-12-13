@@ -63,6 +63,8 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - The launcher keeps the last session's in-play pipeline counts per game.
 - Settings is cleaned up: shared form components, consistent rounding and depth on inputs, buttons and panels, a floating unsaved-changes bar, regrouped sections (overlay and controllers on their own tab, storage locations with open buttons) and less repeated text.
 - Game properties has a category sidebar with override counts and a per-category reset to global; choices show the current global value, on/off overrides are a three-way control, and the vignette, weather fix and SDL rumble overrides are exposed.
+- Game properties gains a Saves category: committed save containers can be inspected, backed up as a validated zip archive, restored, imported, exported for sharing, opened in Explorer, or moved to the Recycle Bin, with replace / keep-both / skip conflict choices and dry-run archive validation.
+- Optional pre-launch save backups keep the newest chosen number of archives beside the save data (default five), and the launcher can discover saves in legacy runtime and configured data folders and copy them into the current location. Save changes are refused while the game is running.
 
 ## v0.2.0 (2026-12-11)
 

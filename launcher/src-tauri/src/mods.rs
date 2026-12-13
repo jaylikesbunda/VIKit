@@ -281,7 +281,7 @@ fn load_archive_state(game_dir: &Path) -> ArchiveState {
 
 // Reject archive writes while either the runtime or the configured title is active.
 #[cfg(all(windows, not(test)))]
-fn ensure_game_stopped(game: &GameEntry) -> Result<(), String> {
+pub(crate) fn ensure_game_stopped(game: &GameEntry) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -323,13 +323,13 @@ fn ensure_game_stopped(game: &GameEntry) -> Result<(), String> {
     }
     if let Some(name) = found {
         return Err(format!(
-            "{name} is running. Close the game before changing archives."
+            "{name} is running. Close the game before changing its files."
         ));
     }
     Ok(())
 }
 #[cfg(any(not(windows), test))]
-fn ensure_game_stopped(_game: &GameEntry) -> Result<(), String> {
+pub(crate) fn ensure_game_stopped(_game: &GameEntry) -> Result<(), String> {
     Ok(())
 }
 

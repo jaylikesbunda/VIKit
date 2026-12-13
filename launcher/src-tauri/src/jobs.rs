@@ -18,6 +18,7 @@ use crate::env::{apply_diagnostics, build_environment_for_runtime, known_shader_
 use crate::hardware;
 use crate::mods;
 use crate::runtime::{resolve_runtime_for_game, resolve_victory_diag_path, sync_companion_files};
+use crate::saves;
 use crate::util::{command_line, now_ts, strip_ansi};
 
 const LOG_CAP: usize = 500;
@@ -1056,6 +1057,31 @@ impl ProcessManager {
             return;
         }
 
+        let save_backup_note = {
+            let config = self.inner.config.get();
+            let job_game = {
+                let state = lock(&self.inner.state);
+                state.jobs.get(job_id).and_then(|record| {
+                    (record.snapshot.kind == JobKind::Run).then(|| record.snapshot.game_id.clone())
+                })
+            };
+            job_game.and_then(|game_id| {
+                let game = config.games.iter().find(|game| game.id == game_id)?.clone();
+                if !game.save_backup_enabled_override.unwrap_or(config.settings.save_backup_enabled) {
+                    return None;
+                }
+                let title_id = saves::title_id_for_exe(&game.exe_path)?;
+                let (_, profile) = crate::runtime::resolve_runtime_for_game(&config.settings, Some(&game))?;
+                let root = crate::env::effective_save_data_dir(&config.settings, profile.as_ref(), &game);
+                let keep = game.save_backup_keep_override.unwrap_or(config.settings.save_backup_keep);
+                Some(match saves::automatic_backup(&root, title_id, Some(&game.exe_path), keep) {
+                    Ok(Some(path)) => format!("automatic save backup written to {}", path.display()),
+                    Ok(None) => "no save data was present for an automatic backup".to_string(),
+                    Err(err) => format!("warning: automatic save backup failed: {err}"),
+                })
+            })
+        };
+
         let (binary, args, env, cwd, is_prepare) = {
             let mut state = lock(&self.inner.state);
             let Some(record) = state.jobs.get_mut(job_id) else {
@@ -1063,6 +1089,9 @@ impl ProcessManager {
             };
             if record.snapshot.status != JobStatus::Queued {
                 return;
+            }
+            if let Some(note) = save_backup_note.clone() {
+                record.push_log(note);
             }
             if let Some((dir, generated)) = record.dlssg_sm86_ini.clone() {
                 if let Err(e) = crate::dlssg_sm86_setup::write_ini(&dir, generated) {
