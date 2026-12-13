@@ -65,6 +65,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   }, [gameId]);
 
   useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return;
     let unlisten: (() => void) | undefined;
     void getCurrentWindow().onDragDropEvent((event) => {
       if (event.payload.type === 'drop') {
