@@ -101,6 +101,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod scopedsync;
+
 static TWIN_COUNTS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -433,6 +435,7 @@ pub(crate) fn periodic_scope() {
         c(GC_UNREAD_GROUP),
         c(GC_OTHER),
     );
+    scopedsync::report();
     if merging {
         let (calls, input, output) =
             (MERGE_CALLS.load(Relaxed), MERGE_IN.load(Relaxed), MERGE_OUT.load(Relaxed));
@@ -2564,14 +2567,13 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
-/// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
-/// global barrier ALL / COMMON to ALL / COMMON.
-pub(crate) fn sync_wait(list: &HostList) {
-    list.noted_barrier();
-    count_global(GC_TITLE_SYNC);
+/// The title's wait for earlier work (pipeline sync 0x420) on `list`.
+/// `LARP_SCOPED_SYNC` decides whether this is the old full drain or the
+/// barrier its flags scope it to.
+pub(crate) fn sync_wait(list: &HostList, flags: u32, control: u32) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record_for_list(list, &mut [FULL], &mut [], &[]);
+    scopedsync::sync_wait(list, flags, control);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

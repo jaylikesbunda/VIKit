@@ -2531,8 +2531,8 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
     }
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
-        crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
-        crate::barriers::sync_wait(list);
+        crate::barriers::sync_seen(list, false, flags, control, "a pipeline-scoped or full global barrier by LARP_SCOPED_SYNC");
+        crate::barriers::sync_wait(list, flags, control);
         #[cfg(feature = "diagnostics")]
         crate::barriers::title_ordered_indirect(list);
     }
