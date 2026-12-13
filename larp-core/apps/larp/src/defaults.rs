@@ -84,7 +84,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("RANGE_PATCH", "1"),
     ("ROWS_KEEP", "1"),
     ("JOIN_WAKE", "1"),
-    // v0.2.1 flight candidates, one line each: a loser is removed by
+    // v0.3.0 flight candidates, one line each: a loser is removed by
     // deleting its line when the results are in.
     ("ASYNC_SUBMIT", "1"),
     ("TABLE_REUSE", "1"),

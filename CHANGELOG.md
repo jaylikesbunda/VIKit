@@ -4,7 +4,7 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 
 ## Unreleased
 
-## v0.2.1 (draft)
+## v0.3.0 (draft)
 
 ### Highlights
 - Candidate default, pending flight results: `LARP_ASYNC_SUBMIT=1` runs submissions on the ordered thread behind the lanes (`=0` or `off` opts out).
@@ -15,7 +15,7 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - Candidate default, pending flight results: `LARP_GPU_DETILE=1` detiles eligible streamed BC mips on the GPU (`=0` or `off` opts out).
 - Candidate default, pending flight results: `LARP_ALIAS_DIRECT=1` copies compatible aliased textures directly GPU-to-GPU (`=0`, `off` or `false` opts out).
 - Candidate default, pending flight results: `LARP_PIPE_AHEAD=1` starts pipelines created or first bound in the world ahead of their first draw (`=0` or `off` opts out).
-- The version is `0.2.1` across the launcher and runtime.
+- The version is `0.3.0` across the launcher and runtime.
 
 ### Runtime
 - New `LARP_BARRIER_MERGE=1` (off by default): global barriers of one title call with identical sync masks merge by unioning their access pairs where neither side is no-access and the pair stays one D3D12 takes, an entry covered on both sync and both access slots by another drops out, split-barrier halves are never merged or dropped and survive a full-barrier collapse, and with the switch unset the coalescing is unchanged; `LARP_BARRIER_MERGE=verify` adds a `barriers: merge verify:` line counting globals in and out.
