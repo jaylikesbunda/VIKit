@@ -13,8 +13,9 @@
 //! as the host copies do: what orders the record's write before the
 //! clamp's read is the title's barrier to execute-indirect, widened to the
 //! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
+//! write before the fetch is the barrier after it
+//! (`crate::barriers::layerbarriers::clamp_after`; global unless
+//! `LARP_LAYER_BARRIERS` narrows it to the scratch buffer). The budget's words are touched
 //! by atomics only (in the source below), between clamps unordered. The
 //! executions that read the scratch record no barrier of their own.
 //!
@@ -739,8 +740,8 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the barrier ahead of it, [`crate::barriers::record_clamp_before`], orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// work (the barrier ahead of it, [`crate::barriers::record_clamp_before`], orders the record it reads), and the
+/// barrier after it orders it before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -758,7 +759,7 @@ fn clamp_into_at(
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         list.note_stage(crate::barriers::STAGE_COMPUTE);
-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        crate::barriers::layerbarriers::clamp_after(list, dst, at);
     }
     recorded
 }

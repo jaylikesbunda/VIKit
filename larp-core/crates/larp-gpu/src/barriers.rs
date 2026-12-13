@@ -101,6 +101,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod layerbarriers;
+mod scopedsync;
+
 static TWIN_COUNTS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -433,6 +436,8 @@ pub(crate) fn periodic_scope() {
         c(GC_UNREAD_GROUP),
         c(GC_OTHER),
     );
+    scopedsync::report();
+    layerbarriers::report();
     if merging {
         let (calls, input, output) =
             (MERGE_CALLS.load(Relaxed), MERGE_IN.load(Relaxed), MERGE_OUT.load(Relaxed));
@@ -1734,10 +1739,21 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             read.dropped[usize::from(r.sync[0] != SYNC_NONE)] += 1;
                             continue;
                         }
-                        let eligible = buffer_barriers_enabled() && r.resource != 0 && g.known()
-                            && r.access[0] != ACCESS_NO_ACCESS && r.access[1] != ACCESS_NO_ACCESS
-                            && r.access.iter().all(|access| access & !BUFFER_ACCESS == 0);
-                        let copy = eligible.then(|| crate::resource::buffer_bytes(r.resource as crate::object::This))
+                        let reason = if !buffer_barriers_enabled() {
+                            0
+                        } else if r.resource == 0 {
+                            1
+                        } else if !g.known() {
+                            2
+                        } else if r.access[0] == ACCESS_NO_ACCESS || r.access[1] == ACCESS_NO_ACCESS {
+                            3
+                        } else if !r.access.iter().all(|access| access & !BUFFER_ACCESS == 0) {
+                            4
+                        } else {
+                            usize::MAX
+                        };
+                        let copy = (reason == usize::MAX)
+                            .then(|| crate::resource::buffer_bytes(r.resource as crate::object::This))
                             .flatten()
                             .and_then(|(ptr, width)| crate::shadow::single_card_buffer(ptr as u64, width));
                         if let Some(copy) = copy {
@@ -1763,6 +1779,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             }
                         } else if read.take(g) {
                             count_global(GC_BUFFER_ENTRY);
+                            layerbarriers::buffer_entry_fallback(if reason == usize::MAX { 5 } else { reason });
                         }
                     }
                 }
@@ -2564,14 +2581,13 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
-/// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
-/// global barrier ALL / COMMON to ALL / COMMON.
-pub(crate) fn sync_wait(list: &HostList) {
-    list.noted_barrier();
-    count_global(GC_TITLE_SYNC);
+/// The title's wait for earlier work (pipeline sync 0x420) on `list`.
+/// `LARP_SCOPED_SYNC` decides whether this is the old full drain or the
+/// barrier its flags scope it to.
+pub(crate) fn sync_wait(list: &HostList, flags: u32, control: u32) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record_for_list(list, &mut [FULL], &mut [], &[]);
+    scopedsync::sync_wait(list, flags, control);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

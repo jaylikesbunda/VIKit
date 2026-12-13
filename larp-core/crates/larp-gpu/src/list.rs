@@ -1679,7 +1679,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::layerbarriers::copy_before(list, &from.buffer, at, Some(&to.buffer));
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1697,7 +1697,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            crate::barriers::layerbarriers::copy_between(list, &through, &from.buffer);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
@@ -1705,7 +1705,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         crate::busacct::card_copy(len); // `LARP_BUS_ACCOUNT`
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::layerbarriers::copy_after(list, &to.buffer, into);
     true
 }
 
@@ -1959,7 +1959,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::layerbarriers::copy_before(list, &shadow.buffer, at, None);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -2047,7 +2047,7 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::layerbarriers::copy_before_dest(list, &buffer, placed.offset);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -2056,7 +2056,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::layerbarriers::copy_after(list, &buffer, placed.offset);
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
@@ -2531,8 +2531,8 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
     }
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
-        crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
-        crate::barriers::sync_wait(list);
+        crate::barriers::sync_seen(list, false, flags, control, "a pipeline-scoped or full global barrier by LARP_SCOPED_SYNC");
+        crate::barriers::sync_wait(list, flags, control);
         #[cfg(feature = "diagnostics")]
         crate::barriers::title_ordered_indirect(list);
     }
