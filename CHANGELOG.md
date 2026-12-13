@@ -59,6 +59,8 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 - New setting "Prepare all shaders before playing" (on by default): Play and the first Prepare run the full tier until it is done for the installed runtime, so fewer shaders compile during play.
 - The game page's Preparation panel shows an amber notice when only the essential shaders are prepared, when the preparation predates the installed runtime, or when the last session compiled 20 or more shaders in play; Full warm becomes the primary button meanwhile.
 - The launcher keeps the last session's in-play pipeline counts per game.
+- Settings is cleaned up: shared form components, consistent rounding and depth on inputs, buttons and panels, a floating unsaved-changes bar, regrouped sections (overlay and controllers on their own tab, storage locations with open buttons) and less repeated text.
+- Game properties has a category sidebar with override counts and a per-category reset to global; choices show the current global value, on/off overrides are a three-way control, and the vignette, weather fix and SDL rumble overrides are exposed.
 
 ## v0.2.0 (2026-12-11)
 
