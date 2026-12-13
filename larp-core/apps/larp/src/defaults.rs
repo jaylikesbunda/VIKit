@@ -98,6 +98,14 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("UAV_LIST_SCOPE", "1"),
     ("LAYER_BARRIERS", "1"),
     ("SCOPED_SYNC", "1"),
+    // v0.4.0 flight-verified winners.
+    ("DIRECT_TABLE_SLOTS", "1"),
+    ("PACKED_HEAP_SHIFTS", "1"),
+    ("CONST_SHIFT_FOLD", "1"),
+    ("LANE_PAIRS_SELECTIVE", "1"),
+    ("LANE_PAIRS_LDS", "1"),
+    ("LANE_PAIRS_LDS_MAX_GROUP", "1024"),
+    ("PSO_SHARE", "1"),
 ];
 
 /// Names whose parser takes `0` or `off` as off with a warning ("none of
@@ -172,10 +180,32 @@ mod tests {
         let run = translator_defaults("run");
         assert_eq!(run, translator_defaults("prepare"));
         assert_eq!(run, translator_defaults("warm"));
-        for name in ["SHADER_TABLE_CBVS", "SHADER_VIEW_CBVS", "SHADER_MESH_FOLD", "MESH_EDGE_FLAGS", "AUTO_ALIKE"] {
+        for name in [
+            "SHADER_TABLE_CBVS", "SHADER_VIEW_CBVS", "SHADER_MESH_FOLD", "MESH_EDGE_FLAGS", "AUTO_ALIKE",
+            "DIRECT_TABLE_SLOTS", "PACKED_HEAP_SHIFTS", "CONST_SHIFT_FOLD",
+            "LANE_PAIRS_SELECTIVE", "LANE_PAIRS_LDS", "LANE_PAIRS_LDS_MAX_GROUP",
+        ] {
             assert!(run.iter().any(|(n, _)| *n == name), "{name} is not a translator default");
         }
         assert!(translator_defaults("translate").is_empty());
+    }
+
+    #[test]
+    fn flight_defaults_and_opt_in_switches() {
+        for pair in [
+            ("DIRECT_TABLE_SLOTS", "1"),
+            ("PACKED_HEAP_SHIFTS", "1"),
+            ("CONST_SHIFT_FOLD", "1"),
+            ("LANE_PAIRS_SELECTIVE", "1"),
+            ("LANE_PAIRS_LDS", "1"),
+            ("LANE_PAIRS_LDS_MAX_GROUP", "1024"),
+            ("PSO_SHARE", "1"),
+        ] {
+            assert!(DEFAULTS.contains(&pair), "{pair:?} is not a default");
+        }
+        for name in ["FAST_FP", "FEED_LOCK", "FEED_NOALLOC", "VIEW_WRITE_LAZY", "GFX_TABLE_CBVS"] {
+            assert!(!DEFAULTS.iter().any(|(n, _)| *n == name), "{name} must remain opt-in");
+        }
     }
 }
 
