@@ -417,6 +417,7 @@ pub(crate) struct Plan {
 /// One table of a [`Plan`].
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
+    pub(crate) direct_range: std::ops::Range<usize>,
     /// Its used-resource entries.
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// The kind the stage names entry k as (its first used-resource entry
@@ -453,10 +454,11 @@ impl Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_TABLE_WORD, USER_VIEW_BIAS, sites};
         let host = &t.host;
-        let direct_table_words: Vec<_> = host.user_data.iter()
+        let mut direct_table_words: Vec<_> = host.user_data.iter()
             .filter(|u| u.root == RootType::Other(USER_TABLE_WORD))
             .map(|u| (u.index, u.slot, u.dword / 8))
             .collect();
+        direct_table_words.sort_by_key(|&(_, slot, _)| slot);
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
             biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
@@ -483,6 +485,9 @@ impl Plan {
         let tables = slots
             .into_iter()
             .map(|slot| {
+                let start = direct_table_words.partition_point(|&(_, direct_slot, _)| direct_slot < slot);
+                let end = direct_table_words.partition_point(|&(_, direct_slot, _)| direct_slot <= slot);
+                let direct_range = if start == end { 0..0 } else { start..end };
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
                 let mut named = Vec::new();
                 for u in &used {
@@ -492,10 +497,7 @@ impl Plan {
                     }
                     named[k].get_or_insert(u.kind);
                 }
-                for &(_, direct_slot, entry) in &direct_table_words {
-                    if direct_slot != slot {
-                        continue;
-                    }
+                for &(_, _, entry) in &direct_table_words[direct_range.clone()] {
                     if let Some(kind) = used.iter()
                         .filter(|u| u.table_offset_dwords / 8 <= entry)
                         .max_by_key(|u| u.table_offset_dwords)
@@ -518,6 +520,7 @@ impl Plan {
                 halves.dedup();
                 TablePlan {
                     slot,
+                    direct_range,
                     used,
                     named,
                     named_bits,
@@ -585,7 +588,7 @@ fn direct_table_plan_marks_exact_entry_and_unknown_reach() {
         table_cbvs: Vec::new(),
         slot_views: vec![(2, 3)],
     };
-    let translated = Translated {
+    let mut translated = Translated {
         host,
         used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 8, user_data: 0, slot: 2 }],
         stores: false,
@@ -600,10 +603,25 @@ fn direct_table_plan_marks_exact_entry_and_unknown_reach() {
     assert!(plan.has_table_views());
     assert_eq!(plan.direct_table_words, vec![(4, 2, 3)]);
     let table = plan.tables.iter().find(|t| t.slot == 2).expect("table plan");
+    assert_eq!(table.direct_range, 0..1);
     assert_eq!(table.named[3], Some(ResourceType::Srv));
     assert_ne!(table.named_bits[0] & (1 << 3), 0);
     assert_ne!(table.slot_bits[0] & (1 << 3), 0);
     assert_eq!(table.halves, vec![3]);
+
+    translated.host.user_data.extend([
+        UserData { index: 5, slot: 3, root: RootType::Other(USER_TABLE_WORD), dword: 8 },
+        UserData { index: 6, slot: 2, root: RootType::Other(USER_TABLE_WORD), dword: 16 },
+        UserData { index: 7, slot: 1, root: RootType::Other(USER_TABLE_WORD), dword: 0 },
+        UserData { index: 8, slot: 3, root: RootType::Other(USER_TABLE_WORD), dword: 24 },
+        UserData { index: 9, slot: 4, root: RootType::Table, dword: 0 },
+    ]);
+    let plan = Plan::of(&translated);
+    assert_eq!(plan.direct_table_words, vec![(7, 1, 0), (4, 2, 3), (6, 2, 2), (5, 3, 1), (8, 3, 3)]);
+    assert_eq!(plan.tables.iter().find(|t| t.slot == 1).unwrap().direct_range, 0..1);
+    assert_eq!(plan.tables.iter().find(|t| t.slot == 2).unwrap().direct_range, 1..3);
+    assert_eq!(plan.tables.iter().find(|t| t.slot == 3).unwrap().direct_range, 3..5);
+    assert_eq!(plan.tables.iter().find(|t| t.slot == 4).unwrap().direct_range, 0..0);
 }
 
 impl Stage {
@@ -652,6 +670,7 @@ fn shadow_pipeline(
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) content: Option<Box<super::share::Content>>,
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
     /// A compute pipeline (else graphics).
@@ -734,6 +753,39 @@ fn sampler_places_are_separate_from_root_bytes_in_blob_key() {
 }
 
 impl HostPipeline {
+    pub(super) fn release_shadow_cache_entry(&mut self) {
+        self._shared_shadow = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn share_test_pipeline(
+        pso: ID3D12PipelineState,
+        root: ID3D12RootSignature,
+        content: Box<super::share::Content>,
+    ) -> Self {
+        Self {
+            content: Some(content),
+            depth_bias: None,
+            _shared_shadow: None,
+            compute: true,
+            mesh: false,
+            pso,
+            root,
+            stages: Vec::new(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: String::new(),
+            list_name: std::sync::OnceLock::new(),
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            has_buffer_stores: false,
+            card_name: std::sync::OnceLock::new(),
+        }
+    }
+
     pub(crate) fn blob_name_if_translated(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
@@ -1150,6 +1202,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                content: super::share::on().then(|| super::share::compute(&root_blob, &desc)),
                 depth_bias: None,
                 has_buffer_stores: false,
                 _shared_shadow: None,
@@ -1227,6 +1280,11 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let has_buffer_stores = gfx_buffer_stores(&bound);
             return Some(HostPipeline {
+                content: super::share::on().then(|| super::share::mesh(
+                    &root_blob, &code(0), &code(1), &host_blend(&g.blend, &g.targets), sample_mask,
+                    &raster, &g.depth, depth_bounds.then_some(g.depth_bounds), &g.targets,
+                    g.depth_format, &g.samples, flags,
+                )),
                 depth_bias,
                 has_buffer_stores,
                 _shared_shadow: shared,
@@ -1364,6 +1422,9 @@ impl HostPipeline {
         );
         let has_buffer_stores = gfx_buffer_stores(&bound);
         Some(HostPipeline {
+            content: super::share::on().then(|| {
+                super::share::graphics(&root_blob, &desc, depth_bounds.then(|| g.depth1()).as_ref())
+            }),
             depth_bias,
             has_buffer_stores,
             _shared_shadow: shared,

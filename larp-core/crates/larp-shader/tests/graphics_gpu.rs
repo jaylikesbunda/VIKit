@@ -414,6 +414,9 @@ fn synthetic_pixel_readback() {
     let mut pixel = if mode == "texture" { texture_pixel_shader() } else { pixel_shader() }.expect("translate pixel shader");
     let mut validator = emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref()).unwrap();
     validator.validate(&mut pixel.dxil).expect("validate pixel shader");
+    if let Some(path) = std::env::var_os("LARP_EXPECT_DXIL") {
+        assert_eq!(pixel.dxil, std::fs::read(path).expect("read reference DXIL"));
+    }
     if let Some(path) = std::env::var_os("LARP_GPU_DXIL") {
         std::fs::write(path, &pixel.dxil).expect("write pixel DXIL");
     }

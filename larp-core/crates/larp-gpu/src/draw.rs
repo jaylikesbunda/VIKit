@@ -568,6 +568,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    pso_prev: crate::pipeline::share::Prev,
+    used_wrappers: (u64, [usize; 16]),
     host_depth_bias: Option<[f32; 3]>,
     /// Graphics, compute.
     host_roots: [usize; 2],
@@ -577,11 +579,13 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The third entry is for packed strides.
+    heap_tables: [(u64, u64); 3],
     /// `LARP_FAST_HEAP_TABLES` only: the same two tables keyed by the host
     /// list and the bound title heaps, dropped when heaps are set
     /// (`crate::renderfast::heap_table`).
-    fast_tables: [crate::renderfast::Cached; 2],
+    /// The third entry is for packed strides.
+    fast_tables: [crate::renderfast::Cached; 3],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -666,8 +670,10 @@ pub(crate) struct State {
     /// Host list ID that `own_table_cache` entries belong to.
     own_cache_list: u64,
     /// Per-list cache of single-table `Source::Own` uploads (`LARP_FAST_STAGE`),
-    /// keyed by `(built.chunk, built.offset, table_plan_ptr)` -> `(chunk, offset, len)`.
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    /// keyed by `(built.words_version, table_plan_ptr)` -> `(chunk, offset, len)`.
+    /// Each cached placement also holds its direct table words.
+    own_table_cache: crate::host::FastMap<(u64, usize), (usize, u64, usize, DirectCache)>,
+    built_version: u64,
     /// Per-list 2-way LRU cache of PSOs already kept on the current host list.
     kept_psos: KeptPsos,
     /// True from `detach()` until the next `clear_inner()`: the submission took
@@ -1832,6 +1838,43 @@ fn replacement_stride_binding_stays_unpacked() {
 }
 
 impl State {
+    #[inline]
+    fn mark_used_wrapper(&mut self, list_id: u64, wrapper: usize) -> bool {
+        if self.used_wrappers.0 != list_id {
+            self.used_wrappers = (list_id, [0; 16]);
+        }
+        let slot = &mut self.used_wrappers.1[(wrapper >> 6) & 15];
+        if *slot == wrapper {
+            return true;
+        }
+        *slot = wrapper;
+        false
+    }
+
+    fn next_built_version(&mut self) -> u64 {
+        self.built_version = self.built_version.wrapping_add(1).max(1);
+        self.built_version
+    }
+
+    fn finish_built_words(
+        &mut self, host: &crate::descriptor::host::HostHeap, built: &mut Built,
+        upload: bool, changed: bool, uploaded_now: bool, shifts_gen: u64,
+    ) {
+        let mut shifts_changed = false;
+        if !upload && (changed || built.shifts_gen != shifts_gen) {
+            shifts_changed = changed || packed_shifts_stale(host, &built.words, &built.packed_shifts);
+            built.has_packed_shifts = snapshot_packed_shifts(host, &built.words, &mut built.packed_shifts);
+            if shifts_changed {
+                built.uploaded = false;
+            }
+            built.shifts_gen = shifts_gen;
+        }
+        built.finish_words(upload, changed, shifts_gen);
+        if changed || uploaded_now || shifts_changed || built.words_version == 0 {
+            built.words_version = self.next_built_version();
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -1977,6 +2020,34 @@ fn direct_table_word(host: &crate::descriptor::host::HostHeap, word: u32, transl
     value
 }
 
+enum DirectCache {
+    Inline { start: u16, len: u8, values: [u32; 4] },
+    Heap { start: u16, values: Box<[u32]> },
+}
+
+impl DirectCache {
+    fn from_range(values: &[u32], range: std::ops::Range<usize>) -> Self {
+        let start = u16::try_from(range.start).expect("direct table index");
+        let values = &values[range];
+        if values.len() <= 4 {
+            let mut items = [0; 4];
+            items[..values.len()].copy_from_slice(values);
+            Self::Inline { start, len: values.len() as u8, values: items }
+        } else {
+            Self::Heap { start, values: values.into() }
+        }
+    }
+
+    fn restore(&self, values: &mut [u32]) {
+        let (start, items): (u16, &[u32]) = match self {
+            Self::Inline { start, len, values } => (*start, &values[..usize::from(*len)]),
+            Self::Heap { start, values } => (*start, values),
+        };
+        let start = usize::from(start);
+        values[start..start + items.len()].copy_from_slice(items);
+    }
+}
+
 #[test]
 fn direct_words_follow_table_shift_encoding() {
     let null = 17;
@@ -1988,6 +2059,83 @@ fn direct_words_follow_table_shift_encoding() {
         assert_eq!(direct_word_value(null, null, shift, true), null);
         assert_eq!(direct_word_value(larp_shader::emit::BYTES_IN_HEAP | 5, null, shift, true), larp_shader::emit::BYTES_IN_HEAP | 5);
     }
+}
+
+#[test]
+fn cached_direct_words_keep_patched_values_by_slot() {
+    let original = [23, larp_shader::emit::BYTES_IN_HEAP | 7, 41, 17];
+    let cached = DirectCache::from_range(&original, 1..4);
+    let mut restored = [99, 0, 0, 0];
+    cached.restore(&mut restored);
+    assert_eq!(restored, [99, original[1], 41, 17]);
+    assert!(matches!(DirectCache::from_range(&[], 0..0), DirectCache::Inline { len: 0, .. }));
+}
+
+#[test]
+fn direct_cache_inline_and_heap_round_trip() {
+    assert!(std::mem::size_of::<DirectCache>() <= 32);
+    for count in [0, 1, 4, 5, 17] {
+        let original: Vec<u32> = (0..count + 4).map(|n| n as u32 * 17).collect();
+        let cache = DirectCache::from_range(&original, 2..count + 2);
+        assert_eq!(matches!(cache, DirectCache::Inline { .. }), count <= 4);
+        let mut restored = vec![u32::MAX; original.len()];
+        cache.restore(&mut restored);
+        assert_eq!(&restored[..2], &[u32::MAX; 2]);
+        assert_eq!(&restored[2..count + 2], &original[2..count + 2]);
+        assert_eq!(&restored[count + 2..], &[u32::MAX; 2]);
+    }
+}
+
+#[test]
+fn used_wrapper_cache_is_per_list_and_handles_collisions() {
+    let mut state = State::default();
+    assert!(!state.mark_used_wrapper(1, 0x40));
+    assert!(state.mark_used_wrapper(1, 0x40));
+    assert!(!state.mark_used_wrapper(1, 0x80));
+    assert!(state.mark_used_wrapper(1, 0x80));
+    assert!(!state.mark_used_wrapper(1, 0x440));
+    assert!(!state.mark_used_wrapper(1, 0x40));
+    assert!(!state.mark_used_wrapper(2, 0x40));
+    assert!(state.mark_used_wrapper(2, 0x40));
+    state.clear_inner();
+    assert!(!state.mark_used_wrapper(2, 0x40));
+}
+
+#[inline]
+fn snapshot_packed_shifts(host: &crate::descriptor::host::HostHeap, words: &[u32], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if !larp_shader::emit::packed_table_shifts() || !crate::descriptor::host::has_nonzero_shift() {
+        return false;
+    }
+    let title_null = host.title_null();
+    snapshot_shifts(words, out, |word| slot_packed_shift(host, title_null, word))
+}
+
+fn snapshot_shifts(words: &[u32], out: &mut Vec<u8>, mut shift_of: impl FnMut(u32) -> u8) -> bool {
+    out.clear();
+    let Some((first, shift)) = words.iter().enumerate()
+        .find_map(|(i, &word)| {
+            let shift = shift_of(word);
+            (shift != 0).then_some((i, shift))
+        })
+    else {
+        return false;
+    };
+    out.resize(words.len(), 0);
+    out[first] = shift;
+    for (i, &word) in words.iter().enumerate().skip(first + 1) {
+        out[i] = shift_of(word);
+    }
+    true
+}
+
+#[test]
+fn shift_snapshot_is_empty_or_matches_each_word() {
+    let mut shifts = vec![9];
+    assert!(!snapshot_shifts(&[0, 0, 0], &mut shifts, |word| word as u8));
+    assert!(shifts.is_empty());
+    assert!(snapshot_shifts(&[0, 4, 0, 8, 12], &mut shifts, |word| word as u8));
+    assert_eq!(shifts, [0, 4, 0, 8, 12]);
 }
 
 #[inline]
@@ -2096,6 +2244,7 @@ struct Built {
     /// It holds a list.
     made: bool,
     uploaded: bool,
+    words_version: u64,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -2280,6 +2429,38 @@ impl Reads<'_> {
     }
 }
 
+#[inline]
+fn viewed_keep_gated(built: &Built, table: &crate::pipeline::host::TablePlan) -> bool {
+    built.bytes.is_empty() || (!table.every_slot && table.slot_bits.is_empty())
+}
+
+#[inline]
+fn viewed_byte_entries<'a>(
+    built: &'a Built, table: &'a crate::pipeline::host::TablePlan, reads: Reads<'a>,
+) -> impl Iterator<Item = (u32, ResourceType)> + 'a {
+    built.bytes.iter().copied()
+        .filter(move |&k| {
+            let slot = table.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            (table.every_slot || slot) && reads.has(k)
+        })
+        .filter_map(move |k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+}
+
+fn cached_byte_views<'a>(
+    built: &'a Built, table: &'a crate::pipeline::host::TablePlan,
+) -> impl Iterator<Item = (u32, ResourceType)> + 'a {
+    built.bytes.iter().copied()
+        .filter(|&k| {
+            (table.every_slot
+                || table.slot_bits.get(k as usize / 64).is_some_and(|w| w & (1u64 << (k % 64)) != 0))
+                && table.named.get(k as usize).is_some_and(Option::is_some)
+        })
+        .filter_map(|k| {
+            let i = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
+            Some((k, entry_kind(*built.entries.get(i)?)))
+        })
+}
+
 /// The view table a root parameter has, as the title last bound it there:
 /// its address, what describes it, and its list if it is a transient table
 /// (a persistent table's is the state's, [`State::persistent`]).
@@ -2411,6 +2592,7 @@ struct Placed {
 #[derive(Clone, Copy)]
 enum Source {
     Table(At),
+    Cached(At, u64),
     /// From this word of `Scratch::words` on.
     Own(usize),
 }
@@ -3229,7 +3411,7 @@ fn root_view(
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
         let gpu = crate::shadow::zeros()?;
-        if graphics {
+        if graphics && larp_shader::emit::gfx_cbvs_report() {
             note_gfx_cbv(gpu, gpu, true);
         }
         return Some(gpu);
@@ -3238,7 +3420,7 @@ fn root_view(
         if promoted {
             note_table_cbv_stat(2);
         }
-        if graphics {
+        if graphics && larp_shader::emit::gfx_cbvs_report() {
             let resolved = if larp_shader::emit::gfx_cbvs_verify() {
                 memo.find(address, 1, Asker::RootCbv).map(|shadow| shadow.gpu(address))
             } else {
@@ -3257,7 +3439,7 @@ fn root_view(
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len, ask);
         root_view_cache.insert(rv_epoch, address, size, gpu);
-        if graphics {
+        if graphics && larp_shader::emit::gfx_cbvs_report() {
             let expected = shadow.offset_in(address).map(|offset| unsafe { shadow.buffer.GetGPUVirtualAddress() } + offset);
             note_gfx_cbv(gpu, expected.unwrap_or(0), expected.is_some() && shadow.left(address) >= len);
         }
@@ -3280,7 +3462,7 @@ fn root_view(
             if promoted {
                 TABLE_CBV_STATS[3].fetch_add(1, Ordering::Relaxed);
             }
-            if graphics {
+            if graphics && larp_shader::emit::gfx_cbvs_report() {
                 note_gfx_cbv(gpu, gpu, len <= left);
             }
             return Some(gpu);
@@ -3295,7 +3477,7 @@ fn root_view(
         if promoted {
             note_table_cbv_stat(2);
         }
-        if graphics {
+        if graphics && larp_shader::emit::gfx_cbvs_report() {
             note_gfx_cbv(gpu, gpu, len <= left);
         }
         return Some(gpu);
@@ -3319,7 +3501,7 @@ fn root_view(
     if cacheable {
         root_fills.insert(fill_key, address, len, gpu);
     }
-    if graphics && !checked {
+    if graphics && !checked && larp_shader::emit::gfx_cbvs_report() {
         note_gfx_cbv(gpu, gpu, len <= left);
     }
     Some(gpu)
@@ -3711,6 +3893,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            pso_prev,
+            used_wrappers,
             host_depth_bias,
             host_roots,
             sent: _,
@@ -3747,6 +3931,7 @@ impl State {
             byte_views,
             own_cache_list,
             own_table_cache,
+            built_version: _,
             kept_psos,
             needs_clear,
             clear_gen,
@@ -3793,10 +3978,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *pso_prev = Default::default();
+        *used_wrappers = Default::default();
         *host_depth_bias = None;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, 0); 3];
         *fast_tables = Default::default();
         dynamic.reuse();
         held.reuse();
@@ -4932,6 +5119,12 @@ impl State {
                 crate::hostcalls::Call::SetGraphicsRootSignature
             });
         }
+        if crate::pipeline::share::on()
+            && crate::pipeline::share::at_set(&mut self.pso_prev, self.host_pipeline, pso_raw, p)
+            && !self.mark_used_wrapper(list_id, std::ptr::from_ref(p) as usize)
+        {
+            list.used_pipeline(p.list_name.get_or_init(|| crate::host::intern_pipeline_name(&p.name)));
+        }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
@@ -5050,9 +5243,6 @@ impl State {
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD) {
-                        if let Some((n, _)) = plan.direct_table_words.iter().enumerate().find(|(_, (index, _, _))| *index == u.index) {
-                            values[u.index as usize] = direct_values[n];
-                        }
                         continue;
                     }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
@@ -5074,6 +5264,9 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                for (&(index, _, _), &value) in plan.direct_table_words.iter().zip(&direct_values) {
+                    values[index as usize] = value;
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -5151,7 +5344,7 @@ impl State {
                         TABLE_CBV_STATS[6].fetch_add(1, Ordering::Relaxed);
                         once!(slot, "table constants: a program reads a view as a root constant buffer where its table has none");
                         if let Some(zeros) = crate::shadow::zeros() {
-                            if !compute {
+                            if !compute && larp_shader::emit::gfx_cbvs_report() {
                                 note_gfx_cbv(zeros, zeros, true);
                             }
                             // SAFETY: open list; zeros buffer lives for the run.
@@ -5173,7 +5366,7 @@ impl State {
                                 }
                             }
                             note_table_cbv_stat(1);
-                            if !compute {
+                            if !compute && larp_shader::emit::gfx_cbvs_report() {
                                 note_gfx_cbv(fed_gpu + off, fed_gpu + off, size <= fed_len - off);
                             }
                             // SAFETY: open list; fed heap buffer is held on `list`.
@@ -5187,7 +5380,7 @@ impl State {
                         self.upload_view(list, address)
                             .filter(|(_, _, gpu, _)| gpu % 256 == 0)
                             .map(|(buffer, offset, gpu, remaining)| {
-                                if !compute {
+                                if !compute && larp_shader::emit::gfx_cbvs_report() {
                                     let resolved = unsafe { buffer.GetGPUVirtualAddress() }.saturating_add(offset);
                                     note_gfx_cbv(gpu, resolved, size <= remaining);
                                 }
@@ -5554,15 +5747,24 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn packed_heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let fast = crate::renderfast::heap_table(&self.fast_tables[2], list.id(), self.heaps);
+        if let crate::renderfast::Fast::Answer(gpu) = fast {
+            return Some(gpu);
+        }
         self.heap_buffers(list)?;
         let heap = self.heaps.iter().filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.packed_strides_gpu()?;
-        let buffer = host.packed_strides_buffer()?;
-        if list.first_use(buffer.as_raw() as usize) {
-            list.keep(buffer);
+        crate::renderfast::heap_table_fill(&mut self.fast_tables[2], fast, list.id(), self.heaps, gpu);
+        let asked = (list.id(), gpu);
+        if self.heap_tables[2] != asked {
+            let buffer = host.packed_strides_buffer()?;
+            self.heap_tables[2] = asked;
+            if list.first_use(buffer.as_raw() as usize) {
+                list.keep(buffer);
+            }
         }
         Some(gpu)
     }
@@ -7198,9 +7400,11 @@ impl State {
             return None;
         };
         let host = heap.host()?;
-        for value in direct_values.iter_mut() {
-            *value = direct_table_word(host, host.title_null(), !t.replaced);
-        }
+        let title_null = host.title_null();
+        direct_values.fill(title_null);
+        let pack_direct = !t.replaced && larp_shader::emit::packed_table_shifts()
+            && crate::descriptor::host::has_nonzero_shift();
+        let verify_direct = larp_shader::emit::direct_table_slots_verify();
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view
@@ -7235,7 +7439,8 @@ impl State {
             self.own_cache_list = list_id;
             self.own_table_cache.clear();
         }
-        let mut own_cache_pending: [(usize, (usize, u64, usize)); 8] = [(0, (0, 0, 0)); 8];
+        let mut own_cache_pending: [std::mem::MaybeUninit<(usize, (u64, usize), u16, u16)>; 8] =
+            [std::mem::MaybeUninit::uninit(); 8];
         let mut own_cache_pending_len = 0usize;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
@@ -7315,13 +7520,14 @@ impl State {
                 let check_constants = false;
                 if let Some(built) = self.built_mut_opt(compute, at)
                     && !check_constants
-                    && built.usable(plan.lists)
+                    && built.made
                     && built.part == part
                     && built.list == list_id
                     && built.live == live_serial
                     && built.heap == heap_key
                     && built.writes == writes
-                    && built.shifts_gen == cur_shifts_gen
+                    && (built.shifts_gen == cur_shifts_gen
+                        || !packed_shifts_stale(host, &built.words, &built.packed_shifts))
                     && table_plan.half_dwords.is_empty()
                     && reach as usize <= built.words.len()
                     && !(t.replaced && built.has_packed_shifts)
@@ -7364,34 +7570,63 @@ impl State {
                                         .is_some_and(|w| w & (1u64 << (k % 64)) != 0);
                                 in_slot && reads.has(k)
                             });
-                        let b_chunk = built.chunk;
-                        let b_offset = built.offset;
+                        let mut b_chunk = built.chunk;
+                        let mut b_offset = built.offset;
                         let b_len = built.words.len();
                         let b_owed = built.owed;
+                        let b_uploaded = built.uploaded;
+                        let b_words_version = built.words_version;
                         if !direct_values.is_empty() && !needs_byte_views {
-                            for (n, &(_, direct_slot, entry)) in plan.direct_table_words.iter().enumerate() {
-                                if direct_slot == slot {
-                                    let word = built.words.get(entry as usize).copied().unwrap_or(host.title_null());
-                                    direct_values[n] = direct_table_word(host, word, !t.replaced);
-                                }
+                            for n in table_plan.direct_range.clone() {
+                                let (_, _, entry) = plan.direct_table_words[n];
+                                let word = built.words.get(entry as usize).copied().unwrap_or(title_null);
+                                direct_values[n] = if verify_direct {
+                                    direct_table_word(host, word, !t.replaced)
+                                } else if !pack_direct || !built.has_packed_shifts {
+                                    word
+                                } else {
+                                    let shift = built.packed_shifts.get(entry as usize).copied().unwrap_or(0);
+                                    direct_word_value(word, title_null, u32::from(shift), true)
+                                };
                             }
                         }
                         let cached_own = if cfg!(not(feature = "diagnostics"))
                             && needs_byte_views
                             && picks.is_empty()
-                            && direct_values.is_empty()
+                            && b_words_version != 0
                         {
-                            self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr)).copied()
+                            self.own_table_cache.get(&(b_words_version, table_plan_ptr))
+                                .filter(|entry| !plan.lists || entry.0 != 0)
+                                .map(|entry| {
+                                    entry.3.restore(direct_values);
+                                    (entry.0, entry.1, entry.2)
+                                })
                         } else {
                             None
                         };
                         if !needs_byte_views || cached_own.is_some() {
                             let hit_n = note_fast_stage_stat(FS_HITS);
-                            let sample_verify = fast_mode == FastStageMode::Verify && plan.lists && !needs_byte_views && (hit_n & 63) == 0;
+                            let sample_verify = fast_mode == FastStageMode::Verify && plan.lists
+                                && b_uploaded && !needs_byte_views && (hit_n & 63) == 0;
                             if sample_verify {
                                 verify_expected = Some((b_chunk, b_offset, b_len));
                             } else {
+                                if plan.lists && !b_uploaded && cached_own.is_none() {
+                                    let lent = self.lent.take().unwrap_or_default();
+                                    let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                                    let uploaded = self.put_packed(
+                                        list, heap_key, host, &built.words, true, Some(&mut built.packed_shifts),
+                                    );
+                                    if let Some((chunk, offset, has_packed)) = uploaded {
+                                        let version = self.next_built_version();
+                                        built.record_upload(chunk, offset, has_packed, cur_shifts_gen, version);
+                                        (b_chunk, b_offset) = (chunk, offset);
+                                    }
+                                    self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                                    uploaded?;
+                                }
                                 if let Some(built) = self.built_mut_opt(compute, at) {
+                                    built.shifts_gen = cur_shifts_gen;
                                     if let Some(now_tw) = advance_tex_writes {
                                         built.counts = now;
                                         built.tex_writes = now_tw;
@@ -7406,7 +7641,7 @@ impl State {
                                     note_fast_stage_stat(FS_OWN_HITS);
                                     starts.push(Placed {
                                         slot,
-                                        source: Source::Table(at),
+                                        source: Source::Cached(at, records),
                                         len: own_len,
                                         chunk: own_chunk,
                                         offset: own_offset,
@@ -7453,17 +7688,14 @@ impl State {
             }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
+            let b_words_version = built.words_version;
+            let mut cache_cpu = None;
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            viewed.extend(built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
+            if !viewed_keep_gated(built, table_plan) {
+                viewed.extend(viewed_byte_entries(built, table_plan, reads));
+            }
             let needs_unpacked = t.replaced && built.has_packed_shifts;
             if twins.is_empty() && viewed.is_empty() && !needs_unpacked && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
@@ -7515,18 +7747,26 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if fast_enabled
-                    && plan.lists
                     && cfg!(not(feature = "diagnostics"))
                     && twins.is_empty()
                     && !viewed.is_empty()
                     && !needs_unpacked
                     && picks.is_empty()
                     && reach as usize <= len
-                    && own_cache_pending_len < own_cache_pending.len()
+                    && b_words_version != 0
                 {
-                    let b = self.built_ref(compute, at);
-                    own_cache_pending[own_cache_pending_len] = (starts.len() - 1, (b.chunk, b.offset, table_plan_ptr));
-                    own_cache_pending_len += 1;
+                    let key = (b_words_version, table_plan_ptr);
+                    if plan.lists && own_cache_pending_len < own_cache_pending.len() {
+                        if let (Ok(start), Ok(end)) = (
+                            u16::try_from(table_plan.direct_range.start),
+                            u16::try_from(table_plan.direct_range.end),
+                        ) {
+                            own_cache_pending[own_cache_pending_len].write((starts.len() - 1, key, start, end));
+                            own_cache_pending_len += 1;
+                        }
+                    } else if !plan.lists {
+                        cache_cpu = Some(key);
+                    }
                 }
             }
             twins.clear();
@@ -7536,17 +7776,43 @@ impl State {
             self.scratch_viewed = viewed;
             self.scratch_kinds = kinds;
             if !direct_values.is_empty() && let Some(placed) = starts.last() {
-                let resolved: &[u32] = match placed.source {
-                    Source::Table(at) => &self.built_ref(compute, at).words,
-                    Source::Own(start) => &words[start..start + placed.len],
-                };
-                for (n, &(_, direct_slot, entry)) in plan.direct_table_words.iter().enumerate() {
-                    if direct_slot != slot {
-                        continue;
+                match placed.source {
+                    Source::Table(at) => {
+                        let built = self.built_ref(compute, at);
+                        for n in table_plan.direct_range.clone() {
+                            let (_, _, entry) = plan.direct_table_words[n];
+                            let word = built.words.get(entry as usize).copied().unwrap_or(title_null);
+                            direct_values[n] = if verify_direct {
+                                direct_table_word(host, word, !t.replaced)
+                            } else if !pack_direct || !built.has_packed_shifts {
+                                word
+                            } else {
+                                let shift = built.packed_shifts.get(entry as usize).copied().unwrap_or(0);
+                                direct_word_value(word, title_null, u32::from(shift), true)
+                            };
+                        }
                     }
-                    let word = resolved.get(entry as usize).copied().unwrap_or(host.title_null());
-                    direct_values[n] = direct_table_word(host, word, !t.replaced);
+                    Source::Own(start) => {
+                        let resolved = &words[start..start + placed.len];
+                        for n in table_plan.direct_range.clone() {
+                            let (_, _, entry) = plan.direct_table_words[n];
+                            let word = resolved.get(entry as usize).copied().unwrap_or(title_null);
+                            direct_values[n] = if verify_direct {
+                                direct_table_word(host, word, !t.replaced)
+                            } else if pack_direct {
+                                let shift = slot_packed_shift(host, title_null, word);
+                                direct_word_value(word, title_null, u32::from(shift), true)
+                            } else {
+                                word
+                            };
+                        }
+                    }
+                    Source::Cached(_, _) => unreachable!(),
                 }
+            }
+            if let Some(key) = cache_cpu {
+                let direct = DirectCache::from_range(direct_values, table_plan.direct_range.clone());
+                self.own_table_cache.insert(key, (0, 0, len, direct));
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -7557,6 +7823,7 @@ impl State {
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
+                        Source::Cached(at, _) => self.built_ref(compute, at).words.get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
                         && let Some(View::Constant(address, size)) = crate::descriptor::view(records + k as u64 * 32)
@@ -7586,9 +7853,11 @@ impl State {
                 }
             }
             if fast_enabled && cfg!(not(feature = "diagnostics")) && own_cache_pending_len > 0 {
-                for &(idx, key) in &own_cache_pending[..own_cache_pending_len] {
+                for entry in &own_cache_pending[..own_cache_pending_len] {
+                    let &(idx, key, start, end) = unsafe { entry.assume_init_ref() };
                     let p = &starts[idx];
-                    self.own_table_cache.insert(key, (p.chunk, p.offset, p.len));
+                    let direct = DirectCache::from_range(direct_values, usize::from(start)..usize::from(end));
+                    self.own_table_cache.insert(key, (p.chunk, p.offset, p.len, direct));
                 }
             }
         }
@@ -7610,6 +7879,7 @@ impl State {
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 match p.source {
                     Source::Table(table) => {
+                        let version = self.next_built_version();
                         let built = self.built_mut(compute, table);
                         // SAFETY: room for `away` words at `to`, of the list's
                         // scratch memory, which nothing else writes.
@@ -7623,12 +7893,29 @@ impl State {
                             )
                         };
                         (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
-                        (built.chunk, built.offset, built.has_packed_shifts) = (p.chunk, p.offset, has_packed);
-                        built.uploaded = true;
-                        if pack_own {
-                            built.shifts_gen = cur_shifts_gen;
-                        }
+                        let shifts_gen = if pack_own {
+                            cur_shifts_gen
+                        } else {
+                            built.packed_shifts.clear();
+                            0
+                        };
+                        built.record_upload(p.chunk, p.offset, has_packed, shifts_gen, version);
                         crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    Source::Cached(table, records) => {
+                        let table_plan = plan.tables.iter().find(|t| t.slot == p.slot)?;
+                        let built = self.built_ref(compute, table);
+                        let mut copy = built.words.clone();
+                        let patches: Vec<_> = cached_byte_views(built, table_plan).collect();
+                        for (k, kind) in patches {
+                            copy[k as usize] = self.view_entry(list, host, heap_key, records + u64::from(k) * 32, kind)?;
+                        }
+                        let start = words.len();
+                        words.extend_from_slice(&copy);
+                        // SAFETY: room for `away` words at `to`.
+                        unsafe { write_packed_words(host, &copy, to.add(at), pack_own, None) };
+                        p.source = Source::Own(start);
+                        (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                     }
                     Source::Own(start) => {
                         // SAFETY: room for `away` words at `to`.
@@ -7650,6 +7937,7 @@ impl State {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
+                    Source::Cached(table, _) => &self.built_ref(compute, table).words,
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
@@ -8197,6 +8485,7 @@ impl State {
             built.tex_writes = tw_now;
             built.owe();
             let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+            let mut uploaded_now = false;
             if upload && (built.needs_upload(changed)
                 || (built.shifts_gen != cur_shifts_gen
                     && packed_shifts_stale(host, &built.words, &built.packed_shifts)))
@@ -8211,8 +8500,9 @@ impl State {
                 )?;
                 (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
                 built.uploaded = true;
+                uploaded_now = true;
             }
-            built.finish_words(upload, changed, cur_shifts_gen);
+            self.finish_built_words(host, built, upload, changed, uploaded_now, cur_shifts_gen);
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list_id, live_serial, heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
@@ -8276,6 +8566,7 @@ impl State {
             built.tex_writes = tw_now;
             built.owe();
             let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+            let mut uploaded_now = false;
             if upload && (built.needs_upload(changed)
                 || (built.shifts_gen != cur_shifts_gen
                     && packed_shifts_stale(host, &built.words, &built.packed_shifts)))
@@ -8293,8 +8584,9 @@ impl State {
                 };
                 (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
                 built.uploaded = true;
+                uploaded_now = true;
             }
-            built.finish_words(upload, changed, cur_shifts_gen);
+            self.finish_built_words(host, built, upload, changed, uploaded_now, cur_shifts_gen);
             built.counts = now;
             return Some(());
         }
@@ -8313,10 +8605,15 @@ impl State {
                         built.invalidate();
                         return None;
                     };
-                    (built.chunk, built.offset, built.has_packed_shifts) = (chunk, offset, has_packed);
-                    built.uploaded = true;
+                    let version = self.next_built_version();
+                    built.record_upload(chunk, offset, has_packed, cur_shifts_gen, version);
                 }
                 built.shifts_gen = cur_shifts_gen;
+            }
+        } else if stands {
+            let cur_shifts_gen = crate::descriptor::host::shifts_gen();
+            if built.shifts_gen != cur_shifts_gen {
+                self.finish_built_words(host, built, false, false, false, cur_shifts_gen);
             }
         }
         if built.counts != now {
@@ -10014,10 +10311,19 @@ impl Built {
     fn invalidate(&mut self) {
         self.made = false;
         self.uploaded = false;
+        self.words_version = 0;
     }
 
+    #[cfg(test)]
     fn usable(&self, lists: bool) -> bool {
         self.made && (!lists || self.uploaded)
+    }
+
+    fn record_upload(&mut self, chunk: usize, offset: u64, packed: bool, shifts_gen: u64, version: u64) {
+        (self.chunk, self.offset, self.has_packed_shifts) = (chunk, offset, packed);
+        self.uploaded = true;
+        self.shifts_gen = shifts_gen;
+        self.words_version = version;
     }
 
     fn needs_upload(&self, changed: bool) -> bool {
@@ -10111,9 +10417,107 @@ fn cpu_standing_list_requires_upload_only_for_list_readers() {
     built.finish_words(true, false, 3);
     assert_eq!(built.shifts_gen, 3);
     built.invalidate();
+    assert_eq!(built.words_version, 0);
     assert!(!built.uploaded);
     assert!(!built.usable(false));
     assert!(!built.usable(true));
+}
+
+#[test]
+fn built_versions_survive_clear_and_lazy_upload() {
+    let mut state = State::default();
+    let mut built = Built::default();
+    assert_eq!(state.next_built_version(), 1);
+    built.words_version = state.next_built_version();
+    built.made = true;
+    assert!(built.usable(false));
+    assert!(!built.usable(true));
+    assert!(built.needs_upload(false));
+    built.record_upload(123, 456, true, 9, state.next_built_version());
+    assert!(built.usable(true));
+    assert_eq!(built.words_version, 3);
+    assert_eq!((built.chunk, built.offset, built.has_packed_shifts, built.shifts_gen), (123, 456, true, 9));
+    built.invalidate();
+    assert_eq!(built.words_version, 0);
+    state.clear_inner();
+    assert_eq!(state.next_built_version(), 4);
+    state.built_version = u64::MAX;
+    assert_eq!(state.next_built_version(), 1);
+}
+
+#[test]
+fn cached_byte_views_for_relocation_follow_named_slots() {
+    let built = Built {
+        words: vec![10, 11, 12, 13],
+        bytes: vec![0, 1, 2, 3],
+        at: vec![1, 2, 3, 4],
+        entries: vec![
+            crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+            crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+            crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT,
+            crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+        ],
+        ..Default::default()
+    };
+    let table = crate::pipeline::host::TablePlan {
+        slot: 0,
+        direct_range: 0..0,
+        used: vec![],
+        named: vec![Some(ResourceType::Srv), None, Some(ResourceType::Uav), Some(ResourceType::Srv)],
+        named_bits: vec![0b1101],
+        indexed: vec![],
+        halves: vec![],
+        half_dwords: vec![],
+        slot_bits: vec![0b0111],
+        every_slot: false,
+        #[cfg(feature = "diagnostics")]
+        constant_reads: vec![],
+    };
+    let patches: Vec<_> = cached_byte_views(&built, &table).collect();
+    assert_eq!(patches, [(0, ResourceType::Srv), (2, ResourceType::Uav)]);
+    let mut copy = built.words.clone();
+    for (slot, _) in patches {
+        copy[slot as usize] = 100 + slot;
+    }
+    assert_eq!(copy, [100, 11, 102, 13]);
+}
+
+#[test]
+fn viewed_keep_gated_condition() {
+    let built = Built {
+        bytes: vec![0, 1, 2],
+        at: vec![1, 2, 3],
+        entries: vec![crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT; 3],
+        ..Default::default()
+    };
+    let mut table = crate::pipeline::host::TablePlan {
+        slot: 0,
+        direct_range: 0..0,
+        used: vec![],
+        named: vec![Some(ResourceType::Srv); 3],
+        named_bits: vec![7],
+        indexed: vec![],
+        halves: vec![],
+        half_dwords: vec![],
+        slot_bits: vec![],
+        every_slot: false,
+        #[cfg(feature = "diagnostics")]
+        constant_reads: vec![],
+    };
+    let picks = [];
+    let reads = Reads { named: &table.named, bits: &table.named_bits, picks: &picks };
+    assert!(viewed_keep_gated(&built, &table));
+    assert_eq!(viewed_byte_entries(&built, &table, reads).count(), 0);
+    table.every_slot = true;
+    let reads = Reads { named: &table.named, bits: &table.named_bits, picks: &picks };
+    assert!(!viewed_keep_gated(&built, &table));
+    assert_eq!(viewed_byte_entries(&built, &table, reads).count(), 3);
+    table.every_slot = false;
+    table.slot_bits = vec![2];
+    let reads = Reads { named: &table.named, bits: &table.named_bits, picks: &picks };
+    assert!(!viewed_keep_gated(&built, &table));
+    assert_eq!(viewed_byte_entries(&built, &table, reads).count(), 1);
+    assert!(viewed_keep_gated(&Built::default(), &table));
 }
 
 /// How long the work of `readable`'s answer stands; with none, it is owed

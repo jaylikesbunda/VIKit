@@ -1364,6 +1364,17 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        let fast = super::fastfp::here();
+        if fast.on() {
+            self.m.set_strict_outputs(
+                self.outputs.iter().enumerate()
+                    .filter(|(_, output)| super::bitcode::strict_kind(u32::from(output.kind)))
+                    .map(|(id, _)| id as u32)
+                    .collect(),
+            );
+            super::fastfp::note_census(self.m.fast_fp_census());
+            self.m.set_fast_fp(fast == super::fastfp::FastFp::Live);
+        }
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

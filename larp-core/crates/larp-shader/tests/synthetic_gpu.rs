@@ -16,6 +16,10 @@ fn synthetic_shader() -> Result<HostShader, String> {
         0xbe82_0380, 0xbe83_0380, 0x3402_0082, 0x7e04_0300,
         0xe070_1000, 0x8000_0201, 0xbf81_0000,
     ];
+    let fast_fp: [u32; 9] = [
+        0xbe82_0380, 0xbe83_0380, 0x3402_0082, 0x7e04_0300,
+        0x1004_04ff, 0x3e00_0000, 0xe070_1000, 0x8000_0201, 0xbf81_0000,
+    ];
     let guarded: [u32; 19] = [
         0xbe82_0380, 0xbe83_0380, 0x3402_0082, 0x7e04_0300,
         0x3606_0081, 0x7d84_0680, 0xbe84_3c6a,
@@ -213,6 +217,7 @@ fn synthetic_shader() -> Result<HostShader, String> {
         "lds-bench" => lds_stress,
         "lds-heavy" => &lds_heavy[..],
         "wave-loop" => &wave_loop_code[..],
+        "fast-fp" => &fast_fp[..],
         _ => &simple[..],
     };
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -277,6 +282,25 @@ fn synthetic_shader() -> Result<HostShader, String> {
     let container = larp_shader::Container::parse(&bytes).map_err(|e| e.to_string())?;
     emit::set_host_max_wave(32);
     emit::emit(&container, &native, &program, &structured, &io, &resources).map_err(|e| e.to_string())
+}
+
+#[test]
+#[ignore = "offline DXIL validation and disassembly"]
+fn fast_fp_synthetic_validates() {
+    assert_eq!(std::env::var("LARP_GPU_CASE").as_deref(), Ok("fast-fp"));
+    let mut shader = synthetic_shader().expect("translate float shader");
+    let mut validator = emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref()).unwrap();
+    validator.validate(&mut shader.dxil).expect("validate float shader");
+    if std::env::var("LARP_FAST_FP").as_deref() == Ok("1") {
+        let dxc = std::env::var_os("LARP_OFFLINE_DXC").expect("LARP_OFFLINE_DXC");
+        let path = std::env::temp_dir().join(format!("larp-fast-fp-{}.dxil", std::process::id()));
+        std::fs::write(&path, &shader.dxil).unwrap();
+        let output = std::process::Command::new(dxc).arg("-dumpbin").arg(&path).output().expect("disassemble DXIL");
+        let _ = std::fs::remove_file(path);
+        assert!(output.status.success(), "DXIL disassembly failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("fmul fast"), "no fast multiplication in DXIL: {text}");
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@ pub(crate) mod stage;
 /// `LARP_VIEW_PADDING=report|verify|1`: placed views' padding words zeroed
 /// before their shape is named ([`shape_of`]).
 mod viewpad;
+mod viewmemo;
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
@@ -731,15 +732,28 @@ fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) ->
     use setnames::Mode;
     let h = shape_hash(&shape);
     let known = shape_known(&shape, h);
+    if viewmemo::mode() == viewmemo::Mode::Verify {
+        viewmemo::check_hash(known, shape_known(&shape, shape_hash(&shape)));
+    }
+    let number = |shape, address| {
+        if viewmemo::single_hash() {
+            shape_number_hashed(shape, address, h)
+        } else {
+            shape_number(shape, address)
+        }
+    };
     // A number of its own (not one `verify` gave only to keep the record as
     // today): as today.
     if let Some(n) = known
         && !(mode == Mode::Verify && setnames::shadow_only(n))
     {
-        return shape_number(shape, address).map(|n| placed_words(n, address));
+        if viewmemo::single_hash() {
+            return known.map(|n| placed_words(n, address));
+        }
+        return number(shape, address).map(|n| placed_words(n, address));
     }
     if !stage::per_frame(view) {
-        let n = shape_number(shape, address)?;
+        let n = number(shape, address)?;
         if mode == Mode::Verify {
             setnames::set_shadow_only(n, false);
         }
@@ -747,7 +761,7 @@ fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) ->
     }
     if setnames::recurring(h) {
         bound::add(bound::C::NamePromoted);
-        let n = shape_number(shape, address)?;
+        let n = number(shape, address)?;
         if mode == Mode::Verify {
             setnames::set_shadow_only(n, false);
         }
@@ -759,10 +773,10 @@ fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) ->
                 bound::add(bound::C::NameMade);
                 return Some(placed_words(setnames::FRAMED_SHAPE, name));
             }
-            shape_number(shape, address).map(|n| placed_words(n, address))
+            number(shape, address).map(|n| placed_words(n, address))
         }
         Mode::Verify => {
-            let n = shape_number(shape, address)?;
+            let n = number(shape, address)?;
             let words = placed_words(n, address);
             if known.is_none() {
                 setnames::set_shadow_only(n, true);
@@ -776,15 +790,19 @@ fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) ->
         }
         Mode::Report | Mode::Off => {
             bound::add(bound::C::NameWould);
-            shape_number(shape, address).map(|n| placed_words(n, address))
+            number(shape, address).map(|n| placed_words(n, address))
         }
     }
 }
 
 fn shape_number(shape: Shape, address: u64) -> Option<u32> {
+    let h = shape_hash(&shape);
+    shape_number_hashed(shape, address, h)
+}
+
+fn shape_number_hashed(shape: Shape, address: u64, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
     let at = h as usize % SHAPE_NUMBERS_KEPT;
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
         Some(Some((s, n))) if *s == shape => Some(*n),
@@ -2092,6 +2110,11 @@ pub(crate) extern "system" fn create_placed_uav(
 /// place ([`Record::carried`], `stage::carry`).
 fn placed_record(handle: u64, view: View) {
     if handle == 0 {
+        return;
+    }
+    let lazy = viewmemo::mode();
+    if lazy != viewmemo::Mode::Off {
+        viewmemo::placed_record(handle, view, lazy);
         return;
     }
     let host = view.clone();

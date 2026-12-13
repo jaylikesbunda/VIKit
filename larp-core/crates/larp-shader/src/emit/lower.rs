@@ -827,6 +827,7 @@ struct Lower<'a> {
     mesh_writes: Vec<usize>,
     /// `LARP_F16_NATIVE` set: the 16-bit float narrowings emitted ([`Self::f16_bits`]).
     f16_sites: super::f16native::Sites,
+    strict_lowering: bool,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -3136,6 +3137,13 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let fast = super::fastfp::mode().on();
+        let has_nan_test = fast && insts().any(|i| super::fastfp::nan_test(i.name()));
+        let strict_lowering = has_nan_test
+            || (fast && x.outputs.iter().chain(&x.prims).any(|output| super::bitcode::strict_kind(u32::from(output.kind))));
+        if has_nan_test {
+            s.m.set_strict_all();
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3601,6 +3609,7 @@ impl<'a> Lower<'a> {
             mesh_call: None,
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
+            strict_lowering,
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
         }
     }
@@ -5669,12 +5678,23 @@ impl<'a> Lower<'a> {
         )
     }
 
+    fn fast_lowering(&self) -> super::fastfp::FastFp {
+        super::fastfp::lowering_mode(super::fastfp::here(), self.strict_lowering)
+    }
+
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        let fast = self.fast_lowering();
+        if fast.on() {
+            super::fastfp::note_site(0);
+            if fast == super::fastfp::FastFp::Live {
+                return r;
+            }
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5719,6 +5739,13 @@ impl<'a> Lower<'a> {
     /// bits for every input); with the switch set the narrowing is counted by `kind`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         use super::f16native::{F16Native, f16_native};
+        let fast = self.fast_lowering();
+        if fast.on() {
+            super::fastfp::note_site(1);
+            if fast == super::fastfp::FastFp::Live {
+                return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+            }
+        }
         if self.f16_sm62_active() && !rtz {
             let half = self.s.m.half();
             let i16t = self.s.m.int(16);
@@ -5992,6 +6019,33 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        let fast = self.fast_lowering();
+        if fast.on() {
+            super::fastfp::note_site(2);
+            if fast == super::fastfp::FastFp::Live {
+                let values = [a, b, third];
+                let constants: Vec<_> = values.iter().enumerate()
+                    .filter_map(|(i, &value)| self.s.m.float_value(value).filter(|v| v.is_finite()).map(|v| (i, value, v)))
+                    .collect();
+                if constants.len() >= 2 {
+                    let x = values[3 - constants[0].0 - constants[1].0];
+                    let ((lo, low), (hi, high)) = if constants[0].2 <= constants[1].2 {
+                        ((constants[0].1, constants[0].2), (constants[1].1, constants[1].2))
+                    } else {
+                        ((constants[1].1, constants[1].2), (constants[0].1, constants[0].2))
+                    };
+                    if low == 0.0 && high == 1.0 {
+                        return self.unary(7, x);
+                    }
+                    let raised = self.binary(35, x, lo);
+                    return self.binary(36, raised, hi);
+                }
+                let lo = self.binary(36, a, b);
+                let hi = self.binary(35, a, b);
+                let t = self.binary(36, hi, third);
+                return self.binary(35, lo, t);
+            }
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -6032,6 +6086,17 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        let fast = self.fast_lowering();
+        if fast.on() {
+            super::fastfp::note_site(3);
+            if fast == super::fastfp::FastFp::Live {
+                let whole = self.unary(26, x);
+                let part = self.s.m.bin(c, Bin::Sub, x, whole);
+                let k = self.s.m.f32(TWO_PI.to_bits());
+                let angle = self.s.m.bin(c, Bin::Mul, part, k);
+                return self.unary(if cosine { 12 } else { 13 }, angle);
+            }
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -6106,6 +6171,16 @@ impl<'a> Lower<'a> {
             || finite_nonzero(fb)
         {
             return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let fast = self.fast_lowering();
+        if fast.on() {
+            super::fastfp::note_site(4);
+            if fast == super::fastfp::FastFp::Live
+                && !self.s.m.may_be_non_finite(a, 3)
+                && !self.s.m.may_be_non_finite(b, 3)
+            {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);

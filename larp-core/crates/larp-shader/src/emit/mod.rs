@@ -104,6 +104,7 @@ pub mod sites;
 mod container;
 mod counted;
 mod f16native;
+mod fastfp;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
@@ -144,6 +145,7 @@ pub use f16native::{
     F16Native, disable_f16_sm62, f16_native, f16_native_live, f16_native_setting, f16_sm62, program_lines as f16_native_programs,
     summary as f16_native_summary,
 };
+pub use fastfp::{FastFp, key as fast_fp_key, summary as fast_fp_summary};
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
 
@@ -1105,6 +1107,11 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    let _fast_fp = if fastfp::mode().on() {
+        Some(fastfp::enter(by_hash::hash(c), native.stage))
+    } else {
+        None
+    };
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
         interphigh::scan(by_hash::hash(c), native.stage, p);

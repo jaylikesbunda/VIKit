@@ -8,8 +8,10 @@
 use std::collections::HashMap;
 
 mod d2;
+mod fastfp;
 pub mod opt;
 pub(super) mod pairs;
+pub(crate) use fastfp::strict_kind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -221,6 +223,9 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    fast_fp: bool,
+    strict_outputs: Vec<u32>,
+    strict_all: bool,
 }
 
 impl Module {
@@ -1306,6 +1311,7 @@ impl Module {
         }
         w.exit();
 
+        let strict = self.fast_fp.then(|| self.strict_fp_insts());
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1320,6 +1326,9 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
+                    Op::Bin(op, a, b) if strict.as_ref().is_some_and(|s| self.fast_bin(i, s)) => {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f])
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),

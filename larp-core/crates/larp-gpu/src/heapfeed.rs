@@ -61,6 +61,8 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_FEED_MERGE` (heapfeed\merge.rs).
 mod merge;
+mod feedlock;
+mod noalloc;
 pub(crate) mod scatter;
 
 /// Whether `LARP_FEED_MERGE` is set (`crate::submitphases` keeps its rows).
@@ -493,7 +495,7 @@ fn direct(mapped: usize, start: usize, from: usize, to: usize, event: Event) {
     let mut pieces = 0;
     {
         let own = OWN.read().unwrap_or_else(|e| e.into_inner());
-        for (a, b) in outside(from, to, &own) {
+        for (a, b) in noalloc::pieces(from, to, &own, false) {
             place(mapped, start, a, b);
             kept += b - a;
             pieces += 1;
@@ -626,6 +628,32 @@ impl Feed {
         #[cfg(target_arch = "x86_64")]
         unsafe { std::arch::x86_64::_mm_sfence() };
         self.push_queued(buffer, offset, arena, (from - start) as u64, len, event);
+        Ok(())
+    }
+
+    fn queue_verified(
+        &mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, event: u8,
+    ) -> Result<(), Want> {
+        let len = to - from;
+        let piece = self.staging.cut_from(len as u64, made)?;
+        let mut bytes = vec![0; len];
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), len);
+            bytes.copy_from_slice(beside);
+        } else {
+            take(from, bytes.as_mut_ptr(), len);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        take(from, bytes.as_mut_ptr(), len);
+        // SAFETY: the piece names this many mapped staging bytes and is disjoint from `bytes`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), piece.data, len) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        let ticket = feedlock::reserved(from, start, &piece, bytes.clone());
+        self.push_queued(piece.buffer, piece.offset, piece.arena, (from - start) as u64, len as u64, event);
+        feedlock::completed(ticket, bytes);
         Ok(())
     }
 }
@@ -796,7 +824,6 @@ impl OutsidePieces {
         }
     }
 
-    #[cfg(any(feature = "diagnostics", test))]
     fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
         self.inline[..self.inline_len].iter().chain(self.spilled.iter())
     }
@@ -840,12 +867,17 @@ impl IntoIterator for OutsidePieces {
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     let mut out = OutsidePieces::new();
+    outside_each(from, to, skip, |piece| out.push(piece));
+    out
+}
+
+fn outside_each(from: usize, to: usize, skip: &[(usize, usize)], mut push: impl FnMut((usize, usize))) {
     if from >= to {
-        return out;
+        return;
     }
     if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
-        out.push((from, to));
-        return out;
+        push((from, to));
+        return;
     }
     let mut at = from;
     for &(a, b) in skip {
@@ -856,7 +888,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
             break;
         }
         if a > at {
-            out.push((at, a));
+            push((at, a));
         }
         at = at.max(b);
         if at >= to {
@@ -864,9 +896,8 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
         }
     }
     if at < to {
-        out.push((at, to));
+        push((at, to));
     }
-    out
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -899,6 +930,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         direct(mapped, start, address.max(start), end.min(stop), event);
         return;
     }
+    let lock_mode = feedlock::mode();
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -907,7 +939,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = (!lock_mode.lean()).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -944,17 +976,30 @@ pub fn written(address: usize, len: usize, event: Event) {
         let has_model = false;
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
-        let mut reserved: Vec<(usize, usize, Piece)> = Vec::new();
+        let mut reserved: Vec<(usize, usize, Piece, bool, Option<u64>)> = Vec::new();
+        let mut queued_n = 0u64;
+        let mut queued_bytes = 0u64;
+        let mut refused_bytes = 0u64;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let pieces = noalloc::pieces(from, to, &feed.cards_own, lock_mode.lean());
             let mut kept = 0;
             if has_model {
                 for (a, b) in pieces {
-                    match feed.queue(start, a, b, &mut made, event as u8) {
+                    let result = if lock_mode == feedlock::Mode::Verify {
+                        feed.queue_verified(start, a, b, &mut made, event as u8)
+                    } else {
+                        feed.queue(start, a, b, &mut made, event as u8)
+                    };
+                    match result {
                         Ok(()) => {
                             kept += b - a;
-                            count(2 * event as usize, 1);
-                            count(2 * event as usize + 1, (b - a) as u64);
+                            if lock_mode.lean() {
+                                queued_n += 1;
+                                queued_bytes += (b - a) as u64;
+                            } else {
+                                count(2 * event as usize, 1);
+                                count(2 * event as usize + 1, (b - a) as u64);
+                            }
                             #[cfg(feature = "diagnostics")]
                             if let Feed { follow, model: Some(model), .. } = &mut *feed {
                                 follow.stated(a, b, event, model, start);
@@ -968,11 +1013,46 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
             } else {
                 for (a, b) in pieces {
+                    if matches!(lock_mode, feedlock::Mode::Split | feedlock::Mode::Verify)
+                        && !lock_mode.split(b - a)
+                    {
+                        let result = if lock_mode == feedlock::Mode::Verify {
+                            feed.queue_verified(start, a, b, &mut made, event as u8)
+                        } else {
+                            feed.queue(start, a, b, &mut made, event as u8)
+                        };
+                        match result {
+                            Ok(()) => {
+                                kept += b - a;
+                                queued_n += 1;
+                                queued_bytes += (b - a) as u64;
+                            }
+                            Err(want) => {
+                                wanted = Some((want, a));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     match feed.staging.cut_from((b - a) as u64, &mut made) {
                         Ok(piece) => {
                             kept += b - a;
                             feed.in_flight.push((a, b));
-                            reserved.push((a, b, piece));
+                            let early = lock_mode.split(b - a);
+                            let ticket = if lock_mode == feedlock::Mode::Verify {
+                                let mut expected = vec![0; b - a];
+                                take(a, expected.as_mut_ptr(), expected.len());
+                                Some(feedlock::reserved(a, start, &piece, expected))
+                            } else {
+                                None
+                            };
+                            if early {
+                                feed.push_queued(
+                                    piece.buffer.clone(), piece.offset, piece.arena,
+                                    (a - start) as u64, (b - a) as u64, event as u8,
+                                );
+                            }
+                            reserved.push((a, b, piece, early, ticket));
                         }
                         Err(want) => {
                             wanted = Some((want, a));
@@ -984,17 +1064,35 @@ pub fn written(address: usize, len: usize, event: Event) {
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+                if lock_mode.lean() {
+                    refused_bytes = (passed - kept) as u64;
+                } else {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
+                    }
+                    count(REFUSED + 1, (passed - kept) as u64);
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
+        feedlock::section(lock_mode, reserved.len());
+        if queued_n != 0 {
+            count(2 * event as usize, queued_n);
+            count(2 * event as usize + 1, queued_bytes);
+        }
+        if refused_bytes != 0 {
+            if !refused {
+                count(REFUSED, 1);
+                refused = true;
+            }
+            count(REFUSED + 1, refused_bytes);
+        }
         if !reserved.is_empty() {
-            for &(a, b, ref piece) in &reserved {
+            for &(a, b, ref piece, _, _) in &reserved {
                 take(a, piece.data, b - a);
             }
             #[cfg(target_arch = "x86_64")]
@@ -1002,16 +1100,35 @@ pub fn written(address: usize, len: usize, event: Event) {
                 std::arch::x86_64::_mm_sfence();
             }
             let mut feed = self::feed();
-            for (a, b, piece) in reserved {
+            let mut copied_n = 0u64;
+            let mut copied_bytes = 0u64;
+            for (a, b, piece, early, ticket) in reserved {
+                if let Some(ticket) = ticket {
+                    // SAFETY: this staging piece is reserved for this copy until it is sent.
+                    let actual = unsafe { std::slice::from_raw_parts(piece.data, b - a) }.to_vec();
+                    feedlock::completed(ticket, actual);
+                }
                 if let Some(pos) = feed.in_flight.iter().position(|&r| r == (a, b)) {
                     feed.in_flight.swap_remove(pos);
                 }
                 let len = (b - a) as u64;
-                feed.push_queued(piece.buffer, piece.offset, piece.arena, (a - start) as u64, len, event as u8);
-                count(2 * event as usize, 1);
-                count(2 * event as usize + 1, len);
+                if !early {
+                    feed.push_queued(piece.buffer, piece.offset, piece.arena, (a - start) as u64, len, event as u8);
+                }
+                if lock_mode.lean() {
+                    copied_n += 1;
+                    copied_bytes += len;
+                } else {
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, len);
+                }
             }
             FEED_DONE.notify_all();
+            drop(feed);
+            if copied_n != 0 {
+                count(2 * event as usize, copied_n);
+                count(2 * event as usize + 1, copied_bytes);
+            }
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -2101,8 +2218,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, queue: usize, submitte
     let (queued, buffer) = {
         let asked = phases.then(std::time::Instant::now);
         let mut feed = feed();
-        while !feed.in_flight.is_empty() {
-            feed = FEED_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
+        feed = feedlock::wait_copies(feed);
+        if feedlock::mode() == feedlock::Mode::Verify {
+            feedlock::sent(&feed.queued);
         }
         if let Some(t) = asked {
             crate::submitphases::feed_locked(t.elapsed().as_nanos() as u64);

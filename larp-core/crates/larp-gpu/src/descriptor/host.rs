@@ -1405,14 +1405,20 @@ impl HostHeap {
             // `LARP_OPT_VIEW_MIRROR`: an unchanged word is not written again
             // (the RAM copy says; calls for one slot are under its lock).
             let value = stride.unwrap_or(0) | kind;
-            if let Some(packed) = &self.packed_strides {
-                let held = self.shifts.as_ref().and_then(|s| s.2.held.get(index as usize));
-                packed.update(index, !larp_shader::emit::VIEW_SHIFT_BITS, value & !larp_shader::emit::VIEW_SHIFT_BITS, held, None);
-            }
-            if self.mirror.as_ref().is_none_or(|m| m.stride_changes(index, value, word)) {
+            let verify_packed = larp_shader::emit::packed_heap_shifts_verify();
+            let stride_changed = self.mirror.as_ref().is_none_or(|m| m.stride_changes(index, value, word));
+            if stride_changed {
                 // SAFETY: inside the mapping; shaders read it while we write (a
                 // dword, either value is one the slot had).
                 unsafe { word.write_volatile(value) };
+            }
+            if packed_stride_needed(stride_changed, verify_packed)
+                && let Some(packed) = &self.packed_strides
+            {
+                let held = verify_packed
+                    .then(|| self.shifts.as_ref().and_then(|s| s.2.held.get(index as usize)))
+                    .flatten();
+                packed.update(index, !larp_shader::emit::VIEW_SHIFT_BITS, value & !larp_shader::emit::VIEW_SHIFT_BITS, held, None);
             }
         }
         // `LARP_OPT_VIEW_MIRROR`: a slot outside the buffer set that gets no
@@ -2563,6 +2569,11 @@ static NONZERO_SHIFTS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static PACKED_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PACKED_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[inline]
+fn packed_stride_needed(changed: bool, verify: bool) -> bool {
+    changed || verify
+}
+
 struct PackedStrides {
     card: usize,
     words: Box<[std::sync::atomic::AtomicU32]>,
@@ -2590,16 +2601,22 @@ impl PackedStrides {
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(word) = self.words.get(index as usize) else { return };
+        let verify = larp_shader::emit::packed_heap_shifts_verify();
+        if shift.is_none() && !verify && (word.load(Relaxed) & mask) == (bits & mask) {
+            return;
+        }
         let _guard = self.stripes[index as usize & 63].lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(held), Some(shift)) = (held, shift) {
             held.store(shift as u8, Relaxed);
         }
         let before = word.load(Relaxed);
         let merged = (before & !mask) | (bits & mask);
-        word.store(merged, Relaxed);
-        // SAFETY: the mapping contains this slot and the stripe serializes its writers.
-        unsafe { (self.card as *mut u32).add(index as usize).write_volatile(merged) };
-        if larp_shader::emit::packed_heap_shifts_verify() {
+        if merged != before {
+            word.store(merged, Relaxed);
+            // SAFETY: the mapping contains this slot and the stripe serializes its writers.
+            unsafe { (self.card as *mut u32).add(index as usize).write_volatile(merged) };
+        }
+        if verify {
             let expected_stride = if shift.is_some() { before } else { bits } & larp_shader::emit::VIEW_PACKED_STRIDE_BITS;
             let matches = (merged & larp_shader::emit::VIEW_PACKED_STRIDE_BITS) == expected_stride
                 && held.is_none_or(|h| ((merged >> larp_shader::emit::VIEW_SHIFT_POS) & 12) == (u32::from(h.load(Relaxed)) & 12));
@@ -2626,9 +2643,36 @@ pub(crate) fn shifts_gen() -> u64 {
 
 #[cfg(test)]
 mod packed_stride_tests {
-    use super::PackedStrides;
+    use super::{PackedStrides, packed_stride_needed};
     use larp_shader::emit::{SHIFT_STRUCTURE, VIEW_INTEGER, VIEW_PACKED_STRIDE_BITS, VIEW_SHIFT_BITS, VIEW_SHIFT_POS, VIEW_SIGNED};
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    #[test]
+    fn mirrored_unchanged_stride_skips_packed_update() {
+        assert!(!packed_stride_needed(false, false));
+        assert!(packed_stride_needed(true, false));
+        assert!(packed_stride_needed(false, true));
+        assert!(packed_stride_needed(true, true));
+
+        let mut card = Box::new(0u32);
+        let packed = PackedStrides::new((&mut *card as *mut u32) as usize);
+        let mut mirror = 0;
+        for value in [0, 23, 23, VIEW_INTEGER | 23, VIEW_INTEGER | 23, 0x3000_002a, 0x3000_002a] {
+            let changed = std::mem::replace(&mut mirror, value) != value;
+            if packed_stride_needed(changed, false) {
+                packed.update(0, !VIEW_SHIFT_BITS, value & !VIEW_SHIFT_BITS, None, None);
+            }
+            assert_eq!(packed.words[0].load(Relaxed) & !VIEW_SHIFT_BITS, value & !VIEW_SHIFT_BITS);
+        }
+        let held = AtomicU8::new(0);
+        packed.update(0, VIEW_SHIFT_BITS, 4 << VIEW_SHIFT_POS, Some(&held), Some(4));
+        let before = packed.words[0].load(Relaxed);
+        if packed_stride_needed(false, false) {
+            packed.update(0, !VIEW_SHIFT_BITS, mirror & !VIEW_SHIFT_BITS, None, None);
+        }
+        assert_eq!(packed.words[0].load(Relaxed), before);
+        assert_eq!((before >> VIEW_SHIFT_POS) & 12, 4);
+    }
 
     #[test]
     fn packed_stride_and_shift_updates_do_not_clobber_each_other() {
@@ -2675,6 +2719,38 @@ mod packed_stride_tests {
         assert_eq!(word, *card);
         assert_eq!(word & VIEW_PACKED_STRIDE_BITS, 9999);
         assert_eq!((word >> VIEW_SHIFT_POS) & 12, 12);
+    }
+
+    #[test]
+    fn unchanged_updates_skip_card_write_and_keep_shift_metadata() {
+        let mut card = Box::new(0u32);
+        let packed = PackedStrides::new((&mut *card as *mut u32) as usize);
+        let held = AtomicU8::new(0);
+        packed.update(0, !VIEW_SHIFT_BITS, 31, Some(&held), None);
+        packed.update(0, VIEW_SHIFT_BITS, 4 << VIEW_SHIFT_POS, Some(&held), Some(4));
+        let word = packed.words[0].load(Relaxed);
+        assert_eq!(*card, word);
+        *card = u32::MAX;
+        packed.update(0, !VIEW_SHIFT_BITS, 31, Some(&held), None);
+        assert_eq!(*card, u32::MAX);
+        held.store(0, Relaxed);
+        packed.update(0, VIEW_SHIFT_BITS, 4 << VIEW_SHIFT_POS, Some(&held), Some(4));
+        assert_eq!(held.load(Relaxed), 4);
+        assert_eq!(*card, u32::MAX);
+        assert_eq!(packed.words[0].load(Relaxed), word);
+        if !larp_shader::emit::packed_heap_shifts_verify() {
+            let guard = packed.stripes[0].lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    packed.update(0, !VIEW_SHIFT_BITS, 31, Some(&held), None);
+                    tx.send(()).unwrap();
+                });
+                let skipped_lock = rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+                drop(guard);
+                assert!(skipped_lock);
+            });
+        }
     }
 }
 

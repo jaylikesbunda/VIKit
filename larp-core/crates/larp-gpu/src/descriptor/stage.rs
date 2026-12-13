@@ -2297,6 +2297,12 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     words
 }
 
+pub(super) fn carry_how(view: &View, i: u32, generation: u32) -> ([u32; 5], super::bound::Carry) {
+    let (words, how) = carry_counted(view, i, generation);
+    super::bound::carried(how);
+    (words, how)
+}
+
 /// [`carry`], with what it carried (`super::bound`).
 ///
 /// With `LARP_CAP_GUARD`, a placed buffer view whose record is a table

@@ -252,6 +252,9 @@ impl Pending {
             if kept_for_list && made.is_some() && self.asked.load(Ordering::Relaxed) == u64::MAX {
                 keep::kept(super::blobs::take_blob_bytes());
             }
+            if super::share::on() && let Some(pipeline) = made.as_mut() {
+                super::share::kept(pipeline);
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);

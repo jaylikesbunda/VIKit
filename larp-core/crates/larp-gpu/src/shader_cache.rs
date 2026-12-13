@@ -131,6 +131,7 @@ fn digest(version: bool) -> [u8; 32] {
         if larp_shader::emit::f16_native_live() {
             hash.update(b"LARP_F16_NATIVE=1\0");
         }
+        hash.update(&larp_shader::emit::fast_fp_key());
         if larp_shader::emit::f16_sm62() {
             hash.update(b"LARP_F16_SM62=1\0");
         }
@@ -164,6 +165,7 @@ fn translation(
     interp_report_start();
     vignette_report_start();
     f16_report_start();
+    fast_fp_report_start();
     if larp_shader::emit::direct_table_slots_suppressed() {
         return translate(container);
     }
@@ -180,6 +182,18 @@ fn translation(
         ),
         None => translate(container),
     }
+}
+
+fn fast_fp_report_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) || larp_shader::emit::fast_fp_summary().is_none() {
+        return;
+    }
+    crate::stall::on_exit(|| {
+        if let Some(line) = larp_shader::emit::fast_fp_summary() {
+            tracing::info!("{line}");
+        }
+    });
 }
 
 /// `LARP_INTERP_HIGH_HALF` (`report` or `1`): the translation tally
