@@ -33,7 +33,7 @@ type OverrideKey = Extract<keyof GameEntry, `${string}Override`>;
 const cats: Array<{ key: Cat; label: string; icon: IconName; hint: string; keys: OverrideKey[]; larpOnly?: boolean }> = [
   { key: 'details', label: 'Details', icon: 'info', hint: 'Shown in the library and on the game page.', keys: [] },
   { key: 'files', label: 'Files & runtime', icon: 'folder', hint: 'What VIKit runs and where it keeps the game’s data.', keys: ['runtimeOverride', 'profileOverride', 'titlePackDirOverride', 'saveDataDirOverride', 'fastWarmOverride'] },
-  { key: 'saves', label: 'Saves', icon: 'drive', hint: 'Inspect, back up, restore, share and import save containers.', keys: ['saveBackupEnabledOverride', 'saveBackupKeepOverride'] },
+  { key: 'saves', label: 'Saves', icon: 'drive', hint: 'Back up, restore, share and import saved games.', keys: ['saveBackupEnabledOverride', 'saveBackupKeepOverride'] },
   { key: 'display', label: 'Display', icon: 'monitor', hint: 'The display mode the title sees.', keys: ['resolutionOverride', 'displayRefreshOverride', 'borderlessOverride'] },
   { key: 'upscaling', label: 'Upscaling', icon: 'bolt', hint: 'Render size and the upscaler that fills the output.', keys: ['upscalerOverride', 'dlssModeOverride', 'dlssPresetOverride', 'renderScaleOverride', 'fsrSharpnessOverride'] },
   { key: 'framegen', label: 'Frame generation', icon: 'gauge', hint: 'Generated frames, latency and the frame cap.', keys: ['frameGenModeOverride', 'frameGenOverride', 'frameGenMultiplierOverride', 'reflexModeOverride', 'fpsCapOverride'] },
@@ -96,9 +96,9 @@ export function GameSettingsModal({ game, runtimes, settings, onClose, onSave }:
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="animate-fade-in grid h-[min(760px,90vh)] w-full max-w-5xl grid-cols-[232px_minmax(0,1fr)] overflow-hidden rounded-xl border border-white/[0.08] bg-ink-900 shadow-soft">
-        <aside className="flex min-h-0 flex-col gap-0.5 border-r border-white/[0.05] bg-ink-925 p-3">
-          <div className="px-3 pb-4 pt-2">
+      <div className="animate-fade-in flex h-[min(760px,90vh)] w-full max-w-5xl flex-col overflow-hidden md:grid md:grid-cols-[232px_minmax(0,1fr)] rounded-xl border border-white/[0.08] bg-ink-900 shadow-soft">
+        <aside className="flex shrink-0 flex-row gap-0.5 overflow-x-auto border-b border-white/[0.05] bg-ink-925 p-3 md:min-h-0 md:flex-col md:overflow-visible md:border-b-0 md:border-r">
+          <div className="hidden px-3 pb-4 pt-2 md:block">
             <div className="text-[11px] font-medium text-mist-500">Properties</div>
             <div className="mt-0.5 truncate text-[15px] font-semibold text-mist-50" title={draft.title}>{draft.title || 'Untitled game'}</div>
           </div>
@@ -110,7 +110,7 @@ export function GameSettingsModal({ game, runtimes, settings, onClose, onSave }:
                 type="button"
                 onClick={() => setCat(c.key)}
                 className={clsx(
-                  'flex h-9 w-full items-center gap-3 rounded-lg px-3 text-left text-[13px] font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-white/30',
+                  'flex h-9 w-auto shrink-0 items-center gap-3 rounded-lg px-3 text-left md:w-full text-[13px] font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-white/30',
                   cat === c.key ? 'bg-white/[0.08] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]' : 'text-mist-400 hover:bg-white/[0.04] hover:text-mist-100',
                 )}
               >
@@ -191,17 +191,17 @@ export function GameSettingsModal({ game, runtimes, settings, onClose, onSave }:
 
             {cat === 'saves' && (
               <div className="space-y-8">
+                <SavesPanel gameId={game.id} />
                 <Section title="Automatic backup settings">
                   <Group>
-                    <Row label="Back up before launch" description="Writes a full archive before the runtime starts. Backup failure is logged but does not stop the launch." marked={draft.saveBackupEnabledOverride != null}>
+                    <Row label="Automatic backups" description="Create a backup each time the game starts." marked={draft.saveBackupEnabledOverride != null}>
                       <Tri value={draft.saveBackupEnabledOverride} global={settings.saveBackupEnabled} onChange={(v) => patch({ saveBackupEnabledOverride: v })} />
                     </Row>
-                    <Row label="Backups kept" description="Older automatic archives for this game are removed after a successful backup." marked={draft.saveBackupKeepOverride != null}>
+                    <Row label="Keep" description="Older backups are removed automatically." marked={draft.saveBackupKeepOverride != null}>
                       <Amount value={draft.saveBackupKeepOverride} global={String(settings.saveBackupKeep)} min={1} max={50} unit="archives" onChange={(v) => patch({ saveBackupKeepOverride: v })} />
                     </Row>
                   </Group>
                 </Section>
-                <SavesPanel gameId={game.id} />
               </div>
             )}
 

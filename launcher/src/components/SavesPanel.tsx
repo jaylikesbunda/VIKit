@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api, errorText } from '../api';
 import type { ArchiveInspection, SaveConflictChoice, SaveContainerInfo, SaveContainerSelector, SaveOverview } from '../types';
 import { formatBytes, formatDate } from '../utils';
-import { Badge, Card, Group, Note, Row, Section, Segmented, Status } from './form';
+import { Badge, Card, Note, Section, Segmented } from './form';
 import { Button, IconButton } from './ui';
 
 const keyOf = (container: SaveContainerSelector) => `${container.userId}/${container.serviceConfigId}/${container.containerName}`;
@@ -24,6 +24,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   const [pendingArchive, setPendingArchive] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState<{ error: boolean; message: string } | null>(null);
+  const inspectionRef = useRef<HTMLDivElement>(null);
 
   const refresh = useCallback(async () => {
     const [next, found] = await Promise.all([api.getSaveOverview(gameId), api.discoverGameSaves(gameId)]);
@@ -34,6 +35,10 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   useEffect(() => {
     void refresh().catch((error) => setStatus({ error: true, message: errorText(error) }));
   }, [refresh]);
+
+  useEffect(() => {
+    if (inspection) inspectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [inspection]);
 
   const run = async (label: string, action: () => Promise<string>) => {
     setBusy(label);
@@ -55,8 +60,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
       const result = await api.inspectSaveArchive(gameId, path);
       setInspection(result);
       setPendingArchive(path);
-      if (result.conflictCount > 0) setStatus({ error: false, message: `Ready to import; ${result.conflictCount} existing container${result.conflictCount === 1 ? '' : 's'} will conflict.` });
-      else setStatus({ error: false, message: 'Archive is valid and ready to import.' });
+      setStatus(null);
     } catch (error) {
       setStatus({ error: true, message: errorText(error) });
     } finally {
@@ -84,7 +88,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
     if (typeof path !== 'string') return;
     await run('Backing up…', async () => {
       const result = await api.backupGameSaves(gameId, path, containers, containers == null);
-      return `Backed up ${result.containers} container${result.containers === 1 ? '' : 's'} (${formatBytes(result.bytes)}) to ${result.path}.`;
+      return `Backup created (${formatBytes(result.bytes)}).`;
     });
   };
 
@@ -97,8 +101,8 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
     if (!pendingArchive) return;
     await run('Importing…', async () => {
       const result = await api.importSaveArchive(gameId, pendingArchive, conflict);
-      const backup = result.backupPath ? ` Existing data was first backed up to ${result.backupPath}.` : '';
-      return `Imported ${result.importedContainers}, skipped ${result.skippedContainers}, kept both as ${result.renamedContainers}.${backup}`;
+      const backup = result.backupPath ? ' Existing data was backed up first.' : '';
+      return `Imported ${result.importedContainers} saved game${result.importedContainers === 1 ? '' : 's'}.${backup}`;
     });
     setInspection(null);
     setPendingArchive(null);
@@ -108,9 +112,9 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
     const safeName = container.containerName.replace(/[^\w.-]+/g, '-');
     const path = await save({ defaultPath: `${safeName}-v${container.version}.viksaves`, filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }] });
     if (typeof path !== 'string') return;
-    await run('Exporting…', async () => {
+    await run('Preparing share copy…', async () => {
       const result = await api.exportSaveContainer(gameId, container, path);
-      return `Exported “${container.displayName}” without machine paths or user names (${formatBytes(result.bytes)}).`;
+      return `Share copy created (${formatBytes(result.bytes)}). Personal settings and machine paths are not included.`;
     });
   };
 
@@ -119,7 +123,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   };
 
   const deleteContainer = async (container: SaveContainerInfo) => {
-    if (!window.confirm(`Move “${container.displayName}” version ${container.version} to the Recycle Bin?`)) return;
+    if (!window.confirm(`Delete “${container.displayName}”? It will be moved to the Recycle Bin.`)) return;
     await run('Deleting…', async () => {
       await api.deleteSaveContainer(gameId, container);
       return `Moved “${container.displayName}” to the Recycle Bin.`;
@@ -127,115 +131,116 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   };
 
   const importExternal = async (path: string, label: string) => {
-    await run('Importing…', async () => {
+    await run('Copying saves…', async () => {
       const result = await api.importExternalSaves(gameId, path, conflict);
-      return `Copied ${result.importedContainers} container${result.importedContainers === 1 ? '' : 's'} from ${label}; the original folder was not moved or changed.`;
+      return `Copied ${result.importedContainers} saved game${result.importedContainers === 1 ? '' : 's'} from ${label}.`;
     });
   };
 
   const selectedContainers = useMemo(() => overview?.containers.filter((container) => selected.has(keyOf(container))) ?? [], [overview, selected]);
   const locked = disabled || Boolean(overview?.running) || busy != null;
+  const containerCount = overview?.containers.length ?? 0;
+  const totalSize = overview?.totalSizeBytes ?? 0;
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      <Section title="Backup" description="Protect this progress, or bring in a backup. You can also drop an archive here.">
+        <Card className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-mist-100">
+                {overview ? `${containerCount} saved game${containerCount === 1 ? '' : 's'} · ${formatBytes(totalSize)}` : 'Scanning saves…'}
+              </div>
+              <div className="mt-1 text-xs text-mist-500">Last backup: {time(overview?.lastBackupAt)}</div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="primary" icon="downloads" disabled={busy != null || containerCount === 0} onClick={() => void backup(null)}>Back up</Button>
+              <Button size="sm" icon="plus" disabled={locked} onClick={() => void chooseImport()}>Restore or import</Button>
+              <Button size="sm" variant="ghost" icon="folder" onClick={() => void api.openSavesFolder(gameId).catch((e) => setStatus({ error: true, message: errorText(e) }))}>Folder</Button>
+            </div>
+          </div>
+          {selectedContainers.length > 0 && (
+            <div className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
+              <span className="text-xs text-mist-400">{selectedContainers.length} selected</span>
+              <Button size="sm" variant="ghost" disabled={busy != null} onClick={() => void backup(selectedContainers)}>Back up selected</Button>
+            </div>
+          )}
+        </Card>
+      </Section>
+
+      {inspection && (
+        <div ref={inspectionRef}>
+          <Card className="space-y-4 border-sky-400/20">
+            <div>
+              <div className="text-sm font-medium text-mist-100">Ready to import</div>
+              <div className="mt-1 text-xs leading-5 text-mist-500">
+                {inspection.containers.length} saved game{inspection.containers.length === 1 ? '' : 's'} · {formatBytes(inspection.totalBytes)}
+                {inspection.conflictCount > 0 ? ` · ${inspection.conflictCount} already exist${inspection.conflictCount === 1 ? 's' : ''}` : ' · no conflicts'}
+              </div>
+            </div>
+            {inspection.conflictCount > 0 && (
+              <Segmented
+                value={conflict}
+                onChange={setConflict}
+                options={[{ value: 'replace', label: 'Replace existing' }, { value: 'keepBoth', label: 'Keep both' }, { value: 'skip', label: 'Skip existing' }]}
+                className="w-full max-w-xl"
+              />
+            )}
+            <div className="flex justify-end gap-2">
+              <Button size="sm" variant="ghost" onClick={() => { setInspection(null); setPendingArchive(null); }}>Cancel</Button>
+              <Button size="sm" variant="primary" disabled={locked} onClick={() => void importPending()}>Import</Button>
+            </div>
+          </Card>
+        </div>
+      )}
+
       <Section
-        title="Save containers"
-        description="Newest committed versions only. Incomplete staging folders left by an interrupted write are ignored. Drop a .viksaves or .zip archive anywhere in this window to check it."
-        action={(
-          <div className="flex gap-2">
-            <Button size="sm" icon="refresh" onClick={() => void refresh()} disabled={busy != null}>Refresh</Button>
-            <Button size="sm" icon="folder" onClick={() => void api.openSavesFolder(gameId).catch((e) => setStatus({ error: true, message: errorText(e) }))}>Open folder</Button>
-          </div>
-        )}
+        title="Saved games"
+        action={<Button size="sm" variant="ghost" icon="refresh" onClick={() => void refresh()} disabled={busy != null}>Refresh</Button>}
       >
-        {overview?.running && <div className="mb-3"><Note tone="warn">The game is running. Importing, restoring, or deleting saves is disabled until it exits.</Note></div>}
+        {overview?.running && <div className="mb-3"><Note tone="warn">Close the game before restoring, importing, or deleting saves.</Note></div>}
         <Card className="p-0">
-          <div className="grid grid-cols-[24px_minmax(0,1.5fr)_80px_90px_120px_90px] items-center gap-3 border-b border-white/[0.06] px-4 py-2.5 text-[11px] font-medium text-mist-500">
-            <span /><span>Container</span><span>Version</span><span>Size</span><span>Modified</span><span className="text-right">Actions</span>
-          </div>
           {overview?.containers.length ? overview.containers.map((container) => {
             const key = keyOf(container);
             return (
-              <div key={key} className="grid grid-cols-[24px_minmax(0,1.5fr)_80px_90px_120px_90px] items-center gap-3 border-b border-white/[0.04] px-4 py-3 last:border-0">
+              <div key={key} className="grid grid-cols-[22px_minmax(0,1fr)_auto_auto] items-center gap-3 border-b border-white/[0.04] px-4 py-3 last:border-0">
                 <input
                   type="checkbox"
+                  aria-label={`Select ${container.displayName || container.containerName}`}
                   checked={selected.has(key)}
                   disabled={busy != null}
                   onChange={(event) => setSelected((old) => { const next = new Set(old); if (event.target.checked) next.add(key); else next.delete(key); return next; })}
                   className="h-3.5 w-3.5 accent-sky-400"
                 />
-                <div className="min-w-0">
+                <div className="min-w-0" title={`Version ${container.version} · ${container.blobCount} blob${container.blobCount === 1 ? '' : 's'}`}>
                   <div className="truncate text-sm font-medium text-mist-100">{container.displayName || container.containerName}</div>
-                  <div className="mt-0.5 truncate text-[11px] text-mist-500">{container.containerName} · {container.blobCount} blob{container.blobCount === 1 ? '' : 's'} · user {container.userId}</div>
+                  <div className="mt-0.5 text-xs text-mist-500">{formatDate(container.modifiedAt)}</div>
                 </div>
-                <div className="text-sm tabular-nums text-mist-300">v{container.version}</div>
-                <div className="text-sm tabular-nums text-mist-300">{formatBytes(container.sizeBytes)}</div>
-                <div className="text-xs text-mist-400">{formatDate(container.modifiedAt)}</div>
+                <div className="text-sm tabular-nums text-mist-400">{formatBytes(container.sizeBytes)}</div>
                 <div className="flex justify-end gap-1">
-                  <IconButton icon="downloads" label="Export for sharing" disabled={busy != null} onClick={() => void exportContainer(container)} />
-                  <IconButton icon="trash" label="Move to Recycle Bin" disabled={locked} onClick={() => void deleteContainer(container)} />
+                  <IconButton icon="downloads" label="Share this save" disabled={busy != null} onClick={() => void exportContainer(container)} />
+                  <IconButton icon="trash" label="Delete this save" disabled={locked} onClick={() => void deleteContainer(container)} />
                 </div>
               </div>
             );
-          }) : <div className="px-4 py-8 text-center text-sm text-mist-500">{overview ? 'No committed save containers found.' : 'Scanning saves…'}</div>}
+          }) : <div className="px-4 py-8 text-center text-sm text-mist-500">{overview ? 'No saved games yet.' : 'Scanning saves…'}</div>}
         </Card>
       </Section>
 
-      <Section title="Backup and restore" description="Archives are ordinary zip files with a small JSON header. Shared exports contain only container data, not settings.ini, local storage, machine paths, or user names.">
-        <Group>
-          <Row label="Create backup" description="Backups write atomically beside the archive path; a failed write never replaces a good archive.">
-            <div className="flex gap-2">
-              <Button size="sm" icon="downloads" disabled={busy != null || !overview?.containers.length} onClick={() => void backup(null)}>Back up all</Button>
-              <Button size="sm" variant="ghost" disabled={busy != null || selectedContainers.length === 0} onClick={() => void backup(selectedContainers)}>Back up selected ({selectedContainers.length})</Button>
-            </div>
-          </Row>
-          <Row label="Import archive" description="The archive is validated first. Existing saves that would be replaced are backed up automatically.">
-            <Button size="sm" icon="plus" disabled={locked} onClick={() => void chooseImport()}>Choose archive…</Button>
-          </Row>
-          <Row label="When a container exists" description="Keep both writes the incoming copy as a new version; skip leaves the current save untouched.">
-            <Segmented value={conflict} onChange={setConflict} options={[{ value: 'replace', label: 'Replace' }, { value: 'keepBoth', label: 'Keep both' }, { value: 'skip', label: 'Skip' }]} className="w-80" />
-          </Row>
-          <Row label="Automatic backups" description="Configured at the top of this Saves page. Archives are kept next to the saves, never in the removable cache.">
-            <Button size="sm" variant="ghost" icon="folder" onClick={() => void api.openSaveBackupsFolder(gameId).catch((e) => setStatus({ error: true, message: errorText(e) }))}>Open backups</Button>
-          </Row>
-          <Row label="Last backup" description={overview?.lastBackupAt ? 'Newest automatic backup in the save-backups folder.' : 'No automatic backup has been found yet.'}>
-            <Badge tone={overview?.lastBackupAt ? 'ok' : 'muted'}>{time(overview?.lastBackupAt)}</Badge>
-          </Row>
-        </Group>
-      </Section>
-
-      {inspection && (
-        <Section title="Archive check">
-          <Card className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="ok">Valid archive</Badge>
-              <Badge tone="muted">{inspection.containers.length} container{inspection.containers.length === 1 ? '' : 's'}</Badge>
-              <Badge tone="muted">{formatBytes(inspection.totalBytes)}</Badge>
-              {inspection.conflictCount > 0 && <Badge tone="warn">{inspection.conflictCount} conflict{inspection.conflictCount === 1 ? '' : 's'}</Badge>}
-            </div>
-            <div className="space-y-1 text-xs leading-5 text-mist-400">
-              <div>Containers: {inspection.containers.map((container) => `${container.displayName} v${container.version}`).join(', ') || 'none'}</div>
-              {inspection.includesSettings && <div>Includes settings.ini. The file is imported only into this game's data folder and is not rewritten.</div>}
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" onClick={() => { setInspection(null); setPendingArchive(null); }}>Cancel</Button>
-              <Button size="sm" variant="primary" disabled={locked} onClick={() => void importPending()}>Import archive</Button>
-            </div>
-          </Card>
-        </Section>
-      )}
-
       {overview && overview.backups.length > 0 && (
-        <Section title="Automatic backups" description="Restore one of the newest automatic backups. The conflict choice above controls existing containers.">
+        <Section
+          title="Automatic backups"
+          action={<Button size="sm" variant="ghost" icon="folder" onClick={() => void api.openSaveBackupsFolder(gameId).catch((e) => setStatus({ error: true, message: errorText(e) }))}>Open folder</Button>}
+        >
           <Card className="p-0">
-            {overview.backups.slice(0, 5).map((backup) => (
+            {overview.backups.slice(0, 3).map((backup) => (
               <div key={backup.path} className="flex items-center justify-between gap-4 border-b border-white/[0.04] px-4 py-3 last:border-0">
                 <div className="min-w-0">
-                  <div className="truncate text-sm text-mist-100">{backup.path.split(/[\\/]/).pop()}</div>
-                  <div className="mt-0.5 text-xs text-mist-500">{time(backup.createdAt)} · {formatBytes(backup.sizeBytes)}</div>
+                  <div className="text-sm text-mist-100">{time(backup.createdAt)}</div>
+                  <div className="mt-0.5 text-xs text-mist-500">{formatBytes(backup.sizeBytes)}</div>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Badge tone={backup.valid ? 'ok' : 'warn'}>{backup.valid ? 'valid' : 'not importable'}</Badge>
+                  {!backup.valid && <Badge tone="warn">Unavailable</Badge>}
                   <Button size="sm" variant="ghost" disabled={locked || !backup.valid} onClick={() => void restoreBackup(backup.path)}>Restore</Button>
                 </div>
               </div>
@@ -245,26 +250,26 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
       )}
 
       {external.length > 0 && (
-        <Section title="Saves found elsewhere" description="These are copies in legacy or configured data folders. Import copies files only; the source is never moved or changed.">
+        <Section title="Other save copies" description="Copy saves found in legacy or configured folders. The originals are left unchanged.">
           <Card className="p-0">
             {external.map((location) => (
-              <div key={`${location.source}:${location.root}`} className="flex items-center justify-between gap-4 border-b border-white/[0.04] px-4 py-3 last:border-0">
+              <div key={`${location.source}:${location.root}`} className="flex items-center justify-between gap-4 border-b border-white/[0.04] px-4 py-3 last:border-0" title={location.root}>
                 <div className="min-w-0">
                   <div className="truncate text-sm text-mist-100">{location.source}</div>
-                  <div className="mt-0.5 truncate text-xs text-mist-500">{location.root}</div>
-                  <div className="mt-0.5 text-xs text-mist-500">{location.containerCount} container{location.containerCount === 1 ? '' : 's'} · {formatBytes(location.totalSizeBytes)} · newest {time(location.newestModifiedAt)}</div>
+                  <div className="mt-0.5 text-xs text-mist-500">{location.containerCount} saved game{location.containerCount === 1 ? '' : 's'} · {formatBytes(location.totalSizeBytes)}</div>
                 </div>
-                <Button size="sm" disabled={locked || location.containerCount === 0} onClick={() => void importExternal(location.root, location.source)}>Import copy</Button>
+                <Button size="sm" disabled={locked || location.containerCount === 0} onClick={() => void importExternal(location.root, location.source)}>Copy here</Button>
               </div>
             ))}
           </Card>
         </Section>
       )}
 
-      <div className="text-xs leading-5">
-        {busy ? <span className="text-mist-300">{busy}</span> : <Status busy={false} status={status}>Backups and imports are validated before use. Exported sharing archives omit settings, local storage, user folder names, and machine paths.</Status>}
-      </div>
+      {(busy || status) && (
+        <div className={`text-xs leading-5 ${status?.error ? 'text-red-300' : 'text-emerald-300'}`} role={status?.error ? 'alert' : 'status'}>
+          {busy ?? status?.message}
+        </div>
+      )}
     </div>
   );
 }
-
