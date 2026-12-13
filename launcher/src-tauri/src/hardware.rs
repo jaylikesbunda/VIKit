@@ -137,11 +137,13 @@ impl HardwareInfo {
         }
     }
 
+    #[allow(dead_code)]
     pub fn supports_dlss_sm86_frame_generation(&self) -> bool {
         self.dlss_sm86_status().is_ok()
     }
 
     /// What the launcher picks when the user has not chosen otherwise.
+    #[allow(dead_code)]
     pub fn default_frame_gen_backend(&self) -> FrameGenBackend {
         if self.supports_dlss_frame_generation() {
             FrameGenBackend::Native
@@ -153,6 +155,7 @@ impl HardwareInfo {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameGenBackend {
     Native,
@@ -552,7 +555,10 @@ fn hags_from_driver() -> Option<bool> {
     }
     const KMTQAITYPE_WDDM_2_7_CAPS: u32 = 70;
 
-    let mut list = EnumAdapters2 { count: 0, adapters: std::ptr::null_mut() };
+    let mut list = EnumAdapters2 {
+        count: 0,
+        adapters: std::ptr::null_mut(),
+    };
     // SAFETY: a count query with no buffer.
     if unsafe { D3DKMTEnumAdapters2(&mut list) } < 0 || list.count == 0 {
         return None;
@@ -633,7 +639,11 @@ mod tests {
     #[test]
     #[ignore = "reads this machine's adapters"]
     fn hags_from_driver_on_this_machine() {
-        println!("hags from driver: {:?}, hags_enabled: {}", hags_from_driver(), hags_enabled());
+        println!(
+            "hags from driver: {:?}, hags_enabled: {}",
+            hags_from_driver(),
+            hags_enabled()
+        );
     }
 
     #[test]
@@ -733,7 +743,10 @@ mod tests {
         let old = card("31.0.15.3699", true).dlss_sm86_status().unwrap_err();
         assert!(old.contains("580") && old.contains("536.99"), "{old}");
         let hags = card("32.0.16.3505", false).dlss_sm86_status().unwrap_err();
-        assert!(hags.contains("HAGS") && hags.contains("Hardware-accelerated"), "{hags}");
+        assert!(
+            hags.contains("HAGS") && hags.contains("Hardware-accelerated"),
+            "{hags}"
+        );
     }
 
     #[test]

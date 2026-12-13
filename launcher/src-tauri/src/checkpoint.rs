@@ -138,8 +138,9 @@ pub fn status(settings: &GlobalSettings, game: &GameEntry) -> PrepareStatus {
         .map(|f| parse(BufReader::new(f)))
         .unwrap_or_default();
     let stale = checkpoint.tier != Tier::None
-        && (is_stale(modified(&file), modified(&runtime)) || !checkpoint.has_quad_rule
-                || !checkpoint.has_naming_rule);
+        && (is_stale(modified(&file), modified(&runtime))
+            || !checkpoint.has_quad_rule
+            || !checkpoint.has_naming_rule);
     PrepareStatus {
         supported: true,
         checkpoint,
@@ -175,31 +176,48 @@ mod tests {
     fn checkpoint_without_the_quad_rule_is_marked() {
         let old = parse(sample("full", "true").as_bytes());
         assert!(old.complete && !old.has_quad_rule);
-        let new = parse(sample("full", "true").replace("settings_hash=cc", "settings_hash=cc\nquad_variants=2").as_bytes());
+        let new = parse(
+            sample("full", "true")
+                .replace("settings_hash=cc", "settings_hash=cc\nquad_variants=2")
+                .as_bytes(),
+        );
         assert!(new.complete && new.has_quad_rule);
     }
 
     #[test]
     fn checkpoint_without_the_naming_rule_is_marked() {
-        let head = sample("full", "true").replace("settings_hash=cc", "settings_hash=cc\nquad_variants=2");
+        let head =
+            sample("full", "true").replace("settings_hash=cc", "settings_hash=cc\nquad_variants=2");
         let old = parse(head.as_bytes());
         assert!(old.complete && old.has_quad_rule && !old.has_naming_rule);
-        let v1 = parse(head.replace("quad_variants=2", "quad_variants=2\nnames=1").as_bytes());
+        let v1 = parse(
+            head.replace("quad_variants=2", "quad_variants=2\nnames=1")
+                .as_bytes(),
+        );
         assert!(!v1.has_naming_rule);
-        let new = parse(head.replace("quad_variants=2", "quad_variants=2\nnames=2").as_bytes());
+        let new = parse(
+            head.replace("quad_variants=2", "quad_variants=2\nnames=2")
+                .as_bytes(),
+        );
         assert!(new.complete && new.has_quad_rule && new.has_naming_rule);
     }
 
     #[test]
     fn tolerates_missing_and_garbled_files() {
         assert_eq!(parse("".as_bytes()), Checkpoint::default());
-        assert_eq!(parse("complete=true\n--\n".as_bytes()), Checkpoint::default());
+        assert_eq!(
+            parse("complete=true\n--\n".as_bytes()),
+            Checkpoint::default()
+        );
         assert_eq!(parse(&[0xff, 0xfe, b'\n', 0x00][..]), Checkpoint::default());
         let odd = parse("tier=weird\ncomplete=true".as_bytes());
         assert_eq!(odd, Checkpoint::default());
         // A header with no keys: nothing done.
         let cut = parse("tier=full\nruntime_version=0.2.0".as_bytes());
-        assert_eq!((cut.tier, cut.complete, cut.done_count), (Tier::Full, false, 0));
+        assert_eq!(
+            (cut.tier, cut.complete, cut.done_count),
+            (Tier::Full, false, 0)
+        );
     }
 
     #[test]
@@ -233,6 +251,9 @@ mod tests {
         })
         .unwrap();
         assert!(json.contains("\"tier\":\"full\""), "{json}");
-        assert!(json.contains("\"doneCount\":4") && json.contains("\"runtimeVersion\":\"0.2.0\""), "{json}");
+        assert!(
+            json.contains("\"doneCount\":4") && json.contains("\"runtimeVersion\":\"0.2.0\""),
+            "{json}"
+        );
     }
 }

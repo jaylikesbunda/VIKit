@@ -128,8 +128,7 @@ pub fn install_with_progress(
 ) -> Result<PathBuf, String> {
     let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let root = config_dir.join("dlssg-sm86");
-    fs::create_dir_all(&root)
-        .map_err(|e| format!("creating DLSSG SM86 install directory: {e}"))?;
+    fs::create_dir_all(&root).map_err(|e| format!("creating DLSSG SM86 install directory: {e}"))?;
     let destination = install_dir(config_dir);
     if installation_complete(&destination) {
         verify_installed(&destination)?;
@@ -206,9 +205,9 @@ fn verify_dll(path: &Path, name: &str, bytes: u64, sha: &str) -> Result<(), Stri
 fn authenticode(path: &Path, name: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::WinTrust::{
-        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-        WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -295,14 +294,15 @@ Directory=dlssg_sm86\\logs
 }
 
 pub fn write_ini(directory: &Path, generated: u32) -> Result<(), String> {
-    fs::write(directory.join("dlssg_sm86.ini"), ini_text(generated))
-        .map_err(|e| format!("writing {}: {e}", directory.join("dlssg_sm86.ini").display()))
+    fs::write(directory.join("dlssg_sm86.ini"), ini_text(generated)).map_err(|e| {
+        format!(
+            "writing {}: {e}",
+            directory.join("dlssg_sm86.ini").display()
+        )
+    })
 }
 
-fn download_archive(
-    dest: &Path,
-    progress: &mut impl FnMut(u64, u64),
-) -> Result<(), String> {
+fn download_archive(dest: &Path, progress: &mut impl FnMut(u64, u64)) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
@@ -313,8 +313,8 @@ fn download_archive(
         .call()
         .map_err(|e| format!("downloading DLSSG for SM86: {e}"))?;
     let mut reader = response.into_reader().take(EXPECTED_BYTES + 1);
-    let mut out = fs::File::create(dest)
-        .map_err(|e| format!("creating DLSSG SM86 download: {e}"))?;
+    let mut out =
+        fs::File::create(dest).map_err(|e| format!("creating DLSSG SM86 download: {e}"))?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut received = 0u64;
     let mut reported = 0u64;

@@ -313,9 +313,7 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn scan_version(
-    container_dir: &Path,
-) -> Option<(
+type ScannedVersion = (
     u64,
     PathBuf,
     String,
@@ -324,7 +322,9 @@ fn scan_version(
     Vec<u64>,
     u64,
     Option<u64>,
-)> {
+);
+
+fn scan_version(container_dir: &Path) -> Option<ScannedVersion> {
     let mut versions = Vec::new();
     for entry in std::fs::read_dir(container_dir).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -529,7 +529,7 @@ fn list_backups(dir: &Path, title_id: u32) -> Vec<SaveBackupInfo> {
             });
         }
     }
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     out
 }
 
@@ -620,8 +620,8 @@ fn safe_relative_component(part: &str) -> bool {
     if part.is_empty()
         || part == "."
         || part == ".."
-        || part.ends_with(|c| c == '.' || c == ' ')
-        || part.contains(|c| matches!(c, '\\' | '/' | ':' | '\0'))
+        || part.ends_with(['.', ' '])
+        || part.contains(['\\', '/', ':', '\0'])
     {
         return false;
     }
@@ -694,7 +694,11 @@ fn temp_output(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("save-archive");
-    path.with_file_name(format!(".{name}.tmp-{}-{}", std::process::id(), precise_stamp()))
+    path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        precise_stamp()
+    ))
 }
 
 fn move_temp_into_place(temp: &Path, dest: &Path) -> Result<(), String> {
@@ -1035,23 +1039,20 @@ fn validate_archive_payloads(path: &Path, title_id: u32) -> Result<ArchiveHeader
     let header = validate_archive(path, title_id)?;
     let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut zip = ZipArchive::new(file).map_err(|e| format!("reading save archive: {e}"))?;
-    let check_entry = |zip: &mut ZipArchive<File>, name: String, expected: Option<u64>| -> Result<(), String> {
-        let mut entry = zip
-            .by_name(&name)
-            .map_err(|_| format!("archive is missing '{name}'"))?;
-        let written = io::copy(&mut entry, &mut io::sink())
-            .map_err(|e| format!("archive entry '{name}' is unreadable: {e}"))?;
-        if expected.is_some_and(|size| written != size) {
-            return Err(format!("archive entry '{name}' has the wrong length"));
-        }
-        Ok(())
-    };
+    let check_entry =
+        |zip: &mut ZipArchive<File>, name: String, expected: Option<u64>| -> Result<(), String> {
+            let mut entry = zip
+                .by_name(&name)
+                .map_err(|_| format!("archive is missing '{name}'"))?;
+            let written = io::copy(&mut entry, &mut io::sink())
+                .map_err(|e| format!("archive entry '{name}' is unreadable: {e}"))?;
+            if expected.is_some_and(|size| written != size) {
+                return Err(format!("archive entry '{name}' has the wrong length"));
+            }
+            Ok(())
+        };
     for (index, container) in header.containers.iter().enumerate() {
-        check_entry(
-            &mut zip,
-            format!("containers/{index}/{MANIFEST}"),
-            None,
-        )?;
+        check_entry(&mut zip, format!("containers/{index}/{MANIFEST}"), None)?;
         for blob_index in 0..container.blobs.len() {
             check_entry(
                 &mut zip,
@@ -1061,11 +1062,7 @@ fn validate_archive_payloads(path: &Path, title_id: u32) -> Result<ArchiveHeader
         }
     }
     for file in &header.storage_files {
-        check_entry(
-            &mut zip,
-            format!("storage/{}", file.path),
-            Some(file.size),
-        )?;
+        check_entry(&mut zip, format!("storage/{}", file.path), Some(file.size))?;
     }
     if header.includes_settings {
         check_entry(&mut zip, "settings.ini".into(), None)?;
@@ -1154,7 +1151,11 @@ fn finish_blob(file: &mut File, expected: u64, written: u64) -> Result<(), Strin
 }
 
 fn normalized_config(config: &str) -> &str {
-    if config.is_empty() { "default" } else { config }
+    if config.is_empty() {
+        "default"
+    } else {
+        config
+    }
 }
 
 fn next_version_number(root: &Path) -> u64 {
@@ -1192,7 +1193,11 @@ fn pre_import_backup(
     }
     let dir = backup_dir(data_root, title_id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let dest = dir.join(format!("before-import-{}.{}", precise_stamp(), ARCHIVE_EXTENSION));
+    let dest = dir.join(format!(
+        "before-import-{}.{}",
+        precise_stamp(),
+        ARCHIVE_EXTENSION
+    ));
     create_archive(data_root, title_id, exe_path, &dest, None, true, "full")?;
     Ok(Some(dest))
 }
@@ -1298,8 +1303,8 @@ fn commit_copied_container(
 pub fn recycle_path(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
     };
 
     if !path.exists() {
@@ -1746,7 +1751,10 @@ pub fn inspect_external(
         launcher_version: env!("CARGO_PKG_VERSION").into(),
         title_exe_blake3: None,
         container_count: summaries.len(),
-        conflict_count: summaries.iter().filter(|container| container.conflict).count(),
+        conflict_count: summaries
+            .iter()
+            .filter(|container| container.conflict)
+            .count(),
         containers: summaries,
         total_bytes,
         includes_storage,
@@ -1966,11 +1974,9 @@ mod tests {
         import_archive(&target, TITLE, None, &archive, ConflictChoice::KeepBoth).unwrap();
         let scanned = scan_containers(&title_dir(&target, TITLE));
         assert_eq!(scanned.len(), 2);
-        assert!(
-            scanned
-                .iter()
-                .any(|c| c.info.container_name == "slot_one_imported")
-        );
+        assert!(scanned
+            .iter()
+            .any(|c| c.info.container_name == "slot_one_imported"));
 
         import_archive(&target, TITLE, None, &archive, ConflictChoice::Skip).unwrap();
         let original = scan_containers(&title_dir(&target, TITLE))
@@ -2053,7 +2059,14 @@ mod tests {
         let inspection = inspect_external(temp.path(), TITLE, &outer).unwrap();
         assert_eq!(inspection.kind, "folder");
         assert_eq!(inspection.container_count, 1);
-        let result = import_external(temp.path(), TITLE, None, &source_title, ConflictChoice::Replace).unwrap();
+        let result = import_external(
+            temp.path(),
+            TITLE,
+            None,
+            &source_title,
+            ConflictChoice::Replace,
+        )
+        .unwrap();
         assert_eq!(result.imported_containers, 1);
         assert_eq!(scan_containers(&title_dir(temp.path(), TITLE)).len(), 1);
     }

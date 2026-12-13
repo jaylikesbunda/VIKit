@@ -979,7 +979,10 @@ pub fn validate_game(game: &GameEntry) -> Result<(), String> {
     if game.fsr_sharpness_override.is_some_and(|v| v > 100) {
         return Err("per-game upscaler sharpening must be between 0 and 100%".into());
     }
-    if game.save_backup_keep_override.is_some_and(|v| v == 0 || v > 50) {
+    if game
+        .save_backup_keep_override
+        .is_some_and(|v| v == 0 || v > 50)
+    {
         return Err("per-game automatic save backups must keep between 1 and 50 archives".into());
     }
     Ok(())
@@ -1290,10 +1293,20 @@ mod tests {
         assert_eq!(game.last_session_pipelines, None);
         let settings: GlobalSettings = serde_json::from_str("{}").unwrap();
         assert!(settings.prepare_all_before_play);
-        let saved = SessionPipelines { made: 3, compiled: 2, from_blobs: 1, wait_ms: 40, dropped: 0, at: 9 };
+        let saved = SessionPipelines {
+            made: 3,
+            compiled: 2,
+            from_blobs: 1,
+            wait_ms: 40,
+            dropped: 0,
+            at: 9,
+        };
         let json = serde_json::to_string(&saved).unwrap();
         assert!(json.contains("fromBlobs") && json.contains("waitMs"));
-        assert_eq!(serde_json::from_str::<SessionPipelines>(&json).unwrap(), saved);
+        assert_eq!(
+            serde_json::from_str::<SessionPipelines>(&json).unwrap(),
+            saved
+        );
     }
 
     #[test]
@@ -1406,7 +1419,12 @@ mod tests {
         let settings: GlobalSettings = serde_json::from_value(value).unwrap();
         assert_eq!(settings.frame_gen_mode, FrameGenMode::DlssSm86);
 
-        let mut value = serde_json::to_value(GameEntry::new("Example".into(), PathBuf::from("example.exe"), 1)).unwrap();
+        let mut value = serde_json::to_value(GameEntry::new(
+            "Example".into(),
+            PathBuf::from("example.exe"),
+            1,
+        ))
+        .unwrap();
         value["frameGenModeOverride"] = serde_json::json!("dlss-sm86");
         let game: GameEntry = serde_json::from_value(value).unwrap();
         assert_eq!(game.frame_gen_mode_override, Some(FrameGenMode::DlssSm86));
@@ -1414,11 +1432,26 @@ mod tests {
 
     #[test]
     fn a_merged_dlss_choice_migrates_by_card_generation() {
-        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(20)), FrameGenMode::DlssSm86);
-        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(30)), FrameGenMode::DlssSm86);
-        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(40)), FrameGenMode::Dlss);
-        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Dlss, Some(50)), FrameGenMode::Dlss);
-        assert_eq!(migrated_frame_gen_mode(FrameGenMode::Fsr, Some(30)), FrameGenMode::Fsr);
+        assert_eq!(
+            migrated_frame_gen_mode(FrameGenMode::Dlss, Some(20)),
+            FrameGenMode::DlssSm86
+        );
+        assert_eq!(
+            migrated_frame_gen_mode(FrameGenMode::Dlss, Some(30)),
+            FrameGenMode::DlssSm86
+        );
+        assert_eq!(
+            migrated_frame_gen_mode(FrameGenMode::Dlss, Some(40)),
+            FrameGenMode::Dlss
+        );
+        assert_eq!(
+            migrated_frame_gen_mode(FrameGenMode::Dlss, Some(50)),
+            FrameGenMode::Dlss
+        );
+        assert_eq!(
+            migrated_frame_gen_mode(FrameGenMode::Fsr, Some(30)),
+            FrameGenMode::Fsr
+        );
     }
 
     #[test]

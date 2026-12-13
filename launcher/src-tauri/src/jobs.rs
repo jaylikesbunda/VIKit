@@ -979,8 +979,12 @@ impl ProcessManager {
                                     ));
                                     record.env.remove("LARP_DLSSG_SM86");
                                     record.dlssg_sm86_ini = None;
-                                    record.env.insert("LARP_FRAME_GENERATION".into(), "2x".into());
-                                    record.env.insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
+                                    record
+                                        .env
+                                        .insert("LARP_FRAME_GENERATION".into(), "2x".into());
+                                    record
+                                        .env
+                                        .insert("LARP_FRAME_GENERATOR".into(), "fsr".into());
                                     if !record.env.contains_key("LARP_FSR_PATH") {
                                         let settings = manager.inner.config.get().settings;
                                         if let Some(dir) =
@@ -1067,18 +1071,29 @@ impl ProcessManager {
             };
             job_game.and_then(|game_id| {
                 let game = config.games.iter().find(|game| game.id == game_id)?.clone();
-                if !game.save_backup_enabled_override.unwrap_or(config.settings.save_backup_enabled) {
+                if !game
+                    .save_backup_enabled_override
+                    .unwrap_or(config.settings.save_backup_enabled)
+                {
                     return None;
                 }
                 let title_id = saves::title_id_for_exe(&game.exe_path)?;
-                let (_, profile) = crate::runtime::resolve_runtime_for_game(&config.settings, Some(&game))?;
-                let root = crate::env::effective_save_data_dir(&config.settings, profile.as_ref(), &game);
-                let keep = game.save_backup_keep_override.unwrap_or(config.settings.save_backup_keep);
-                Some(match saves::automatic_backup(&root, title_id, Some(&game.exe_path), keep) {
-                    Ok(Some(path)) => format!("automatic save backup written to {}", path.display()),
-                    Ok(None) => "no save data was present for an automatic backup".to_string(),
-                    Err(err) => format!("warning: automatic save backup failed: {err}"),
-                })
+                let (_, profile) =
+                    crate::runtime::resolve_runtime_for_game(&config.settings, Some(&game))?;
+                let root =
+                    crate::env::effective_save_data_dir(&config.settings, profile.as_ref(), &game);
+                let keep = game
+                    .save_backup_keep_override
+                    .unwrap_or(config.settings.save_backup_keep);
+                Some(
+                    match saves::automatic_backup(&root, title_id, Some(&game.exe_path), keep) {
+                        Ok(Some(path)) => {
+                            format!("automatic save backup written to {}", path.display())
+                        }
+                        Ok(None) => "no save data was present for an automatic backup".to_string(),
+                        Err(err) => format!("warning: automatic save backup failed: {err}"),
+                    },
+                )
             })
         };
 
@@ -1321,8 +1336,10 @@ impl ProcessManager {
                             game.playtime_seconds = game.playtime_seconds.saturating_add(elapsed);
                             game.last_played_at = Some(ended);
                             if let Some(report) = play_pipelines {
-                                game.last_session_pipelines =
-                                    Some(SessionPipelines { at: ended, ..report });
+                                game.last_session_pipelines = Some(SessionPipelines {
+                                    at: ended,
+                                    ..report
+                                });
                             }
                         })
                         .is_ok()
@@ -1915,7 +1932,10 @@ mod tests {
             None
         );
         assert_eq!(parse_play_pipelines("pipelines      in play: 1 made"), None);
-        assert_eq!(parse_play_pipelines("warm           skipped: a complete"), None);
+        assert_eq!(
+            parse_play_pipelines("warm           skipped: a complete"),
+            None
+        );
         assert_eq!(parse_play_pipelines(""), None);
     }
 
@@ -1924,18 +1944,33 @@ mod tests {
         let mut settings = GlobalSettings::default();
         assert!(settings.prepare_all_before_play);
         let mut game = GameEntry::new("Example".into(), PathBuf::from("g/title.exe"), 1);
-        assert_eq!(setup_kind(&settings, &game, Some("rt1")), JobKind::PrepareFull);
+        assert_eq!(
+            setup_kind(&settings, &game, Some("rt1")),
+            JobKind::PrepareFull
+        );
         assert_eq!(setup_kind(&settings, &game, None), JobKind::PrepareFull);
         // Essential shaders done: the full tier is still wanted.
         game.record_prepared_warm(Some("rt1".into()), false, 5);
-        assert_eq!(setup_kind(&settings, &game, Some("rt1")), JobKind::PrepareFull);
+        assert_eq!(
+            setup_kind(&settings, &game, Some("rt1")),
+            JobKind::PrepareFull
+        );
         // Done for this runtime build, not for an updated one.
         game.record_prepared_warm(Some("rt1".into()), true, 6);
-        assert_eq!(setup_kind(&settings, &game, Some("rt1")), JobKind::PreparePlayable);
-        assert_eq!(setup_kind(&settings, &game, Some("rt2")), JobKind::PrepareFull);
+        assert_eq!(
+            setup_kind(&settings, &game, Some("rt1")),
+            JobKind::PreparePlayable
+        );
+        assert_eq!(
+            setup_kind(&settings, &game, Some("rt2")),
+            JobKind::PrepareFull
+        );
         // Off: today's behaviour.
         settings.prepare_all_before_play = false;
-        assert_eq!(setup_kind(&settings, &game, Some("rt2")), JobKind::PreparePlayable);
+        assert_eq!(
+            setup_kind(&settings, &game, Some("rt2")),
+            JobKind::PreparePlayable
+        );
     }
 
     #[test]

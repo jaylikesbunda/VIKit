@@ -914,10 +914,7 @@ fn build_larp_environment(
                 if let Some(dir) = dlssg_sm86_setup_dir() {
                     match crate::dlssg_sm86_setup::verify_installed(&dir) {
                         Ok(()) => {
-                            env.insert(
-                                "LARP_DLSSG_SM86".into(),
-                                dir.to_string_lossy().to_string(),
-                            );
+                            env.insert("LARP_DLSSG_SM86".into(), dir.to_string_lossy().to_string());
                             env.insert("LARP_FRAME_GENERATION".into(), format!("{multiplier}x"));
                             env.insert("LARP_FRAME_GENERATOR".into(), "dlss".into());
                             dlssg_sm86_ini = Some((dir, u32::from(multiplier) - 1));
@@ -2371,7 +2368,10 @@ mod tests {
         assert!(plan.needs_dlssg_sm86_download || plan.env.contains_key("LARP_DLSSG_SM86"));
         assert_eq!(plan.dlssg_sm86_ini.as_ref().map(|(_, n)| *n), Some(3));
 
-        let six = GlobalSettings { frame_gen_multiplier: 6, ..settings.clone() };
+        let six = GlobalSettings {
+            frame_gen_multiplier: 6,
+            ..settings.clone()
+        };
         let plan = larp_plan(&six, &game(), &rtx3060);
         assert_eq!(plan.env["LARP_FRAME_GENERATION"], "6x");
         assert_eq!(plan.dlssg_sm86_ini.as_ref().map(|(_, n)| *n), Some(5));
@@ -2389,12 +2389,23 @@ mod tests {
         let plan = larp_plan(&settings, &game(), &old_driver);
         assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "fsr");
         assert_eq!(plan.env["LARP_FRAME_GENERATION"], "2x");
-        assert!(plan.warnings.iter().any(|w| w.contains("580")), "{:?}", plan.warnings);
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("580")),
+            "{:?}",
+            plan.warnings
+        );
 
-        let no_hags = HardwareInfo { hags_enabled: false, ..rtx3060 };
+        let no_hags = HardwareInfo {
+            hags_enabled: false,
+            ..rtx3060
+        };
         let plan = larp_plan(&settings, &game(), &no_hags);
         assert_eq!(plan.env["LARP_FRAME_GENERATOR"], "fsr");
-        assert!(plan.warnings.iter().any(|w| w.contains("HAGS")), "{:?}", plan.warnings);
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("HAGS")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]

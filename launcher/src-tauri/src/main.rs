@@ -44,15 +44,14 @@ async fn get_config(state: State<'_, AppState>) -> Result<LauncherConfig, String
                 .is_some_and(|rt| g.clone().forget_stale_preparation(&rt))
         });
         let generation = hardware::detect_hardware().rtx_generation();
-        let needs_mode_migration = config::migrated_frame_gen_mode(
-            config.settings.frame_gen_mode,
-            generation,
-        ) != config.settings.frame_gen_mode
-            || config.games.iter().any(|g| {
-                g.frame_gen_mode_override.is_some_and(|mode| {
-                    config::migrated_frame_gen_mode(mode, generation) != mode
-                })
-            });
+        let needs_mode_migration =
+            config::migrated_frame_gen_mode(config.settings.frame_gen_mode, generation)
+                != config.settings.frame_gen_mode
+                || config.games.iter().any(|g| {
+                    g.frame_gen_mode_override.is_some_and(|mode| {
+                        config::migrated_frame_gen_mode(mode, generation) != mode
+                    })
+                });
         if needs_sync || needs_mode_migration {
             if let Ok(updated) = store.mutate(|c| {
                 let settings = c.settings.clone();
@@ -605,7 +604,9 @@ fn get_dlssg_sm86_status(state: State<'_, AppState>) -> Result<DlssgSm86Status, 
     let hardware = hardware::detect_hardware_fresh();
     let requirement = hardware.dlss_sm86_status();
     let installed = dlssg_sm86_setup::managed_dir_if_complete(&dir);
-    let verified = installed.as_ref().map(|dir| dlssg_sm86_setup::verify_installed(dir));
+    let verified = installed
+        .as_ref()
+        .map(|dir| dlssg_sm86_setup::verify_installed(dir));
     let verify_error = verified.as_ref().and_then(|v| v.as_ref().err()).cloned();
     Ok(DlssgSm86Status {
         available: requirement.is_ok() && verify_error.is_none(),
@@ -1292,9 +1293,9 @@ async fn delete_save_container(
 fn discovery_candidates(
     config: &LauncherConfig,
     game: &GameEntry,
-    current: &PathBuf,
+    current: &std::path::Path,
 ) -> Vec<(String, PathBuf)> {
-    let mut out = vec![("Current location".to_string(), current.clone())];
+    let mut out = vec![("Current location".to_string(), current.to_path_buf())];
     out.push((
         "Launcher default".to_string(),
         config::default_config_dir().join("data").join(&game.id),
