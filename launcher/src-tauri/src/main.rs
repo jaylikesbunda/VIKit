@@ -1329,6 +1329,19 @@ async fn discover_game_saves(
 }
 
 #[tauri::command]
+async fn inspect_external_saves(
+    state: State<'_, AppState>,
+    game_id: String,
+    source_path: String,
+) -> Result<saves::ArchiveInspection, String> {
+    let (_, _, root, title_id) = save_context_for(&state, &game_id)?;
+    let source = normalize_path_input(&source_path);
+    tauri::async_runtime::spawn_blocking(move || saves::inspect_external(&root, title_id, &source))
+        .await
+        .map_err(|e| format!("save folder inspection failed: {e}"))?
+}
+
+#[tauri::command]
 async fn import_external_saves(
     state: State<'_, AppState>,
     game_id: String,
@@ -1340,11 +1353,12 @@ async fn import_external_saves(
     mods::ensure_game_stopped(&game)?;
     let source = normalize_path_input(&source_path);
     tauri::async_runtime::spawn_blocking(move || {
+        let source_title_dir = saves::resolve_source_title_dir(&source, title_id)?;
         saves::import_external(
             &root,
             title_id,
             Some(&game.exe_path),
-            &saves::title_dir(&source, title_id),
+            &source_title_dir,
             conflict_choice,
         )
     })
@@ -1554,6 +1568,7 @@ fn main() {
             import_save_archive,
             delete_save_container,
             discover_game_saves,
+            inspect_external_saves,
             import_external_saves,
             open_save_backups_folder,
             copy_diagnostics,

@@ -474,9 +474,20 @@ fn dir_size(path: &Path) -> u64 {
         .sum()
 }
 
+fn file_count(path: &Path) -> usize {
+    if !path.is_dir() {
+        return 0;
+    }
+    WalkDir::new(path)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .count()
+}
+
 fn backup_stats(dir: &Path) -> (usize, u64, Option<u64>) {
     let mut count = 0;
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     let mut newest = None;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -841,7 +852,7 @@ pub fn create_archive(
                 .map_err(|e| format!("reading settings.ini: {e}"))?;
             io::copy(&mut input, &mut zip).map_err(|e| format!("writing settings: {e}"))?;
         }
-        let mut file = zip
+        let file = zip
             .finish()
             .map_err(|e| format!("finishing archive: {e}"))?;
         file.sync_all()
@@ -1024,7 +1035,7 @@ fn validate_archive_payloads(path: &Path, title_id: u32) -> Result<ArchiveHeader
     let header = validate_archive(path, title_id)?;
     let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
     let mut zip = ZipArchive::new(file).map_err(|e| format!("reading save archive: {e}"))?;
-    let mut check_entry = |zip: &mut ZipArchive<File>, name: String, expected: Option<u64>| -> Result<(), String> {
+    let check_entry = |zip: &mut ZipArchive<File>, name: String, expected: Option<u64>| -> Result<(), String> {
         let mut entry = zip
             .by_name(&name)
             .map_err(|_| format!("archive is missing '{name}'"))?;
@@ -1117,7 +1128,7 @@ fn highest_version(container_dir: &Path) -> u64 {
     let mut highest = 0;
     if let Ok(entries) = std::fs::read_dir(container_dir) {
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy();
+            let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(number) =
                 version_number(&name).or_else(|| name.strip_suffix(".new").and_then(version_number))
             {
@@ -1611,6 +1622,139 @@ pub fn discover_locations(
     out
 }
 
+fn looks_like_title_save_dir(path: &Path) -> bool {
+    path.is_dir()
+        && (path.join("saves").is_dir()
+            || path.join("storage").is_dir()
+            || path.join("settings.ini").is_file())
+}
+
+pub fn resolve_source_title_dir(selected: &Path, title_id: u32) -> Result<PathBuf, String> {
+    if !selected.is_dir() {
+        return Err(format!(
+            "save folder does not exist: {}",
+            selected.display()
+        ));
+    }
+    let wanted = format!("{title_id:08X}");
+    let is_wanted_title_dir = |path: &Path| {
+        looks_like_title_save_dir(path)
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&wanted))
+    };
+    if is_wanted_title_dir(selected) {
+        return Ok(selected.to_path_buf());
+    }
+    for candidate in [
+        selected.join(&wanted),
+        selected.join("data").join(&wanted),
+        selected.join("victory").join("data").join(&wanted),
+        selected.join("larp").join("data").join(&wanted),
+    ] {
+        if is_wanted_title_dir(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    let mut visited = 0usize;
+    for entry in WalkDir::new(selected)
+        .min_depth(1)
+        .max_depth(4)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        visited += 1;
+        if visited > 10_000 {
+            break;
+        }
+        let path = entry.path();
+        if is_wanted_title_dir(path) {
+            return Ok(path.to_path_buf());
+        }
+        for candidate in [
+            path.join(&wanted),
+            path.join("data").join(&wanted),
+            path.join("victory").join("data").join(&wanted),
+            path.join("larp").join("data").join(&wanted),
+        ] {
+            if is_wanted_title_dir(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!(
+        "no saves for title {wanted} were found in {}",
+        selected.display()
+    ))
+}
+
+pub fn inspect_external(
+    data_root: &Path,
+    title_id: u32,
+    selected: &Path,
+) -> Result<ArchiveInspection, String> {
+    let source_title_dir = resolve_source_title_dir(selected, title_id)?;
+    let containers = scan_containers(&source_title_dir);
+    let storage_dir = source_title_dir.join("storage");
+    let settings_file = source_title_dir.join("settings.ini");
+    let includes_storage = storage_dir.is_dir();
+    let includes_settings = settings_file.is_file();
+    if containers.is_empty() && !includes_storage && !includes_settings {
+        return Err("no complete saves were found in that folder".into());
+    }
+    let existing = scan_containers(&title_dir(data_root, title_id));
+    let existing_keys: HashSet<String> = existing.iter().map(scanned_key).collect();
+    let summaries: Vec<ImportContainerSummary> = containers
+        .iter()
+        .map(|container| ImportContainerSummary {
+            user_id: container.info.user_id.clone(),
+            service_config_id: container.info.service_config_id.clone(),
+            container_name: container.info.container_name.clone(),
+            display_name: container.info.display_name.clone(),
+            version: container.info.version,
+            blob_count: container.info.blob_count,
+            size_bytes: container.info.size_bytes,
+            conflict: existing_keys.contains(&scanned_key(container)),
+        })
+        .collect();
+    let settings_bytes = settings_file
+        .metadata()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let total_bytes = summaries
+        .iter()
+        .map(|container| container.size_bytes)
+        .sum::<u64>()
+        .saturating_add(dir_size(&storage_dir))
+        .saturating_add(settings_bytes);
+    let created_at = containers
+        .iter()
+        .filter_map(|container| container.info.modified_at)
+        .max()
+        .unwrap_or_else(now_ts);
+    Ok(ArchiveInspection {
+        path: selected.to_string_lossy().into_owned(),
+        kind: "folder".into(),
+        title_id: format!("{title_id:08X}"),
+        created_at,
+        launcher_version: env!("CARGO_PKG_VERSION").into(),
+        title_exe_blake3: None,
+        container_count: summaries.len(),
+        conflict_count: summaries.iter().filter(|container| container.conflict).count(),
+        containers: summaries,
+        total_bytes,
+        includes_storage,
+        includes_settings,
+        storage_file_count: file_count(&storage_dir),
+    })
+}
+
 pub fn import_external(
     data_root: &Path,
     title_id: u32,
@@ -1885,6 +2029,33 @@ mod tests {
             std::fs::read(scanned[0].version_dir.join("0")).unwrap(),
             b"committed"
         );
+    }
+
+    #[test]
+    fn resolves_nested_legacy_download_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("downloaded-save");
+        let data = outer.join("nested").join("victory").join("data");
+        write_container(&data, "slot_one", "Slot One", 1, &[("main", b"data")]);
+        let source_title = title_dir(&data, TITLE);
+        for selected in [
+            outer.clone(),
+            outer.join("nested"),
+            outer.join("nested").join("victory"),
+            data.clone(),
+            source_title.clone(),
+        ] {
+            assert_eq!(
+                resolve_source_title_dir(&selected, TITLE).unwrap(),
+                source_title
+            );
+        }
+        let inspection = inspect_external(temp.path(), TITLE, &outer).unwrap();
+        assert_eq!(inspection.kind, "folder");
+        assert_eq!(inspection.container_count, 1);
+        let result = import_external(temp.path(), TITLE, None, &source_title, ConflictChoice::Replace).unwrap();
+        assert_eq!(result.imported_containers, 1);
+        assert_eq!(scan_containers(&title_dir(temp.path(), TITLE)).len(), 1);
     }
 
     #[test]

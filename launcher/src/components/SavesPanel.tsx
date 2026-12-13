@@ -19,7 +19,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   const [overview, setOverview] = useState<SaveOverview | null>(null);
   const [external, setExternal] = useState<Array<Awaited<ReturnType<typeof api.discoverGameSaves>>[number]>>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [conflict, setConflict] = useState<SaveConflictChoice>('keepBoth');
+  const [conflict, setConflict] = useState<SaveConflictChoice>('replace');
   const [inspection, setInspection] = useState<ArchiveInspection | null>(null);
   const [pendingArchive, setPendingArchive] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -68,6 +68,21 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
     }
   }, [gameId]);
 
+  const inspectFolder = useCallback(async (path: string) => {
+    setBusy('Checking folder…');
+    setStatus(null);
+    try {
+      const result = await api.inspectExternalSaves(gameId, path);
+      setInspection(result);
+      setPendingArchive(path);
+      setStatus(null);
+    } catch (error) {
+      setStatus({ error: true, message: errorText(error) });
+    } finally {
+      setBusy(null);
+    }
+  }, [gameId]);
+
   useEffect(() => {
     if (!('__TAURI_INTERNALS__' in window)) return;
     let unlisten: (() => void) | undefined;
@@ -81,10 +96,16 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   }, [inspectArchive]);
 
   const backup = async (containers: SaveContainerSelector[] | null) => {
-    const path = await save({
-      defaultPath: containers ? 'selected-containers.viksaves' : 'save-backup.viksaves',
-      filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }],
-    });
+    let path: string | null;
+    try {
+      path = await save({
+        defaultPath: containers ? 'selected-containers.viksaves' : 'save-backup.viksaves',
+        filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }],
+      });
+    } catch (error) {
+      setStatus({ error: true, message: errorText(error) });
+      return;
+    }
     if (typeof path !== 'string') return;
     await run('Backing up…', async () => {
       const result = await api.backupGameSaves(gameId, path, containers, containers == null);
@@ -93,16 +114,23 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
   };
 
   const chooseImport = async () => {
-    const path = await open({ filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }] });
-    if (typeof path === 'string') void inspectArchive(path);
+    try {
+      const path = await open({ filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }] });
+      if (typeof path === 'string') void inspectArchive(path);
+    } catch (error) {
+      setStatus({ error: true, message: errorText(error) });
+    }
   };
 
   const importPending = async () => {
     if (!pendingArchive) return;
+    const folder = inspection?.kind === 'folder';
     await run('Importing…', async () => {
-      const result = await api.importSaveArchive(gameId, pendingArchive, conflict);
+      const result = folder
+        ? await api.importExternalSaves(gameId, pendingArchive, conflict)
+        : await api.importSaveArchive(gameId, pendingArchive, conflict);
       const backup = result.backupPath ? ' Existing data was backed up first.' : '';
-      return `Imported ${result.importedContainers} saved game${result.importedContainers === 1 ? '' : 's'}.${backup}`;
+      return `${folder ? 'Copied' : 'Imported'} ${result.importedContainers} saved game${result.importedContainers === 1 ? '' : 's'}.${backup}`;
     });
     setInspection(null);
     setPendingArchive(null);
@@ -110,7 +138,13 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
 
   const exportContainer = async (container: SaveContainerInfo) => {
     const safeName = container.containerName.replace(/[^\w.-]+/g, '-');
-    const path = await save({ defaultPath: `${safeName}-v${container.version}.viksaves`, filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }] });
+    let path: string | null;
+    try {
+      path = await save({ defaultPath: `${safeName}-v${container.version}.viksaves`, filters: [{ name: 'VIKit save archive', extensions: ['viksaves', 'zip'] }] });
+    } catch (error) {
+      setStatus({ error: true, message: errorText(error) });
+      return;
+    }
     if (typeof path !== 'string') return;
     await run('Preparing share copy…', async () => {
       const result = await api.exportSaveContainer(gameId, container, path);
@@ -130,11 +164,13 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
     });
   };
 
-  const importExternal = async (path: string, label: string) => {
-    await run('Copying saves…', async () => {
-      const result = await api.importExternalSaves(gameId, path, conflict);
-      return `Copied ${result.importedContainers} saved game${result.importedContainers === 1 ? '' : 's'} from ${label}.`;
-    });
+  const chooseImportFolder = async () => {
+    try {
+      const path = await open({ directory: true });
+      if (typeof path === 'string') void inspectFolder(path);
+    } catch (error) {
+      setStatus({ error: true, message: errorText(error) });
+    }
   };
 
   const selectedContainers = useMemo(() => overview?.containers.filter((container) => selected.has(keyOf(container))) ?? [], [overview, selected]);
@@ -144,7 +180,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
 
   return (
     <div className="space-y-6">
-      <Section title="Backup" description="Protect this progress, or bring in a backup. You can also drop an archive here.">
+      <Section title="Backup" description="Protect this progress, or bring in an archive or copied save folder. You can also drop an archive here.">
         <Card className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-0">
@@ -155,8 +191,8 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
             </div>
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="primary" icon="downloads" disabled={busy != null || containerCount === 0} onClick={() => void backup(null)}>Back up</Button>
-              <Button size="sm" icon="plus" disabled={locked} onClick={() => void chooseImport()}>Restore or import</Button>
-              <Button size="sm" variant="ghost" icon="folder" onClick={() => void api.openSavesFolder(gameId).catch((e) => setStatus({ error: true, message: errorText(e) }))}>Folder</Button>
+              <Button size="sm" icon="plus" disabled={locked} onClick={() => void chooseImport()}>Import archive</Button>
+              <Button size="sm" icon="folder" disabled={locked} onClick={() => void chooseImportFolder()}>Import folder</Button>
             </div>
           </div>
           {selectedContainers.length > 0 && (
@@ -196,7 +232,12 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
 
       <Section
         title="Saved games"
-        action={<Button size="sm" variant="ghost" icon="refresh" onClick={() => void refresh()} disabled={busy != null}>Refresh</Button>}
+        action={(
+          <div className="flex gap-2">
+            <IconButton icon="folder" label="Open save folder" onClick={() => void api.openSavesFolder(gameId).catch((e) => setStatus({ error: true, message: errorText(e) }))} />
+            <IconButton icon="refresh" label="Refresh saves" onClick={() => void refresh()} disabled={busy != null} />
+          </div>
+        )}
       >
         {overview?.running && <div className="mb-3"><Note tone="warn">Close the game before restoring, importing, or deleting saves.</Note></div>}
         <Card className="p-0">
@@ -258,7 +299,7 @@ export function SavesPanel({ gameId, disabled = false }: Props) {
                   <div className="truncate text-sm text-mist-100">{location.source}</div>
                   <div className="mt-0.5 text-xs text-mist-500">{location.containerCount} saved game{location.containerCount === 1 ? '' : 's'} · {formatBytes(location.totalSizeBytes)}</div>
                 </div>
-                <Button size="sm" disabled={locked || location.containerCount === 0} onClick={() => void importExternal(location.root, location.source)}>Copy here</Button>
+                <Button size="sm" disabled={locked || location.containerCount === 0} onClick={() => void inspectFolder(location.root)}>Import</Button>
               </div>
             ))}
           </Card>

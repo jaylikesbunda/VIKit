@@ -147,6 +147,8 @@ const realApi = {
     invoke<void>('delete_save_container', { gameId, container }),
   discoverGameSaves: (gameId: string) =>
     invoke<ExternalSaveLocation[]>('discover_game_saves', { gameId }),
+  inspectExternalSaves: (gameId: string, sourcePath: string) =>
+    invoke<ArchiveInspection>('inspect_external_saves', { gameId, sourcePath }),
   importExternalSaves: (gameId: string, sourcePath: string, conflictChoice: SaveConflictChoice) =>
     invoke<ImportResult>('import_external_saves', { gameId, sourcePath, conflictChoice }),
   openSaveBackupsFolder: (gameId: string) => invoke<void>('open_save_backups_folder', { gameId }),
@@ -357,6 +359,7 @@ const browserApi: typeof realApi = {
   importSaveArchive: async () => { throw new Error('Save import requires the desktop app.'); },
   deleteSaveContainer: async () => { throw new Error('Save deletion requires the desktop app.'); },
   discoverGameSaves: async () => [],
+  inspectExternalSaves: async () => { throw new Error('Save folder inspection requires the desktop app.'); },
   importExternalSaves: async () => { throw new Error('Save import requires the desktop app.'); },
   openSaveBackupsFolder: async () => { throw new Error('Opening the backup folder requires the desktop app.'); },
   copyDiagnostics: async (gameId) => `VIKit Launcher diagnostics\nbrowser preview\n${gameId}`,
