@@ -39,9 +39,13 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Check launcher formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
       - name: Cache Cargo (larp runtime + launcher)
         uses: swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           workspaces: |
             larp-core
             launcher/src-tauri
@@ -120,9 +124,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
-
-      - name: Check launcher formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
       - name: Run launcher tests with embedded manifest
         shell: pwsh

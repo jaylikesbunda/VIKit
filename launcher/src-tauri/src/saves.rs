@@ -1053,11 +1053,11 @@ fn validate_archive_payloads(path: &Path, title_id: u32) -> Result<ArchiveHeader
         };
     for (index, container) in header.containers.iter().enumerate() {
         check_entry(&mut zip, format!("containers/{index}/{MANIFEST}"), None)?;
-        for blob_index in 0..container.blobs.len() {
+        for (blob_index, blob) in container.blobs.iter().enumerate() {
             check_entry(
                 &mut zip,
                 format!("containers/{index}/blobs/{blob_index}"),
-                Some(container.blobs[blob_index].size),
+                Some(blob.size),
             )?;
         }
     }
