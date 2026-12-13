@@ -75,6 +75,13 @@ See `NOTICE` for the summary.
   sparse color export routing and bounded scalar reads (SFL-Larp / larp
   `#3259`–`#3261`), and `tbuffer_load_format_d16` packing (Legend `e0d3a88`).
 
+### `mackarelghost/soggybiscot`
+- Content-keyed pipeline sharing (`pipeline/share.rs`, `LARP_PSO_SHARE`),
+  fast-math float lowering (`emit/fastfp.rs`, `emit/bitcode/fastfp.rs`,
+  `LARP_FAST_FP`), opt-in heapfeed lock/noalloc modes
+  (`heapfeed/feedlock.rs`, `heapfeed/noalloc.rs`), and view-write memoization
+  (`descriptor/viewmemo.rs`, `LARP_VIEW_WRITE_LAZY`) (GPL-3.0-or-later).
+
 ### Other community forks
 - **DropItLikeItsHot** (v1.2.4, commits `1250552dd` and `fba29a4a9`):
   DirectStorage circular cache, in-flight destination tracking, stage timing,

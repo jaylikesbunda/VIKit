@@ -4,6 +4,22 @@ Changes by release. Within a section, new behaviour is off by default unless a l
 
 ## Unreleased
 
+## v0.4.0
+
+### Highlights
+- Enabled by default (`defaults.rs`, consistent across `run`, `prepare`, and `warm`):
+  - `LARP_DIRECT_TABLE_SLOTS=1` — promotes high-value fixed descriptor-table slots into root constants (`b0`) across compute and graphics stages within the 64-DWORD root-signature budget, omitting `t252` entirely when all table reads are promoted (`=0` or `off` opts out).
+  - `LARP_PACKED_HEAP_SHIFTS=1` — packs per-slot descriptor byte-shift metadata into a compact mirror and folds constant shifts (`LARP_CONST_SHIFT_FOLD=1`) to eliminate redundant shift loads (`=0` or `off` opts out).
+  - `LARP_LANE_PAIRS_SELECTIVE=1`, `LARP_LANE_PAIRS_LDS=1`, `LARP_LANE_PAIRS_LDS_MAX_GROUP=1024` — selective branch widening and 1024-thread groupshared support for Wave64 paired-lane compute kernels (`=0` or `off` opts out).
+  - `LARP_PSO_SHARE=1` — content-keyed pipeline deduplication skipping redundant `SetPipelineState` calls with per-list wrapper caching (`=0` or `off` opts out).
+- Hot-path `larp-gpu` CPU fixes:
+  - Gated `PackedStrides` updates behind `mirror.stride_changes` so unchanged view writes skip the secondary atomic mirror and WC buffer.
+  - Compacted `DirectCache` (`<= 32 B`), removed per-stage `own_cache_pending` zero-initialization, inlined `Source::Own` packed shift lookups, and guarded empty `slot_bits` loops in `stage_lists`.
+  - Cached per-list used-pipeline marks so `LARP_PSO_SHARE` skips avoid `HostList::pipelines` mutex contention.
+- Additional opt-in switches (off by default): `LARP_FAST_FP`, `LARP_GFX_TABLE_CBVS`, `LARP_CFG_GUARD_REGIONS`, `LARP_FEED_LOCK`, `LARP_FEED_NOALLOC`, and `LARP_VIEW_WRITE_LAZY`.
+- Offline shader corpus, GPU differential equivalence (WARP + hardware), and GPU timestamp test harnesses (`larp-shader` `#[ignore]` integration tests).
+- The version is `0.4.0` across the launcher and runtime.
+
 ## v0.3.0
 
 ### Highlights
