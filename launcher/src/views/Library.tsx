@@ -355,7 +355,7 @@ function GameDetail({ game, jobs, logs, settings, runtimes, actions }: { game: G
       </div>
       {identifyOpen && <IdentifyModal game={game} actions={actions} onClose={() => setIdentifyOpen(false)} />}
       {artKind && <ArtworkPicker game={game} actions={actions} initialKind={artKind} hasGridKey={Boolean(settings.steamgriddbKey)} onClose={() => setArtKind(null)} />}
-      {settingsOpen && <GameSettingsModal game={game} runtimes={runtimes} onClose={() => setSettingsOpen(false)} onSave={actions.updateGame} />}
+      {settingsOpen && <GameSettingsModal game={game} runtimes={runtimes} settings={settings} onClose={() => setSettingsOpen(false)} onSave={actions.updateGame} />}
     </main>
   );
 }
