@@ -45,6 +45,34 @@ const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
+/// Mode for `LARP_STREAM_FAST`: enables O(log N) driver-cache VAS scan + idle
+/// thread priority + skip `QueryWorkingSetEx` in trim mode, `mips` read-buffer
+/// pool, and `texheap` allocation info cache & narrow search. Off when unset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StreamFastMode {
+    Off,
+    On,
+    Verify,
+}
+
+fn parse_stream_fast_mode(raw: Option<&str>) -> StreamFastMode {
+    match raw.map(str::trim).unwrap_or("") {
+        "1" | "on" | "ON" | "true" | "TRUE" => StreamFastMode::On,
+        "verify" | "VERIFY" | "report" | "REPORT" => StreamFastMode::Verify,
+        _ => StreamFastMode::Off,
+    }
+}
+
+pub(crate) fn stream_fast_mode() -> StreamFastMode {
+    static MODE: std::sync::OnceLock<StreamFastMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_stream_fast_mode(std::env::var("LARP_STREAM_FAST").ok().as_deref()))
+}
+
+#[inline]
+pub(crate) fn stream_fast_on() -> bool {
+    stream_fast_mode() != StreamFastMode::Off
+}
+
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
     let v = std::env::var("LARP_DRIVER_CACHE_TRIM").ok()?;
@@ -86,6 +114,15 @@ pub(crate) fn start() {
 }
 
 fn run(every: u64, trim: bool) {
+    let fast = stream_fast_on();
+    if fast {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+        // SAFETY: lowers priority of this maintenance thread so VAS walks never
+        // preempt title or D3D12 recording threads.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        }
+    }
     let mut done: Vec<(usize, usize)> = Vec::new();
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
@@ -93,10 +130,20 @@ fn run(every: u64, trim: bool) {
         let views = find();
         let mapped: u64 = views.iter().map(|v| v.1 as u64).sum();
         // What came back in views taken out at earlier looks (still mapped).
-        let back: u64 = done.iter().filter(|d| views.contains(d)).map(|&(b, l)| resident(b, l)).sum();
+        // When `LARP_STREAM_FAST` is active in trim mode, skip `QueryWorkingSetEx`
+        // (which holds the process working-set lock across multi-GiB DXCache views).
+        let back: u64 = if fast && trim {
+            0
+        } else {
+            done.iter().filter(|d| views.contains(d)).map(|&(b, l)| resident(b, l)).sum()
+        };
         FIG[4].fetch_add(back, Relaxed);
         let fresh: Vec<(usize, usize)> = views.iter().filter(|v| !done.iter().any(|d| d.0 == v.0)).copied().collect();
-        let before: u64 = fresh.iter().map(|&(b, l)| resident(b, l)).sum();
+        let before: u64 = if fast && trim {
+            0
+        } else {
+            fresh.iter().map(|&(b, l)| resident(b, l)).sum()
+        };
         let ws_before = crate::ramacct::process()[1];
         let mut after = before;
         let mut skipped = 0;
@@ -104,7 +151,9 @@ fn run(every: u64, trim: bool) {
             for &(base, len) in &fresh {
                 skipped += take_out(base, len);
             }
-            after = fresh.iter().map(|&(b, l)| resident(b, l)).sum();
+            if !(fast && trim) {
+                after = fresh.iter().map(|&(b, l)| resident(b, l)).sum();
+            }
             done.extend(fresh.iter().copied());
             FIG[3].fetch_add(before.saturating_sub(after), Relaxed);
             FIG[5].fetch_add(skipped, Relaxed);
@@ -167,28 +216,87 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
     (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
 }
 
+/// Skips the rest of `alloc_base` in O(log N) `VirtualQuery` calls via
+/// galloping + binary search instead of walking every 4K/64K sub-region.
+fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+    let mut lo = from;
+    let mut step = 64usize << 10;
+    let mut hi: Option<usize> = None;
+    while let Some(probe) = lo.checked_add(step) {
+        if let Some(m) = query(probe)
+            && m.AllocationBase as usize == alloc_base
+        {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            step = step.saturating_mul(2).min(1usize << 30);
+        } else {
+            hi = Some(probe);
+            break;
+        }
+    }
+    let Some(mut hi) = hi else {
+        return lo;
+    };
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2);
+        let aligned = mid & !(PAGE - 1);
+        if aligned <= lo {
+            if let Some(m) = query(lo)
+                && m.AllocationBase as usize == alloc_base
+            {
+                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            }
+            break;
+        }
+        if let Some(m) = query(aligned)
+            && m.AllocationBase as usize == alloc_base
+        {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+        } else {
+            hi = aligned;
+        }
+    }
+    lo
+}
+
 /// The views of the driver's shader cache in the process: base and length.
 pub(crate) fn find() -> Vec<(usize, usize)> {
     use windows_sys::Win32::System::Memory::MEM_MAPPED;
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let fast = stream_fast_on();
     let mut views = Vec::new();
     let mut at = 0usize;
     let mut name = [0u16; 1024];
     while let Some(m) = query(at) {
         let base = m.BaseAddress as usize;
+        let alloc = m.AllocationBase as usize;
         // One entry per view: its first region (a view's regions share its allocation base).
-        if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
+        if m.Type == MEM_MAPPED && alloc == base {
             // SAFETY: our own process; `name` holds that many characters.
             let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), base as *const _, name.as_mut_ptr(), name.len() as u32) };
             if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base)));
+                let len = if fast {
+                    skip_allocation(base, base.saturating_add(m.RegionSize)).saturating_sub(base)
+                } else {
+                    view_len(base)
+                };
+                views.push((base, len));
+                if fast && len > 0 {
+                    match base.checked_add(len) {
+                        Some(next) if next > at => {
+                            at = next;
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
             }
         }
-        match base.checked_add(m.RegionSize) {
-            Some(next) if next > at => at = next,
+        let next = match base.checked_add(m.RegionSize) {
+            Some(n) if n > at => n,
             _ => break,
-        }
+        };
+        at = if fast && alloc != 0 { skip_allocation(alloc, next).max(next) } else { next };
     }
     views
 }
@@ -268,5 +376,13 @@ mod tests {
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\408da91c99a368bd.nvph"));
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph"));
         assert!(!is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"));
+    }
+
+    #[test]
+    fn stream_fast_mode_defaults_off_and_parses_values() {
+        assert_eq!(parse_stream_fast_mode(None), StreamFastMode::Off);
+        assert_eq!(parse_stream_fast_mode(Some("0")), StreamFastMode::Off);
+        assert_eq!(parse_stream_fast_mode(Some("1")), StreamFastMode::On);
+        assert_eq!(parse_stream_fast_mode(Some("verify")), StreamFastMode::Verify);
     }
 }

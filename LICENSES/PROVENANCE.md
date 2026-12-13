@@ -71,6 +71,28 @@ See `NOTICE` for the summary.
   (with integration in `host.rs`, `lib.rs` and `mips.rs`): skuza-oss/vodka commit
   `682ed12c`, itself described as ported from upstream larpcity/larp `#5479`,
   GPL-3.0-or-later.
+- Ray-tracing decoded-index reuse (`#6364`, `245c7f9d`), BLAS slab deduplication
+  (`#6124`, `559c45bc`), update compatibility checks (`#5464`), cross-queue RT
+  ordering (`#5507`), and off-lock owned-slab heap creation/drops (`#6276`) in
+  `larp-core/crates/larp-gpu/src/{rt.rs,host.rs,ownedslab.rs}`: adapted from
+  larpcity/larp and skuza-oss/vodka, GPL-3.0-or-later.
+- Fast standing-table staging, `byte_views` and `own_table_cache`, SoA 16-entry
+  span memo (`shadow::find_with_span`), inline `WatchSlots`, O(log N) driver
+  cache VAS scan, mip read-buffer pool, and D3D12MA allocation info cache in
+  `larp-core/crates/larp-gpu/{src/{draw.rs,list.rs,shadow.rs,drivercache.rs,mips.rs,texheap.rs},d3d12ma/shim.cpp}`:
+  adapted from skuza-oss/vodka v0.6–v0.7 (`ad61e45`), GPL-3.0-or-later.
+- **libopus 1.5.2** (BSD-3-Clause, Xiph.Org Foundation): vendored under
+  `larp-core/third-party/opus-1.5.2/` (with its `COPYING`) and wrapped by
+  `larp-core/crates/larp-opus/` (adapted from skuza-oss/vodka, GPL-3.0-or-later)
+  for optional SIMD-accelerated Opus audio decoding (`LARP_OPUS=lib`).
+- Graphics prelude WDDM batching (`LARP_WDDM_BATCH`, Loom C63 / Atlas v2.2),
+  command-allocator spike trim (`LARP_ALLOCATOR_TRIM`, LarpCeption v2 Wave 5A-1),
+  placed-buffer heap refusal cooldown (`heaps.rs`, Legend `012b41d`), secondary
+  sampler LOD bias (`sampler.rs`, `6d88d32`), sampler-heap linear fallback fill
+  (`descriptor/host.rs`, larp `#4133`), SSR 32-lane wave-wide & idle-LDS guards
+  (larp `#4059`), compact sparse color export routing & bounded scalar reads
+  (SFL-Larp / larp `#3259`–`#3261`), and `tbuffer_load_format_d16` packing
+  (Legend `e0d3a88`): adapted via `cuddlyblanket/larp-frontier`, GPL-3.0-or-later.
 
 ## Modification notice (GPL-3.0 section 5(a))
 

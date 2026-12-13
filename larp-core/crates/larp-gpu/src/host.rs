@@ -2120,6 +2120,10 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// Whether this list recorded ray-tracing traversal reads or acceleration
+    /// structure / positions-pool writes (cross-queue ordering in [`Touch`]).
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -3764,6 +3768,97 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
+/// Mode for `LARP_WDDM_BATCH` (Loom C63): batches closed graphics prelude
+/// lists (`object_send`, `mips_send`, `texture_drain`) into one
+/// `ExecuteCommandLists` or prepends them onto the graphics submission.
+/// Off when unset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WddmBatchMode {
+    Off,
+    On,
+    Verify,
+}
+
+fn parse_wddm_batch_mode(raw: Option<&str>) -> WddmBatchMode {
+    match raw.map(str::trim).unwrap_or("") {
+        "1" | "on" | "ON" | "true" | "TRUE" => WddmBatchMode::On,
+        "verify" | "VERIFY" | "report" | "REPORT" => WddmBatchMode::Verify,
+        _ => WddmBatchMode::Off,
+    }
+}
+
+fn wddm_batch_mode() -> WddmBatchMode {
+    static MODE: OnceLock<WddmBatchMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = parse_wddm_batch_mode(std::env::var("LARP_WDDM_BATCH").ok().as_deref());
+        if m != WddmBatchMode::Off {
+            tracing::info!(mode = ?m, "LARP_WDDM_BATCH: batching graphics prelude ExecuteCommandLists");
+        }
+        m
+    })
+}
+
+#[inline]
+fn wddm_batch_on() -> bool {
+    wddm_batch_mode() != WddmBatchMode::Off
+}
+
+static WDDM_BATCH_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WDDM_BATCH_PREPENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WDDM_BATCH_FLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn wddm_batch_report(frames: f64) {
+    if !wddm_batch_on() || frames <= 0.0 {
+        return;
+    }
+    let saved = WDDM_BATCH_SAVED.swap(0, Ordering::Relaxed);
+    let prepended = WDDM_BATCH_PREPENDED.swap(0, Ordering::Relaxed);
+    let flushed = WDDM_BATCH_FLUSHED.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "wddm_batch: saved={:.2} ExecuteCommandLists/f (prepended={prepended} flushed={flushed})",
+        saved as f64 / frames,
+    );
+}
+
+thread_local! {
+    /// Reusable per-thread set for deduplicating `(copy, lo, hi)` card pieces
+    /// (`LARP_SPAN_MEMO`).
+    static CARD_SEEN_PIECES: std::cell::RefCell<FastSet<(usize, usize, usize)>> =
+        std::cell::RefCell::new(FastSet::default());
+    /// Reusable per-thread set for `card_back` seen copy ranges
+    /// (`LARP_SPAN_MEMO`).
+    static CARD_SEEN_OBJECTS: std::cell::RefCell<std::collections::HashSet<(usize, usize, usize)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct TlsSeenPieces(FastSet<(usize, usize, usize)>);
+
+impl TlsSeenPieces {
+    fn take() -> Self {
+        let mut set = if crate::draw::span_memo_on() {
+            CARD_SEEN_PIECES.with(|c| std::mem::take(&mut *c.borrow_mut()))
+        } else {
+            FastSet::default()
+        };
+        set.clear();
+        Self(set)
+    }
+
+    fn insert(&mut self, item: (usize, usize, usize)) -> bool {
+        self.0.insert(item)
+    }
+}
+
+impl Drop for TlsSeenPieces {
+    fn drop(&mut self) {
+        if crate::draw::span_memo_on() && self.0.capacity() <= 4096 {
+            let mut set = std::mem::take(&mut self.0);
+            set.clear();
+            CARD_SEEN_PIECES.with(|c| *c.borrow_mut() = set);
+        }
+    }
+}
+
 /// Interns a pipeline name once for process lifetime so `HostList::keep_pipeline`
 /// never allocates `String` copies on pipeline switches.
 pub(crate) fn intern_pipeline_name(name: &str) -> &'static str {
@@ -4327,6 +4422,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools.
+    rt_read: bool,
+    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -4345,6 +4444,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -4486,6 +4587,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
         s.compares = true;
+    }
+    // Cross-queue RT ordering: any RT write orders against any RT read or write
+    // on the other queue (non-RT compute still overlaps freely).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+        s.order = true;
     }
     s.held = a.held_snapshots.iter().any(|sa| {
         !sa.is_empty() && b.held_snapshots.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb))
@@ -6724,6 +6830,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
+                rt_read: std::sync::atomic::AtomicBool::new(false),
+                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -7318,13 +7426,13 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, gfx_batch: &mut Vec<Option<ID3D12CommandList>>) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, gfx_batch);
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, gfx_batch);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -7354,7 +7462,12 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(
+        &self,
+        number: u64,
+        drained: crate::texevents::Drained,
+        gfx_batch: &mut Vec<Option<ID3D12CommandList>>,
+    ) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -7447,7 +7560,11 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if wddm_batch_on() {
+                            gfx_batch.push(Some(list.cast()?));
+                        } else {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -7461,7 +7578,7 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            if !moved {
+            if !moved && !wddm_batch_on() {
                 self.card_sent(crate::queues::GRAPHICS);
             }
         }
@@ -7490,7 +7607,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, gfx_batch: &mut Vec<Option<ID3D12CommandList>>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -7637,7 +7754,11 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if wddm_batch_on() {
+                        gfx_batch.push(Some(list.cast()?));
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -7661,7 +7782,9 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if !wddm_batch_on() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -7688,7 +7811,7 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    fn object_send(&self, number: u64, gfx_batch: &mut Vec<Option<ID3D12CommandList>>) {
         let _zone = larp_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -7741,7 +7864,11 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if wddm_batch_on() {
+                        gfx_batch.push(Some(list.cast()?));
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -7752,7 +7879,9 @@ impl Host {
         }
         presentq::own_sent(self, stamp, presentq::Own::Objects, false);
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if !wddm_batch_on() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -8509,7 +8638,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = TlsSeenPieces::take();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -8753,7 +8882,7 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = TlsSeenPieces::take();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -9980,7 +10109,8 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        let mut gfx_batch: Vec<Option<ID3D12CommandList>> = Vec::new();
+        self.object_send(this_submission, &mut gfx_batch);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10189,7 +10319,24 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, &mut gfx_batch);
+        // `LARP_WDDM_BATCH` (Loom C63): if we cannot prepend `gfx_batch` onto
+        // this submission's graphics `ExecuteCommandLists` (compute queue,
+        // non-late timing run, or split RT submission), flush all collected
+        // graphics prelude lists in one `ExecuteCommandLists` now.
+        if !gfx_batch.is_empty() && (!late || queue != crate::queues::GRAPHICS || !rt_at.is_empty()) {
+            let n = gfx_batch.len() as u64;
+            crate::submitzones::host(|| {
+                // SAFETY: closed prelude lists on our graphics queue.
+                unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&gfx_batch) };
+            });
+            self.card_sent(crate::queues::GRAPHICS);
+            WDDM_BATCH_FLUSHED.fetch_add(1, Ordering::Relaxed);
+            if n > 1 {
+                WDDM_BATCH_SAVED.fetch_add(n - 1, Ordering::Relaxed);
+            }
+            gfx_batch.clear();
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10273,7 +10420,18 @@ impl Host {
                 // copies.
                 self.behind_copies(queue);
                 if rt_at.is_empty() {
-                    self.send_groups(&mut submitted, queue, &lists, &ends)
+                    if !gfx_batch.is_empty() {
+                        let prefix = gfx_batch.len();
+                        WDDM_BATCH_SAVED.fetch_add(prefix as u64, Ordering::Relaxed);
+                        WDDM_BATCH_PREPENDED.fetch_add(1, Ordering::Relaxed);
+                        let mut merged = Vec::with_capacity(prefix + lists.len());
+                        merged.extend(gfx_batch.drain(..));
+                        merged.extend(lists.iter().cloned());
+                        let shifted_ends: Vec<usize> = ends.iter().map(|&e| e + prefix).collect();
+                        self.send_groups(&mut submitted, queue, &merged, &shifted_ends)
+                    } else {
+                        self.send_groups(&mut submitted, queue, &lists, &ends)
+                    }
                 } else {
                     self.send_groups_rt(&mut submitted, queue, &lists, &ends, &rt_at)
                 }
@@ -10498,7 +10656,18 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            if crate::draw::span_memo_on() {
+                CARD_SEEN_OBJECTS.with(|c| {
+                    let mut set = c.borrow_mut();
+                    set.clear();
+                    self.card_back(card, &mut submitted, &mut *set);
+                    if set.capacity() > 4096 {
+                        *set = std::collections::HashSet::new();
+                    }
+                });
+            } else {
+                self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            }
         }
         let back = declared_writes(runs);
         hand_back(&back);
@@ -11105,6 +11274,8 @@ impl HostList {
         self.invalidate_descriptor_heaps();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -11571,6 +11742,18 @@ impl HostList {
     pub(crate) fn mark(&self, repeat: Repeat) {
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
     }
 
     /// What [`HostList::mark`] was told.
@@ -13826,6 +14009,8 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    /// Frames presented since the last 5-second log report (`self.logged`).
+    report_frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -13858,6 +14043,7 @@ impl Meter {
             exit_armed: false,
             since: now,
             frames: 0,
+            report_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn,
@@ -13929,6 +14115,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.report_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -14120,6 +14307,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let window_frames = f64::from(std::mem::replace(&mut self.report_frames, 0).max(1));
             self.intervals_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
@@ -14173,6 +14361,11 @@ impl Meter {
             crate::allocators::log(frames);
             crate::queues::log(frames);
             crate::rt::log_switches(frames);
+            crate::rt::keep_indices_report(window_frames);
+            crate::draw::fast_stage_report(window_frames);
+            crate::draw::span_memo_report(window_frames);
+            wddm_batch_report(window_frames);
+            crate::allocators::trim_report();
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -14233,8 +14426,8 @@ impl Meter {
                 frame_log::scorer_frame_line(fps, ms, draws);
             }
             crate::cardzones::report();
-            crate::bindless::report(frames); // `LARP_BINDLESS_VIEWS`
-            crate::drawtime::report(frames); // `LARP_DRAW_TIMES`
+            crate::bindless::report(window_frames); // `LARP_BINDLESS_VIEWS`
+            crate::drawtime::report(window_frames); // `LARP_DRAW_TIMES`
             crate::tablereuse::report(window); // `LARP_TABLE_REUSE`
             crate::hostcalls::report(window, drawn_delta); // `LARP_TABLE_REUSE`
             crate::drawruns::report(window); // `LARP_TABLE_REUSE`
@@ -15526,5 +15719,28 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod rt_sync_tests {
+    use super::*;
+
+    #[test]
+    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
+        let none = Touch::default();
+        let read = Touch { rt_read: true, ..Touch::default() };
+        let write = Touch { rt_write: true, ..Touch::default() };
+        let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+
+        assert!(meet(&write, &read).order);
+        assert!(meet(&read, &write).order);
+        assert!(meet(&write, &write).order);
+        assert!(meet(&both, &read).order);
+        assert!(!meet(&read, &read).order);
+        assert!(!meet(&write, &none).order);
+        assert!(!meet(&none, &write).order);
+        assert!(!meet(&read, &none).order);
     }
 }

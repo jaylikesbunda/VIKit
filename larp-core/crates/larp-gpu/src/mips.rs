@@ -445,12 +445,15 @@ struct Buffer {
     check: Option<Box<Check>>,
 }
 
-/// A transient buffer's bytes, freed with the last reference to them: the
-/// map's, and one per storage request that names memory in them, from the
-/// request's enqueue to its end ([`Hold`]).
+/// A transient buffer's bytes, freed (or returned to the read pool when
+/// `LARP_STREAM_FAST` is enabled) with the last reference to them: the map's,
+/// and one per storage request that names memory in them, from the request's
+/// enqueue to its end ([`Hold`]).
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -459,11 +462,97 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+const MEMORY_ALIGN: usize = 64;
+const POOL_MIN_SHIFT: u32 = 12;
+const POOL_CLASSES: usize = 20;
+const POOL_BYTES: usize = 128 << 20;
+
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+struct ReadPool {
+    free: [Vec<usize>; POOL_CLASSES],
+    bytes: usize,
+}
+
+impl ReadPool {
+    const fn new() -> Self {
+        Self { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+    }
+
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let at = self.free.get_mut(class)?.pop()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        if self.bytes + cap > POOL_BYTES {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else {
+            return false;
+        };
+        free.push(at);
+        self.bytes += cap;
+        true
+    }
+}
+
+static READ_POOL: Mutex<ReadPool> = Mutex::new(ReadPool::new());
+static READ_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static READ_POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
 impl Memory {
+    /// `len` bytes for a read: reuses a pooled block when `LARP_STREAM_FAST`
+    /// is enabled, otherwise allocates zeroed bytes.
+    fn for_read(len: usize) -> Arc<Memory> {
+        if crate::drivercache::stream_fast_on()
+            && let Some((class, cap)) = class_of(len)
+        {
+            let reused = READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = match reused {
+                Some(at) => {
+                    READ_POOL_HITS.fetch_add(1, Relaxed);
+                    at as *mut u8
+                }
+                None => {
+                    READ_POOL_MISSES.fetch_add(1, Relaxed);
+                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+                    // SAFETY: a layout of non-zero size.
+                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            let n = READ_POOL_HITS.load(Relaxed) + READ_POOL_MISSES.load(Relaxed);
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::info!(
+                    hits = READ_POOL_HITS.load(Relaxed),
+                    misses = READ_POOL_MISSES.load(Relaxed),
+                    "stream_fast: mips read pool reuse"
+                );
+            }
+            return Arc::new(Memory { at, len, cap, pooled: true });
+        }
+        Memory::zeroed(len)
+    }
+
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let cap = len.max(1);
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a buffer's layout");
+        // SAFETY: a layout of non-zero size.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Arc::new(Memory { at, len, cap, pooled: false })
     }
 
     /// The bytes, to read.
@@ -472,15 +561,23 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `for_read` / `zeroed`'s allocation, live while `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if self.pooled
+            && let Some((class, cap)) = class_of(self.len)
+            && READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
+        {
+            return;
+        }
+        let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
+        // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
+        // freed only here.
+        unsafe { std::alloc::dealloc(self.at, layout) };
     }
 }
 
@@ -805,7 +902,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
+        let memory = Memory::for_read(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -3092,5 +3189,33 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{POOL_BYTES, POOL_CLASSES, ReadPool, class_of};
+
+    #[test]
+    fn read_pool_classes_and_cap() {
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
+        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+
+        let mut pool = ReadPool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.bytes, 64 << 10);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.bytes, 0);
+
+        let big = POOL_BYTES / 2;
+        assert!(pool.give(15, big, 0x10_0000));
+        assert!(pool.give(15, big, 0x20_0000));
+        assert!(!pool.give(0, 4096, 0x30_0000));
     }
 }

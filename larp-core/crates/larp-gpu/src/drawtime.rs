@@ -159,7 +159,7 @@ pub(crate) fn report(frames: f64) {
     let per_frame = |i: usize| {
         let ticks = TICKS[i].swap(0, Relaxed);
         let calls = CALLS[i].swap(0, Relaxed);
-        (ticks as f64 * 1e6 / hz / frames, calls as f64 / frames)
+        scale_per_frame(ticks, calls, hz, frames)
     };
     let names = ["bind", "entry", "stand", "tables", "roots", "input", "targets", "reuse"];
     let mut text = String::new();
@@ -171,8 +171,17 @@ pub(crate) fn report(frames: f64) {
         text.push_str(&format!("{name} {us:.1} us ({calls:.0} calls)"));
     }
     tracing::info!(
-        "draw times (LARP_DRAW_TIMES) per frame, the last 5 s ({frames:.0} frames), one call in {SAMPLE} timed: {text}"
+        "draw times (LARP_DRAW_TIMES) per frame, the last 5 s ({frames:.0} frames), one call in {SAMPLE} timed (scaled x{SAMPLE}): {text}"
     );
+}
+
+/// Converts 1-in-`SAMPLE` accumulated TSC ticks and sampled call count over a
+/// window of `frames` frames into estimated total per-frame microseconds and
+/// calls across all recording threads.
+#[inline]
+fn scale_per_frame(ticks: u64, calls: u64, hz: f64, frames: f64) -> (f64, f64) {
+    let scale = SAMPLE as f64;
+    (ticks as f64 * scale * 1e6 / hz / frames, calls as f64 * scale / frames)
 }
 
 #[cfg(test)]
@@ -222,5 +231,14 @@ mod tests {
         // made SAMPLE bind calls, so the next SAMPLE of them hold one sample.
         let hits = (0..SAMPLE).filter(|_| sampled(Section::Bind)).count();
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn scale_per_frame_multiplies_by_sample_rate() {
+        // 1 GHz TSC, 100 frames in 5 s, 100 sampled calls taking 1000 ticks (1 us) each
+        // => 64 calls/frame * 1 us = 64 us/frame.
+        let (us, calls) = scale_per_frame(100_000, 100, 1e9, 100.0);
+        assert!((us - 64.0).abs() < 1e-6, "expected 64.0 us, got {us}");
+        assert!((calls - 64.0).abs() < 1e-6, "expected 64.0 calls, got {calls}");
     }
 }

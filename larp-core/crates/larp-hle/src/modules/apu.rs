@@ -11,9 +11,136 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
+
+/// Mode for `LARP_OPUS`: defaults to `Pure` (`opus-pure`) when unset;
+/// `lib` switches to SIMD-accelerated `libopus` (`larp-opus`, AVX2/SSE4.1/FMA);
+/// `verify` runs both decoders in lockstep and reports PCM diff + speedup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpusMode {
+    Pure,
+    Lib,
+    Verify,
+}
+
+fn parse_opus_mode(raw: Option<&str>) -> OpusMode {
+    match raw.map(str::trim).unwrap_or("") {
+        "lib" | "LIB" | "1" | "on" | "ON" | "true" | "TRUE" => OpusMode::Lib,
+        "verify" | "VERIFY" | "report" | "REPORT" => OpusMode::Verify,
+        _ => OpusMode::Pure,
+    }
+}
+
+fn opus_mode() -> OpusMode {
+    static MODE: OnceLock<OpusMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_opus_mode(std::env::var("LARP_OPUS").ok().as_deref());
+        if mode != OpusMode::Pure {
+            tracing::info!("apu: LARP_OPUS={mode:?}");
+        }
+        mode
+    })
+}
+
+static OPUS_PACKETS: AtomicU64 = AtomicU64::new(0);
+static OPUS_LIB_NS: AtomicU64 = AtomicU64::new(0);
+static OPUS_PURE_NS: AtomicU64 = AtomicU64::new(0);
+static OPUS_DIFF_BITS: AtomicU64 = AtomicU64::new(0);
+static OPUS_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+enum Decoder {
+    Pure(OpusDecoder),
+    Lib(larp_opus::Decoder),
+    Verify { pure: OpusDecoder, lib: larp_opus::Decoder },
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Option<Self> {
+        match opus_mode() {
+            OpusMode::Pure => OpusDecoder::new(rate as i32, channels).ok().map(Self::Pure),
+            OpusMode::Lib => larp_opus::Decoder::new(rate, channels).ok().map(Self::Lib),
+            OpusMode::Verify => {
+                let pure = OpusDecoder::new(rate as i32, channels).ok()?;
+                let lib = larp_opus::Decoder::new(rate, channels).ok()?;
+                Some(Self::Verify { pure, lib })
+            }
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Pure(d) => d.channels(),
+            Self::Lib(d) => d.channels(),
+            Self::Verify { lib, .. } => lib.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Verify { pure, lib } => {
+                let _ = pure.reset_state();
+                let _ = lib.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Self::Pure(d) => d.decode(packet, max_frames, pcm).map_err(|e| format!("{e:?}")),
+            Self::Lib(d) => d.decode(packet, max_frames, pcm).map_err(|e| format!("{e:?}")),
+            Self::Verify { pure, lib } => {
+                let t0 = std::time::Instant::now();
+                let r_lib = lib.decode(packet, max_frames, pcm);
+                let lib_ns = t0.elapsed().as_nanos() as u64;
+                let mut ref_pcm = vec![0.0f32; pcm.len()];
+                let t1 = std::time::Instant::now();
+                let r_pure = pure.decode(packet, max_frames, &mut ref_pcm);
+                let pure_ns = t1.elapsed().as_nanos() as u64;
+                let n = OPUS_PACKETS.fetch_add(1, Ordering::Relaxed) + 1;
+                OPUS_LIB_NS.fetch_add(lib_ns, Ordering::Relaxed);
+                OPUS_PURE_NS.fetch_add(pure_ns, Ordering::Relaxed);
+                match (&r_lib, &r_pure) {
+                    (Ok(nl), Ok(np)) if nl == np => {
+                        let samples = (*nl) * lib.channels();
+                        let mut max_diff = 0.0f32;
+                        for (&a, &b) in pcm[..samples].iter().zip(&ref_pcm[..samples]) {
+                            let d = (a - b).abs();
+                            if d > max_diff {
+                                max_diff = d;
+                            }
+                        }
+                        let bits = u64::from(max_diff.to_bits());
+                        OPUS_DIFF_BITS.fetch_max(bits, Ordering::Relaxed);
+                    }
+                    (Err(_), Err(_)) => {}
+                    _ => {
+                        OPUS_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if n.is_multiple_of(2000) {
+                    let lib_us = OPUS_LIB_NS.swap(0, Ordering::Relaxed) as f64 / (2000.0 * 1000.0);
+                    let pure_us = OPUS_PURE_NS.swap(0, Ordering::Relaxed) as f64 / (2000.0 * 1000.0);
+                    let max_diff = f32::from_bits(OPUS_DIFF_BITS.swap(0, Ordering::Relaxed) as u32);
+                    let mismatches = OPUS_MISMATCHES.swap(0, Ordering::Relaxed);
+                    let speedup = if lib_us > 0.0 { pure_us / lib_us } else { 0.0 };
+                    tracing::info!(
+                        "opus (verify): packets={n} pure={pure_us:.2}us/pkt lib={lib_us:.2}us/pkt ({speedup:.2}x) max_abs_diff={max_diff:.6} err_mismatches={mismatches}"
+                    );
+                }
+                r_lib.map_err(|e| format!("{e:?}"))
+            }
+        }
+    }
+}
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -364,7 +491,7 @@ pub extern "system" fn XApuEnqueueCommand(
 }
 
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
 }
 
@@ -372,7 +499,7 @@ impl Stream {
     fn new(process: u32, channels: u32, pitch: f32) -> Option<Self> {
         if !(1..=2).contains(&channels) { return None; }
         let channels = channels as usize;
-        let decoder = if process == CONVERT_PCM { None } else { Some(OpusDecoder::new(48_000, channels).ok()?) };
+        let decoder = if process == CONVERT_PCM { None } else { Some(Decoder::new(48_000, channels)?) };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, pitch));
         Some(Self { decoder, converter })
     }
@@ -473,7 +600,7 @@ impl Converter {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut Decoder, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);

@@ -103,17 +103,29 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// A heap of this kind could not be made: none is tried again until
+    /// `REFUSE_COOLDOWN` has passed or a heap of the kind was released, so a
+    /// transient memory spike never locks the pool into committed buffers for
+    /// the rest of the session.
+    refused_at: Option<std::time::Instant>,
+    warned: bool,
+}
+
+const REFUSE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Pool {
+    fn refused(&self) -> bool {
+        self.refused_at.is_some_and(|at| at.elapsed() < REFUSE_COOLDOWN)
+    }
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused_at: None, warned: false },
+    Pool { heaps: Vec::new(), refused_at: None, warned: false },
+    Pool { heaps: Vec::new(), refused_at: None, warned: false },
+    Pool { heaps: Vec::new(), refused_at: None, warned: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -177,7 +189,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             return Some(got);
         }
-        if pool.refused {
+        if pool.refused() {
             return None;
         }
     }
@@ -211,9 +223,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        pool.refused_at = Some(std::time::Instant::now());
+        if !std::mem::replace(&mut pool.warned, true) {
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: retrying after cooldown (committed meanwhile)");
         }
         return None;
     };
@@ -311,6 +323,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let other_empty =
             || pool.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count() >= keep;
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+            pool.refused_at = None;
             pool.heaps[heap].take()
         } else {
             None
@@ -982,7 +995,7 @@ fn ahead_make(kind: Kind) -> bool {
     {
         let pools = pools();
         let pool = &pools[kind as usize];
-        if pool.refused {
+        if pool.refused() {
             return false;
         }
         // The last heap made ahead gone again soon after: released while

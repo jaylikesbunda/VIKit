@@ -2187,7 +2187,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -2195,17 +2195,31 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
+                if crate::draw::fast_stage_on() {
+                    list.list7.ResolveSubresourceRegion(
+                        to,
+                        dst_sub,
+                        0,
+                        0,
+                        from,
+                        src_sub,
+                        Some(&rect),
+                        format,
+                        D3D12_RESOLVE_MODE_AVERAGE,
+                    );
+                } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+                    list1.ResolveSubresourceRegion(
+                        to,
+                        dst_sub,
+                        0,
+                        0,
+                        from,
+                        src_sub,
+                        Some(&rect),
+                        format,
+                        D3D12_RESOLVE_MODE_AVERAGE,
+                    );
+                }
             }
         }
     }

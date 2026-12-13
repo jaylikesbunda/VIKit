@@ -50,29 +50,51 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         return None;
     }
     let bytes = size.next_multiple_of(ALIGN);
-    let mut current = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(now) = current.as_mut()
-        && let Some(end) = now.next.checked_add(bytes)
-        && end <= HEAP
-    {
-        let at = now.next;
-        now.next = end;
-        COUNTS.live.fetch_add(bytes, Relaxed);
-        let placed = Placed { _book: now.book.clone(), bytes };
-        return Some((now.heap.clone(), at, placed));
-    }
-    *current = None;
+    let old = {
+        let mut current = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = current.as_mut()
+            && let Some(end) = now.next.checked_add(bytes)
+            && end <= HEAP
+        {
+            let at = now.next;
+            now.next = end;
+            COUNTS.live.fetch_add(bytes, Relaxed);
+            let placed = Placed { _book: now.book.clone(), bytes };
+            return Some((now.heap.clone(), at, placed));
+        }
+        current.take()
+    };
+    drop(old);
     let live = COUNTS.live.load(Relaxed);
     let kept = COUNTS.kept.load(Relaxed);
     if kept.saturating_add(HEAP) > live.saturating_add(bytes).saturating_mul(2).saturating_add(SLACK) {
         return None;
     }
     let heap = make()?;
-    COUNTS.kept.fetch_add(HEAP, Relaxed);
     let book = Arc::new(Book);
-    COUNTS.live.fetch_add(bytes, Relaxed);
     let placed = Placed { _book: book.clone(), bytes };
-    *current = Some(Now { heap: heap.clone(), next: bytes, book });
+    let replaced = {
+        let mut current = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = current.as_mut()
+            && let Some(end) = now.next.checked_add(bytes)
+            && end <= HEAP
+        {
+            let at = now.next;
+            now.next = end;
+            COUNTS.live.fetch_add(bytes, Relaxed);
+            let p = Placed { _book: now.book.clone(), bytes };
+            let h = now.heap.clone();
+            drop(current);
+            drop(placed);
+            drop(book);
+            drop(heap);
+            return Some((h, at, p));
+        }
+        COUNTS.kept.fetch_add(HEAP, Relaxed);
+        COUNTS.live.fetch_add(bytes, Relaxed);
+        current.replace(Now { heap: heap.clone(), next: bytes, book })
+    };
+    drop(replaced);
     Some((heap, 0, placed))
 }
 

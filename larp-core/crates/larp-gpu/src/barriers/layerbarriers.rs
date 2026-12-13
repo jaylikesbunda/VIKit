@@ -322,10 +322,16 @@ fn verify_or_full(
     cause: usize,
     resource: &ID3D12Resource,
     offset: u64,
+    narrowed: &mut [Buffer],
 ) {
     inc(&VERIFY_WOULD_SCOPE[cause]);
     let sample = sample_prepare(list, resource, cause, offset);
     if let Some(sample) = &sample {
+        // Emit the exact narrowed buffer barrier before the early read-back so
+        // `sample.early` captures the bytes at the point the narrowed barrier
+        // stands (not before any barrier at all, which raced with in-flight
+        // writes on `copy_after`).
+        super::record_for_list(list, &mut [], narrowed, &[]);
         sample_copy_early(list, sample, resource, offset);
     }
     full(list, wait, cause);
@@ -347,7 +353,8 @@ pub(crate) fn copy_before(
         }
         Mode::Verify => {
             cause_seen(COPY_BEFORE);
-            verify_or_full(list, Wait::CopyBefore, COPY_BEFORE, source, source_at);
+            let mut buffers = copy_before_buffers(source, dest);
+            verify_or_full(list, Wait::CopyBefore, COPY_BEFORE, source, source_at, &mut buffers);
         }
         Mode::On => {
             let mut buffers = copy_before_buffers(source, dest);
@@ -366,7 +373,16 @@ pub(crate) fn copy_before_dest(list: &HostList, dest: &ID3D12Resource, dest_at: 
         }
         Mode::Verify => {
             cause_seen(COPY_BEFORE);
-            verify_or_full(list, Wait::CopyBefore, COPY_BEFORE, dest, dest_at);
+            let before = [
+                SYNC_ALL_SHADING | SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT | SYNC_COPY,
+                SYNC_COPY,
+            ];
+            let mut buffers = [Buffer::whole(
+                dest,
+                before,
+                [buffer_use_before(), ACCESS_COPY_DEST],
+            )];
+            verify_or_full(list, Wait::CopyBefore, COPY_BEFORE, dest, dest_at, &mut buffers);
         }
         Mode::On => {
             let before = [
@@ -391,7 +407,8 @@ pub(crate) fn copy_after(list: &HostList, dest: &ID3D12Resource, dest_at: u64) {
         }
         Mode::Verify => {
             cause_seen(COPY_AFTER);
-            verify_or_full(list, Wait::CopyAfter, COPY_AFTER, dest, dest_at);
+            let mut buffers = [copy_after_buffer(dest)];
+            verify_or_full(list, Wait::CopyAfter, COPY_AFTER, dest, dest_at, &mut buffers);
         }
         Mode::On => {
             let mut buffers = [copy_after_buffer(dest)];
@@ -408,7 +425,8 @@ pub(crate) fn copy_between(list: &HostList, through: &ID3D12Resource, copied: &I
         }
         Mode::Verify => {
             cause_seen(COPY_BETWEEN);
-            verify_or_full(list, Wait::CopyBetween, COPY_BETWEEN, through, 0);
+            let mut buffers = copy_between_buffers(through, copied);
+            verify_or_full(list, Wait::CopyBetween, COPY_BETWEEN, through, 0, &mut buffers);
         }
         Mode::On => {
             let mut buffers = copy_between_buffers(through, copied);
@@ -425,7 +443,8 @@ pub(crate) fn clamp_after(list: &HostList, scratch: &ID3D12Resource, scratch_at:
         }
         Mode::Verify => {
             cause_seen(CLAMP_AFTER);
-            verify_or_full(list, Wait::ClampAfter, CLAMP_AFTER, scratch, scratch_at);
+            let mut buffers = [clamp_after_buffer(scratch)];
+            verify_or_full(list, Wait::ClampAfter, CLAMP_AFTER, scratch, scratch_at, &mut buffers);
         }
         Mode::On => {
             let mut buffers = [clamp_after_buffer(scratch)];

@@ -62,6 +62,8 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// Lists recorded on it since its last reset (`LARP_ALLOCATOR_TRIM` spike check).
+    lists_since_reset: u32,
 }
 
 impl Drop for Pooled {
@@ -183,9 +185,8 @@ pub(crate) fn batch_free<T>(f: impl FnOnce() -> T) -> T {
                 if let Some(queue) = reset_queue() {
                     enqueue(queue, batch);
                 } else {
-                    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
                     for pooled in batch {
-                        free[pooled.kind].push(pooled);
+                        push_or_trim(pooled);
                     }
                 }
             }
@@ -210,6 +211,82 @@ fn reset(pooled: &Pooled) {
     COUNTS[RESET].fetch_add(1, Relaxed);
 }
 
+/// `LARP_ALLOCATOR_TRIM=1|verify` (off when unset): release command allocators
+/// that accumulated more than `SPIKE_LISTS` lists since reset or exceed
+/// `FREE_CAP` kept per kind, returning peak loading memory to the driver.
+const SPIKE_LISTS: u32 = 512;
+const FREE_CAP: usize = 96;
+static TRIMMED_SPIKE: AtomicU64 = AtomicU64::new(0);
+static TRIMMED_CAP: AtomicU64 = AtomicU64::new(0);
+
+fn trim_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_ALLOCATOR_TRIM").ok();
+        let mode = parse_trim_mode(raw.as_deref());
+        if mode != 0 {
+            tracing::info!(
+                spike_lists = SPIKE_LISTS,
+                free_cap = FREE_CAP,
+                verify = mode == 2,
+                "command allocators: spiked and surplus ones released (LARP_ALLOCATOR_TRIM)"
+            );
+        }
+        mode
+    })
+}
+
+fn parse_trim_mode(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim).unwrap_or("") {
+        "1" | "on" | "ON" | "true" | "TRUE" => 1,
+        "verify" | "VERIFY" | "report" | "REPORT" => 2,
+        _ => 0,
+    }
+}
+
+fn trim_on() -> bool {
+    trim_mode() != 0
+}
+
+pub(crate) fn trim_report() {
+    if trim_mode() == 0 {
+        return;
+    }
+    let spike = TRIMMED_SPIKE.swap(0, Relaxed);
+    let cap = TRIMMED_CAP.swap(0, Relaxed);
+    if spike > 0 || cap > 0 {
+        tracing::info!(spike, cap, "allocator_trim: released {spike} spiked + {cap} surplus allocators");
+    }
+}
+
+fn push_or_trim(pooled: Arc<Pooled>) {
+    if trim_on() {
+        let spiked = {
+            let mut s = lock(&pooled);
+            let n = s.lists_since_reset;
+            s.lists_since_reset = 0;
+            n > SPIKE_LISTS
+        };
+        if spiked {
+            TRIMMED_SPIKE.fetch_add(1, Relaxed);
+            drop(pooled);
+            return;
+        }
+        let kind = pooled.kind;
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if free[kind].len() >= FREE_CAP {
+            drop(free);
+            TRIMMED_CAP.fetch_add(1, Relaxed);
+            drop(pooled);
+            return;
+        }
+        free[kind].push(pooled);
+        return;
+    }
+    let kind = pooled.kind;
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+}
+
 fn free(pooled: Arc<Pooled>) {
     let queue = reset_queue();
     if queue.is_none() {
@@ -225,8 +302,7 @@ fn free(pooled: Arc<Pooled>) {
         if let Some(queue) = queue {
             enqueue(queue, vec![pooled]);
         } else {
-            let kind = pooled.kind;
-            FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+            push_or_trim(pooled);
         }
     }
 }
@@ -308,6 +384,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     state.recording = true;
     state.leases += 1;
+    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);

@@ -3536,6 +3536,17 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
     })
 }
 
+/// Like [`kept`], returning the full valid span `(copy, from, until, entry_end)`
+/// so callers such as `draw::Memo` can cache range hits across offsets.
+fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        kept.iter()
+            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+            .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
+    })
+}
+
 pub(crate) fn single_card_buffer(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if len == 0 || crate::pieces::holds(address, len) {
         return None;
@@ -4103,6 +4114,57 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 #[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
+}
+
+/// Like [`find`], also returning the valid address span `(from, until, entry_end)`
+/// within which any query `[a, e)` with `from <= a < until && e <= entry_end`
+/// resolves to the same [`Shadow`] while `descriptor::stage::seq()` is unchanged.
+#[track_caller]
+pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address).map(|s| (s, address, address.saturating_add(1), end));
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::pieces::arena_asked(address, std::panic::Location::caller());
+    }
+    if let Some(hit) = kept_with_span(address, end) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(hit);
+    }
+    {
+        let map = buffers();
+        if let Some((key, from, until)) = holding_span(&map, address, end) {
+            let entry = &map[&key];
+            if let Some(shadow) = &entry.shadow {
+                if entry.object.is_none() {
+                    if shadow.fed {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        keep(Kept {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until,
+                            end: entry.end,
+                            copy: std::rc::Rc::new(shadow.clone()),
+                        });
+                    }
+                    note_small(shadow);
+                    return Some((shadow.clone(), from, until, entry.end));
+                }
+            }
+        }
+    }
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        if kept.iter().any(|k| k.opened != opened) {
+            kept.retain(|k| k.opened == opened);
+        }
+    });
+    let shadow = lookup(address, len, end)?;
+    Some((shadow, address, address.saturating_add(1), end))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an

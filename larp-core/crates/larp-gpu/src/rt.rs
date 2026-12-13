@@ -202,6 +202,87 @@ fn scoped_uav_log(frames: f64) {
     );
 }
 
+// ---- `LARP_RT_KEEP_INDICES` ----
+
+const KEEP_INDICES_OFF: u8 = 0;
+const KEEP_INDICES_ON: u8 = 1;
+const KEEP_INDICES_VERIFY: u8 = 2;
+
+/// Parses `LARP_RT_KEEP_INDICES`: unset, empty, `0` or `off` disables it;
+/// `1` or `on` enables decoded-index reuse on BLAS updates, skipping unused
+/// compacted-size slots on updates, `live_parts` BLAS slab dedup, and bounded
+/// `SLOTS` pruning; `verify` or `report` enables the same plus invariant
+/// verification and 5 s summary reporting.
+fn keep_indices_setting(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "0" | "off") => KEEP_INDICES_OFF,
+        Some("1" | "on") => KEEP_INDICES_ON,
+        Some("verify" | "report") => KEEP_INDICES_VERIFY,
+        Some(other) => {
+            tracing::warn!("LARP_RT_KEEP_INDICES={other} is not 1, verify or 0; off");
+            KEEP_INDICES_OFF
+        }
+    }
+}
+
+fn keep_indices_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = keep_indices_setting(std::env::var("LARP_RT_KEEP_INDICES").ok().as_deref());
+        if mode != KEEP_INDICES_OFF {
+            tracing::info!(
+                mode = if mode == KEEP_INDICES_VERIFY { "verify" } else { "1" },
+                "LARP_RT_KEEP_INDICES: reusing full-build decoded RT indices on compatible updates, \
+                 skipping unused update compacted-size slots, deduplicating live BLAS slab buffers, and bounding SLOTS"
+            );
+        }
+        mode
+    })
+}
+
+#[inline]
+fn keep_indices_on() -> bool {
+    keep_indices_mode() != KEEP_INDICES_OFF
+}
+
+#[inline]
+fn keep_indices_verify() -> bool {
+    keep_indices_mode() == KEEP_INDICES_VERIFY
+}
+
+const KI_DECODED: usize = 0;
+const KI_TAKEN: usize = 1;
+const KI_UNSIZED: usize = 2;
+const KI_SLAB_DEDUPED: usize = 3;
+const KI_SLOTS_PRUNED: usize = 4;
+const KI_UPDATE_INCOMPAT: usize = 5;
+const KI_MISMATCHES: usize = 6;
+static KI: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// 5-second `INFO` report for `LARP_RT_KEEP_INDICES=verify` (and `=1`).
+pub(crate) fn keep_indices_report(frames: f64) {
+    let mode = keep_indices_mode();
+    if mode == KEEP_INDICES_OFF {
+        return;
+    }
+    let n = KI.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let f = |i: usize| n[i] as f64 / frames.max(1.0);
+    tracing::info!(
+        "rt keep indices (LARP_RT_KEEP_INDICES={}) per frame ({frames:.0} frames): \
+         packed index buffers decoded {:.2}, taken from full build {:.2}, \
+         updates unsized {:.2}, slab buffers deduped {:.1}, incompat updates {:.2}, \
+         slots pruned {}, verify mismatches {} (must be 0)",
+        if mode == KEEP_INDICES_VERIFY { "verify" } else { "1" },
+        f(KI_DECODED),
+        f(KI_TAKEN),
+        f(KI_UNSIZED),
+        f(KI_SLAB_DEDUPED),
+        f(KI_UPDATE_INCOMPAT),
+        n[KI_SLOTS_PRUNED],
+        n[KI_MISMATCHES],
+    );
+}
+
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
@@ -990,9 +1071,14 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Packed index buffers an update took from its structure's full build ([`Kept`]), not decoded.
+const C_DECODES_KEPT: usize = 53;
+/// Updates given no compacted size: their structure is not compacted again and the title asks
+/// none ([`takes_size`]).
+const C_UPDATE_UNSIZED: usize = 54;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 55;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1143,6 +1229,44 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Full-build flags (without `PERFORM_UPDATE`) for validating in-place update compatibility.
+    build_flags: u32,
+    /// Geometry/instance signature for validating in-place `PERFORM_UPDATE` compatibility.
+    geom_sig: u64,
+    /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as its full build
+    /// decoded them, which its updates take ([`Kept`]). A copy keeps its source's.
+    indices: Option<Arc<Kept>>,
+}
+
+/// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
+/// update's indices are its build's (D3D12 lets an update change positions, transforms and
+/// instances only), so an update reads these instead of decoding the same indices again.
+struct Kept {
+    resource: ID3D12Resource,
+    /// Each decoded geometry: (geometry, card address of its indices, triangles, corner swap).
+    at: Vec<(usize, u64, u32, bool)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Sync for Kept {}
+
+impl Kept {
+    /// Whether these are the indices `decodes` would make: the same geometries, triangle
+    /// counts and corner swaps.
+    fn takes(&self, decodes: &[(usize, (u64, u64), u32, bool)]) -> bool {
+        same_decodes(&self.at, decodes)
+    }
+}
+
+/// [`Kept::takes`] of kept indices `at`.
+fn same_decodes(at: &[(usize, u64, u32, bool)], decodes: &[(usize, (u64, u64), u32, bool)]) -> bool {
+    at.len() == decodes.len()
+        && at
+            .iter()
+            .zip(decodes)
+            .all(|(k, d)| k.0 == d.0 && k.2 == d.2 && k.3 == d.3)
 }
 
 impl Structure {
@@ -1304,10 +1428,122 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 
+/// Builds the persistent bottom-level arrays directly from `items`, holding each
+/// shared slab/block buffer once without intermediate clones or sort+dedup.
+#[allow(clippy::type_complexity)]
+fn live_parts<'a, I, B, L, S, R>(
+    items: I,
+    count: usize,
+    buffer_key: impl Fn(&B) -> usize,
+) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>, u64)
+where
+    I: IntoIterator<
+        Item = (
+            bool,
+            u64,
+            u64,
+            u32,
+            &'a B,
+            Option<&'a L>,
+            Option<&'a S>,
+            Option<&'a R>,
+        ),
+    >,
+    B: Clone + 'a,
+    L: Clone + 'a,
+    S: Clone + 'a,
+    R: Clone + 'a,
+{
+    let mut table = Vec::with_capacity(count * 2);
+    let mut offsets = Vec::with_capacity(count);
+    let mut buffers = Vec::new();
+    let mut held_buffers =
+        crate::host::FastSet::with_capacity_and_hasher(count, Default::default());
+    let mut leases = Vec::with_capacity(count);
+    let mut spans = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
+    let mut deduped = 0u64;
+    for (top, address, gpu, offset, buffer, lease, span, range) in items {
+        if top {
+            continue;
+        }
+        table.extend_from_slice(&[address, gpu]);
+        offsets.push(offset);
+        if held_buffers.insert(buffer_key(buffer)) {
+            buffers.push(buffer.clone());
+        } else {
+            deduped += 1;
+        }
+        if let Some(lease) = lease {
+            leases.push(lease.clone());
+        }
+        if let Some(span) = span {
+            spans.push(span.clone());
+        }
+        if let Some(range) = range {
+            ranges.push(range.clone());
+        }
+    }
+    (table, offsets, buffers, leases, spans, ranges, deduped)
+}
+
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if keep_indices_on() {
+        let (at, table, offsets, buffers, leases, spans, ranges, deduped) = {
+            let m = map();
+            let at = BOTTOMS.load(Ordering::Relaxed);
+            if let Some((made_at, live)) = kept.as_ref()
+                && *made_at == at
+            {
+                return live.clone();
+            }
+            let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+            let items = m.as_ref().into_iter().flat_map(|m| {
+                m.iter().map(|(&a, s)| {
+                    (
+                        s.top,
+                        a,
+                        s.gpu,
+                        s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                        &s.resource,
+                        s.lease.as_ref(),
+                        s.span.as_ref(),
+                        s.range.as_ref(),
+                    )
+                })
+            });
+            let (table, offsets, buffers, leases, spans, ranges, deduped) =
+                live_parts(items, count, |r| r.as_raw() as usize);
+            (at, table, offsets, buffers, leases, spans, ranges, deduped)
+        };
+        if deduped > 0 {
+            KI[KI_SLAB_DEDUPED].fetch_add(deduped, Ordering::Relaxed);
+        }
+        if keep_indices_verify() {
+            let mut uniq = crate::host::FastSet::default();
+            for b in &buffers {
+                if !uniq.insert(b.as_raw() as usize) {
+                    KI[KI_MISMATCHES].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let live = Arc::new(Live {
+            table,
+            offsets,
+            ranges: Arc::new(ranges),
+            holds: Arc::new(Holds {
+                buffers,
+                leases,
+                spans,
+            }),
+        });
+        TABLES.fetch_add(1, Ordering::Relaxed);
+        *kept = Some((at, live.clone()));
+        return live;
+    }
     #[allow(clippy::type_complexity)]
     let (at, live): (
         u64,
@@ -1517,6 +1753,7 @@ pub(crate) fn structure(
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -2296,6 +2533,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2475,6 +2713,9 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
     decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: its decoded indices kept for its updates ([`Kept`]): an update's taken from
+    /// the structure it updates in place of [`decodes`](Job::decodes), a full build's made by it.
+    kept: Option<Arc<Kept>>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2743,6 +2984,9 @@ fn reuse(dest: u64, hit: cache::Hit) {
             compactable,
             compacted,
             updated: None,
+            build_flags: 0,
+            geom_sig: 0,
+            indices: None,
         },
     );
     #[cfg(feature = "diagnostics")]
@@ -2843,6 +3087,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let (from_build_flags, from_geom_sig, from_indices) =
+            (from.build_flags, from.geom_sig, from.indices.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2912,6 +3158,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
         // SAFETY: an open list; both structures live while the list holds them.
+        l.note_rt_write();
         unsafe {
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
@@ -2980,6 +3227,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                build_flags: from_build_flags,
+                geom_sig: from_geom_sig,
+                indices: from_indices,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3035,6 +3285,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
@@ -3988,54 +4239,149 @@ fn record_jobs(
     if jobs.is_empty() {
         return false;
     }
-    // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
-    // the call.
-    let decoded: u64 = jobs
-        .iter()
-        .flat_map(|j| {
-            let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(
-                j.positions
-                    .iter()
-                    .map(|p| (u64::from(p.2) * 12).next_multiple_of(256)),
+    let keep_ind = keep_indices_on();
+    // When `LARP_RT_KEEP_INDICES` is on, an update in place of a bottom level whose full build
+    // kept its decoded indices takes them (`Kept`) and decodes none.
+    if keep_ind {
+        {
+            let m = map();
+            for i in 0..jobs.len() {
+                let s = standing(m.as_ref(), &jobs, i);
+                let kept = s
+                    .and_then(|s| s.indices.clone())
+                    .filter(|k| !jobs[i].decodes.is_empty() && k.takes(&jobs[i].decodes));
+                jobs[i].kept = kept;
+            }
+        }
+        for job in &mut jobs {
+            let Some(kept) = job.kept.clone() else {
+                continue;
+            };
+            if keep_indices_verify() {
+                let ok = kept.at.len() == job.decodes.len()
+                    && kept.at.iter().zip(&job.decodes).all(|(&(g, at, tri, sw), &(dg, _, dtri, dsw))| {
+                        g == dg && tri == dtri && sw == dsw && at != 0 && g < job.geometries.len()
+                    });
+                if !ok {
+                    KI[KI_MISMATCHES].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            for &(g, at, ..) in &kept.at {
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
+            }
+            l.keep(&kept.resource);
+            let n = kept.at.len() as u64;
+            C[C_DECODES_KEPT].fetch_add(n, Ordering::Relaxed);
+            KI[KI_TAKEN].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    // A full build of a bottom level that takes updates decodes its indices into a buffer of
+    // their own (`Kept`) when `LARP_RT_KEEP_INDICES` is on; other decodes and quantised
+    // positions go into one buffer for the call.
+    let index_len = |j: &Job| j.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>();
+    let keeps = |j: &Job| {
+        keep_ind && j.kept.is_none() && !j.top && j.flags & ALLOW_UPDATE != 0 && !j.decodes.is_empty()
+    };
+    let keeping: u64 = jobs.iter().filter(|j| keeps(j)).map(index_len).sum();
+    let kept_out = (keeping > 0)
+        .then(|| {
+            buffer(
+                keeping,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "ray tracing kept indices",
             )
         })
+        .flatten();
+    let in_call = |j: &Job| j.kept.is_none() && !(kept_out.is_some() && keeps(j));
+    let decoded: u64 = jobs
+        .iter()
+        .map(|j| {
+            let indices = if in_call(j) { index_len(j) } else { 0 };
+            indices
+                + j.positions
+                    .iter()
+                    .map(|p| (u64::from(p.2) * 12).next_multiple_of(256))
+                    .sum::<u64>()
+        })
         .sum();
+    let out = (decoded > 0)
+        .then(|| {
+            buffer(
+                decoded,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                "ray tracing decoded inputs",
+            )
+        })
+        .flatten();
     let mut passes = false;
     let mut decoded_written: Vec<ID3D12Resource> = Vec::new();
     let mut instance_written: Vec<ID3D12Resource> = Vec::new();
-    if decoded > 0
-        && let Some(out) = buffer(
-            decoded,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "ray tracing decoded inputs",
-        )
-    {
+    if decoded > 0 && out.is_none() {
+        // No buffer: the structures with indices or quantised positions to decode in it get none.
+        jobs.retain(|j| {
+            if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
+                return true;
+            }
+            map().as_mut().and_then(|m| gone(m, j.dest));
+            false
+        });
+    }
+    let mut call = out.as_ref().map(|o| {
         // SAFETY: a live buffer.
-        let base = unsafe { out.GetGPUVirtualAddress() };
-        let mut at = 0u64;
-        if jobs.iter().any(|j| !j.decodes.is_empty()) {
-            ready.decode.bind(l);
+        (unsafe { o.GetGPUVirtualAddress() }, 0u64)
+    });
+    let mut own = kept_out.as_ref().map(|o| {
+        // SAFETY: a live buffer.
+        (unsafe { o.GetGPUVirtualAddress() }, 0u64)
+    });
+    if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
+        ready.decode.bind(l);
+        passes = true;
+    }
+    for job in &mut jobs {
+        if job.kept.is_some() {
+            continue;
         }
-        for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list
-                        .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list
-                        .Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
-                }
-                at += decoded_indices(triangles);
-                C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+        let keep = kept_out.is_some() && keeps(job);
+        let mut at_kept = Vec::new();
+        for &(g, (source, bias), triangles, swap) in &job.decodes {
+            let Some((base, at)) = (if keep { own.as_mut() } else { call.as_mut() }) else {
+                break;
+            };
+            let to = *base + *at;
+            // SAFETY: an open list, live buffers (the copy is held by the list).
+            unsafe {
+                let constants = [triangles, u32::from(swap), bias as u32, 0];
+                l.list
+                    .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list.SetComputeRootShaderResourceView(1, source);
+                l.list.SetComputeRootUnorderedAccessView(2, to);
+                l.list
+                    .Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
+            }
+            *at += decoded_indices(triangles);
+            if keep {
+                at_kept.push((g, to, triangles, swap));
+            }
+            C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+            if keep_ind {
+                KI[KI_DECODED].fetch_add(1, Ordering::Relaxed);
             }
         }
+        if keep
+            && let Some(resource) = &kept_out
+        {
+            job.kept = Some(Arc::new(Kept {
+                resource: resource.clone(),
+                at: at_kept,
+            }));
+        }
+    }
+    if let Some((base, at)) = call.as_mut() {
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
+            passes = true;
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
@@ -4045,31 +4391,21 @@ fn record_jobs(
                     l.list
                         .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                    l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g]
                         .Anonymous
                         .Triangles
                         .VertexBuffer
-                        .StartAddress = base + at;
+                        .StartAddress = *base + *at;
                 }
-                at += (u64::from(vertices) * 12).next_multiple_of(256);
+                *at += (u64::from(vertices) * 12).next_multiple_of(256);
                 C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
             }
         }
-        passes = true;
-        decoded_written.push(out);
-    } else if decoded > 0 {
-        // No buffer: the structures with packed indices or quantised positions get none.
-        jobs.retain(|j| {
-            if j.decodes.is_empty() && j.positions.is_empty() {
-                return true;
-            }
-            map().as_mut().and_then(|m| gone(m, j.dest));
-            false
-        });
     }
+    decoded_written.extend(out.into_iter().chain(kept_out));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
@@ -4203,15 +4539,28 @@ fn record_jobs(
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
-    // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
-    // (one taken by a structure skipped below stays unused).
-    let post = {
-        let compactable = jobs
-            .iter()
+    // A qword of the call's post-build buffer for each structure given its compacted size.
+    // With `LARP_RT_KEEP_INDICES` on, updates of already-compacted (or non-post-asked)
+    // structures take no post-build slot.
+    let sized: u32 = if keep_ind {
+        let m = map();
+        let mut n = 0u32;
+        for i in 0..jobs.len() {
+            if takes_size(
+                jobs[i].flags,
+                standing(m.as_ref(), &jobs, i).map(|s| s.compactable),
+                !jobs[i].posts.is_empty(),
+            ) {
+                n += 1;
+            }
+        }
+        n
+    } else {
+        jobs.iter()
             .filter(|j| j.flags & ALLOW_COMPACTION != 0)
-            .count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+            .count() as u32
     };
+    let post = (sized > 0).then(|| post_build(u64::from(sized))).flatten();
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
@@ -4241,8 +4590,8 @@ fn record_jobs(
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
+            // buffer and address, its range of a slab, build flags, geometry signature, and
+            // compactability): the map is not locked over the host's calls below.
             let mapped = map().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
                 (
                     s.top,
@@ -4251,11 +4600,29 @@ fn record_jobs(
                     s.resource.clone(),
                     s.gpu,
                     s.lease.clone(),
+                    s.build_flags,
+                    s.geom_sig,
+                    s.compactable,
                 )
             });
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            let sig = if keep_ind {
+                geom_signature(job.top, job.count, &job.geometries)
+            } else {
+                0
+            };
+            let compat = if keep_ind {
+                mapped.as_ref().is_some_and(|s| {
+                    update_compatible((s.0, s.1, s.6, s.7), job.top, flags, sig)
+                })
+            } else {
+                mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1)
+            };
+            if update && !compat {
+                if keep_ind && mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+                    KI[KI_UPDATE_INCOMPAT].fetch_add(1, Ordering::Relaxed);
+                }
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -4270,7 +4637,25 @@ fn record_jobs(
             let inputs = host_inputs(job.top, call_flags, job.count, &job.geometries, instance_descs);
             crate::renderfast::rt_built(job.top, flags); // `LARP_RT_FAST_TRACE` (counts)
             let info = job.info;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            let standing_compactable = mapped.as_ref().filter(|_| updating).map(|s| s.8);
+            let compactable = if keep_ind {
+                flags & ALLOW_COMPACTION != 0 && standing_compactable.unwrap_or(true)
+            } else {
+                flags & ALLOW_COMPACTION != 0
+            };
+            let sizes = if keep_ind {
+                let s = takes_size(flags, standing_compactable, !job.posts.is_empty()) && slots < sized;
+                if updating && !s && flags & ALLOW_COMPACTION != 0 {
+                    C[C_UPDATE_UNSIZED].fetch_add(1, Ordering::Relaxed);
+                    KI[KI_UNSIZED].fetch_add(1, Ordering::Relaxed);
+                    if keep_indices_verify() && (standing_compactable.unwrap_or(true) || !job.posts.is_empty()) {
+                        KI[KI_MISMATCHES].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                s
+            } else {
+                compactable
+            };
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -4403,7 +4788,7 @@ fn record_jobs(
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| sizes).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -4424,7 +4809,11 @@ fn record_jobs(
             };
             // The update's call was made without ALLOW_COMPACTION: what it
             // stands on keeps the flag for later compacting copies.
-            let compactable = compactable || (updating && m.get(&job.dest).is_some_and(|s| s.compactable));
+            let compactable = if keep_ind {
+                compactable
+            } else {
+                compactable || (updating && m.get(&job.dest).is_some_and(|s| s.compactable))
+            };
             put(
                 m,
                 job.dest,
@@ -4442,6 +4831,9 @@ fn record_jobs(
                     compactable,
                     compacted,
                     updated,
+                    build_flags: flags & !0x20,
+                    geom_sig: sig,
+                    indices: job.kept.clone(),
                 },
             );
             descs.push((
@@ -4572,6 +4964,7 @@ fn record_jobs(
         l.keep(&p.resource);
         l.hold(Box::new(p.clone()));
     }
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4668,6 +5061,69 @@ fn record_jobs(
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
+const ALLOW_UPDATE: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// Validates that an existing structure is compatible with an in-place `PERFORM_UPDATE`.
+fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
+    existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+}
+
+/// The structure `jobs[index]` updates in place from `m` before the call records them,
+/// or `None` for a full build or a destination already targeted by an earlier job in the call.
+fn standing<'a>(
+    m: Option<&'a BTreeMap<u64, Structure>>,
+    jobs: &[Job],
+    index: usize,
+) -> Option<&'a Structure> {
+    let j = jobs.get(index)?;
+    if j.flags & 0x20 == 0 || jobs[..index].iter().any(|earlier| earlier.dest == j.dest) {
+        return None;
+    }
+    let s = m?.get(&j.dest)?;
+    let sig = geom_signature(j.top, j.count, &j.geometries);
+    update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), j.top, j.flags, sig)
+        .then_some(s)
+}
+
+/// Whether a build with `flags` writes its compacted size into a qword of the call's
+/// `PostBuild`: built with `ALLOW_COMPACTION` and, for an update (`standing`: whether
+/// the standing structure may still be compacted), only while it may still be compacted
+/// or where the title explicitly asks for a post-build size.
+fn takes_size(flags: u32, standing: Option<bool>, asked: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 && (standing.unwrap_or(true) || asked)
+}
+
+/// Stable signature of an RT structure's geometry/instance layout for validating in-place
+/// `PERFORM_UPDATE` compatibility.
+fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for d in geometries {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -4745,10 +5201,15 @@ fn give_sizes(
                 let from = post.data as usize + 8 * *slot as usize;
                 t.hold(Box::new(post.clone()));
                 t.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                SLOTS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(dest, (post.clone(), from));
+                let mut slots_map = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                if keep_indices_on() && slots_map.len() >= 4096 && !slots_map.contains_key(&dest) {
+                    let drop_n = slots_map.len() / 2;
+                    for _ in 0..drop_n {
+                        slots_map.pop_first();
+                    }
+                    KI[KI_SLOTS_PRUNED].fetch_add(drop_n as u64, Ordering::Relaxed);
+                }
+                slots_map.insert(dest, (post.clone(), from));
                 continue;
             }
             let Some(copy) = crate::shadow::find(dest, 8)
@@ -6876,5 +7337,72 @@ mod prebuild_cache_tests {
             prebuild_key_from_slice(true, 0x4, 256, &[]),
             prebuild_key_from_slice(true, 0x4, 257, &[])
         );
+    }
+
+    #[test]
+    fn keep_indices_switch_parses_modes() {
+        assert_eq!(keep_indices_setting(None), KEEP_INDICES_OFF);
+        assert_eq!(keep_indices_setting(Some("")), KEEP_INDICES_OFF);
+        assert_eq!(keep_indices_setting(Some("0")), KEEP_INDICES_OFF);
+        assert_eq!(keep_indices_setting(Some("off")), KEEP_INDICES_OFF);
+        assert_eq!(keep_indices_setting(Some("1")), KEEP_INDICES_ON);
+        assert_eq!(keep_indices_setting(Some("on")), KEEP_INDICES_ON);
+        assert_eq!(keep_indices_setting(Some("verify")), KEEP_INDICES_VERIFY);
+        assert_eq!(keep_indices_setting(Some("report")), KEEP_INDICES_VERIFY);
+    }
+
+    #[test]
+    fn updates_of_compacted_structures_write_no_compacted_size() {
+        let flags = ALLOW_UPDATE | ALLOW_COMPACTION;
+        assert!(takes_size(flags, None, false));
+        assert!(takes_size(flags | 0x20, Some(true), false));
+        assert!(!takes_size(flags | 0x20, Some(false), false));
+        assert!(takes_size(flags | 0x20, Some(false), true));
+        assert!(!takes_size(ALLOW_UPDATE, None, true));
+    }
+
+    #[test]
+    fn kept_indices_serve_only_the_same_decodes() {
+        let kept = [(0usize, 0x1000u64, 64u32, false), (2, 0x1100, 9, true)];
+        let decodes = [(0usize, (0xa000u64, 12u64), 64u32, false), (2, (0xb000, 12), 9, true)];
+        let moved = [(0usize, (0xc000u64, 4u64), 64u32, false), (2, (0xd000, 4), 9, true)];
+        assert!(same_decodes(&kept, &decodes));
+        assert!(same_decodes(&kept, &moved));
+        assert!(!same_decodes(&kept, &[(1, (0xa000, 12), 64, false), (2, (0xb000, 12), 9, true)]));
+        assert!(!same_decodes(&kept, &[(0, (0xa000, 12), 63, false), (2, (0xb000, 12), 9, true)]));
+        assert!(!same_decodes(&kept, &[(0, (0xa000, 12), 64, true), (2, (0xb000, 12), 9, true)]));
+        assert!(!same_decodes(&kept, &decodes[..1]));
+    }
+
+    #[test]
+    fn live_parts_holds_shared_slab_once_without_dropping_ranges() {
+        let slab = 7u8;
+        let ranges = [10u8, 20];
+        let items = [
+            (false, 0x10, 0x110, 1, &slab, None::<&u8>, None::<&u8>, Some(&ranges[0])),
+            (false, 0x20, 0x220, 2, &slab, None, None, Some(&ranges[1])),
+        ];
+        let (table, offsets, buffers, _, _, ranges, deduped) =
+            live_parts(items, 2, |r| usize::from(*r));
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220]);
+        assert_eq!(offsets, [1, 2]);
+        assert_eq!(buffers, [7]);
+        assert_eq!(ranges, [10, 20]);
+        assert_eq!(deduped, 1);
+    }
+
+    #[test]
+    fn update_compatible_checks_flags_and_geometry_signature() {
+        let a = tri_desc(1, 100, 300, 0x1000, 0x2000, 0x3000);
+        let b = tri_desc(1, 100, 300, 0x9000, 0xA000, 0xB000);
+        let c = tri_desc(1, 101, 300, 0x1000, 0x2000, 0x3000);
+        let sig_a = geom_signature(false, 1, &[a]);
+        let sig_b = geom_signature(false, 1, &[b]);
+        let sig_c = geom_signature(false, 1, &[c]);
+        assert_eq!(sig_a, sig_b);
+        assert_ne!(sig_a, sig_c);
+        assert!(update_compatible((false, true, ALLOW_UPDATE, sig_a), false, ALLOW_UPDATE | 0x20, sig_b));
+        assert!(!update_compatible((false, true, ALLOW_UPDATE, sig_a), false, ALLOW_UPDATE | 0x20, sig_c));
+        assert!(!update_compatible((false, true, ALLOW_UPDATE, sig_a), false, ALLOW_UPDATE | ALLOW_COMPACTION | 0x20, sig_b));
     }
 }

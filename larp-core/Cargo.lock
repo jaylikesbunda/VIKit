@@ -353,6 +353,7 @@ dependencies = [
  "larp-game",
  "larp-gpu",
  "larp-loader",
+ "larp-opus",
  "larp-pe",
  "larp-tracy",
  "opus-pure",
@@ -375,6 +376,13 @@ dependencies = [
  "tracing",
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-opus"
+version = "0.3.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,11 +47,160 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
     format: u32,
+}
+
+/// Mode for `LARP_FAST_STAGE`: zero-copy standing-table fast path,
+/// per-list `byte_views` and `own_table_cache`, VB/IB dedup, and cached
+/// `ID3D12GraphicsCommandList7` dispatch/resolve calls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastStageMode {
+    Off,
+    On,
+    Verify,
+}
+
+fn parse_fast_stage_mode(raw: Option<&str>) -> FastStageMode {
+    match raw.map(str::trim).unwrap_or("") {
+        "1" | "on" | "ON" | "true" | "TRUE" => FastStageMode::On,
+        "verify" | "VERIFY" | "report" | "REPORT" => FastStageMode::Verify,
+        _ => FastStageMode::Off,
+    }
+}
+
+fn fast_stage_mode() -> FastStageMode {
+    static MODE: std::sync::OnceLock<FastStageMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_fast_stage_mode(std::env::var("LARP_FAST_STAGE").ok().as_deref()))
+}
+
+#[inline]
+pub(crate) fn fast_stage_on() -> bool {
+    fast_stage_mode() != FastStageMode::Off
+}
+
+static FAST_STAGE_HITS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_OWN_HITS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_SLOW: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_BYTE_HITS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_BYTE_MISSES: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_VB_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_IB_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_VERIFY_CHECKS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAGE_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the 5-second `LARP_FAST_STAGE` summary when enabled.
+pub(crate) fn fast_stage_report(frames: f64) {
+    let mode = fast_stage_mode();
+    if mode == FastStageMode::Off || frames <= 0.0 {
+        return;
+    }
+    let hits = FAST_STAGE_HITS.swap(0, Ordering::Relaxed);
+    let own_hits = FAST_STAGE_OWN_HITS.swap(0, Ordering::Relaxed);
+    let slow = FAST_STAGE_SLOW.swap(0, Ordering::Relaxed);
+    let bv_hits = FAST_STAGE_BYTE_HITS.swap(0, Ordering::Relaxed);
+    let bv_misses = FAST_STAGE_BYTE_MISSES.swap(0, Ordering::Relaxed);
+    let vb_skips = FAST_STAGE_VB_SKIPS.swap(0, Ordering::Relaxed);
+    let ib_skips = FAST_STAGE_IB_SKIPS.swap(0, Ordering::Relaxed);
+    let checks = FAST_STAGE_VERIFY_CHECKS.swap(0, Ordering::Relaxed);
+    let mismatches = FAST_STAGE_VERIFY_MISMATCHES.swap(0, Ordering::Relaxed);
+    let f = frames;
+    let total = hits + slow;
+    let pct = if total > 0 { 100.0 * hits as f64 / total as f64 } else { 0.0 };
+    if mode == FastStageMode::Verify {
+        tracing::info!(
+            "fast_stage (verify): hits={:.1}/f ({:.1}%, own_cache={:.1}/f) slow={:.1}/f byte_views={:.1}/{:.1}/f vb_skip={:.1}/f ib_skip={:.1}/f verify={checks} mismatches={mismatches}",
+            hits as f64 / f,
+            pct,
+            own_hits as f64 / f,
+            slow as f64 / f,
+            bv_hits as f64 / f,
+            (bv_hits + bv_misses) as f64 / f,
+            vb_skips as f64 / f,
+            ib_skips as f64 / f,
+        );
+    } else {
+        tracing::info!(
+            "fast_stage: hits={:.1}/f ({:.1}%, own_cache={:.1}/f) slow={:.1}/f byte_views={:.1}/{:.1}/f vb_skip={:.1}/f ib_skip={:.1}/f",
+            hits as f64 / f,
+            pct,
+            own_hits as f64 / f,
+            slow as f64 / f,
+            bv_hits as f64 / f,
+            (bv_hits + bv_misses) as f64 / f,
+            vb_skips as f64 / f,
+            ib_skips as f64 / f,
+        );
+    }
+}
+
+/// Mode for `LARP_SPAN_MEMO`: SoA 16-entry span cache in `draw::Memo`
+/// backed by `shadow::find_with_span`, plus TLS `FastSet` reuse in `host.rs`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpanMemoMode {
+    Off,
+    On,
+    Verify,
+}
+
+fn parse_span_memo_mode(raw: Option<&str>) -> SpanMemoMode {
+    match raw.map(str::trim).unwrap_or("") {
+        "1" | "on" | "ON" | "true" | "TRUE" => SpanMemoMode::On,
+        "verify" | "VERIFY" | "report" | "REPORT" => SpanMemoMode::Verify,
+        _ => SpanMemoMode::Off,
+    }
+}
+
+fn span_memo_mode() -> SpanMemoMode {
+    static MODE: std::sync::OnceLock<SpanMemoMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_span_memo_mode(std::env::var("LARP_SPAN_MEMO").ok().as_deref()))
+}
+
+#[inline]
+pub(crate) fn span_memo_on() -> bool {
+    span_memo_mode() != SpanMemoMode::Off
+}
+
+static SPAN_MEMO_RANGE_HITS: AtomicU64 = AtomicU64::new(0);
+static SPAN_MEMO_SLOT_HITS: AtomicU64 = AtomicU64::new(0);
+static SPAN_MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
+static SPAN_MEMO_VERIFY_CHECKS: AtomicU64 = AtomicU64::new(0);
+static SPAN_MEMO_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the 5-second `LARP_SPAN_MEMO` summary when enabled.
+pub(crate) fn span_memo_report(frames: f64) {
+    let mode = span_memo_mode();
+    if mode == SpanMemoMode::Off || frames <= 0.0 {
+        return;
+    }
+    let rhits = SPAN_MEMO_RANGE_HITS.swap(0, Ordering::Relaxed);
+    let shits = SPAN_MEMO_SLOT_HITS.swap(0, Ordering::Relaxed);
+    let misses = SPAN_MEMO_MISSES.swap(0, Ordering::Relaxed);
+    let checks = SPAN_MEMO_VERIFY_CHECKS.swap(0, Ordering::Relaxed);
+    let mismatches = SPAN_MEMO_VERIFY_MISMATCHES.swap(0, Ordering::Relaxed);
+    let f = frames;
+    let total = rhits + shits + misses;
+    let pct = if total > 0 { 100.0 * (rhits + shits) as f64 / total as f64 } else { 0.0 };
+    if mode == SpanMemoMode::Verify {
+        tracing::info!(
+            "span_memo (verify): range_hits={:.1}/f slot_hits={:.1}/f misses={:.1}/f ({:.1}% hit) verify={checks} mismatches={mismatches}",
+            rhits as f64 / f,
+            shits as f64 / f,
+            misses as f64 / f,
+            pct,
+        );
+    } else {
+        tracing::info!(
+            "span_memo: range_hits={:.1}/f slot_hits={:.1}/f misses={:.1}/f ({:.1}% hit)",
+            rhits as f64 / f,
+            shits as f64 / f,
+            misses as f64 / f,
+            pct,
+        );
+    }
 }
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
@@ -464,6 +613,14 @@ pub(crate) struct State {
     vertex_set_mask: u32,
     /// 1-entry hot cache in front of `list_views` HashMap lookup.
     last_list_view: (usize, usize, u32),
+    /// Per-list cache of single-slot SRV/UAVs created by `view_entry`
+    /// (`LARP_FAST_STAGE`), keyed by `(heap_key, record_words, kind_tag)`.
+    byte_views: crate::host::FastMap<(usize, [u32; 3], u8), u32>,
+    /// Host list ID that `own_table_cache` entries belong to.
+    own_cache_list: u64,
+    /// Per-list cache of single-table `Source::Own` uploads (`LARP_FAST_STAGE`),
+    /// keyed by `(built.chunk, built.offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// Per-list 2-way LRU cache of PSOs already kept on the current host list.
     kept_psos: KeptPsos,
     /// True from `detach()` until the next `clear_inner()`: the submission took
@@ -579,8 +736,16 @@ const MEMO_SLOTS: usize = 64;
 /// memory outside buffers from being let go once its list has run
 /// (`crate::shadow::let_go_idle` lets one go only when nothing else holds
 /// it).
+const MEMO_RANGES: usize = 16;
+
 #[derive(Default)]
 struct Memo {
+    /// Hot flat Structure-of-Arrays `(from, until, entry_end)` bounds scanned
+    /// linearly without loading `Arc<Shadow>` pointers until a hit
+    /// (`LARP_SPAN_MEMO`).
+    range_bounds: [(u64, u64, u64); MEMO_RANGES],
+    range_shadows: [Option<std::sync::Arc<crate::shadow::Shadow>>; MEMO_RANGES],
+    range_count: usize,
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
     /// Slots that hold an answer.
     filled: usize,
@@ -1268,6 +1433,12 @@ impl RawCache {
 
 impl Memo {
     fn clear(&mut self) {
+        if self.range_count > 0 {
+            for s in &mut self.range_shadows[..self.range_count] {
+                *s = None;
+            }
+            self.range_count = 0;
+        }
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
@@ -1312,6 +1483,55 @@ impl Memo {
             self.seq = seq;
             self.frame = frame;
         }
+        let span_mode = span_memo_mode();
+        if span_mode != SpanMemoMode::Off {
+            let end = address.checked_add(len.max(1))?;
+            let rc = self.range_count;
+            for idx in 0..rc {
+                let (from, until, entry_end) = self.range_bounds[idx];
+                if from <= address && address < until && end <= entry_end {
+                    if idx > 0 {
+                        let b = self.range_bounds[idx];
+                        for j in (1..=idx).rev() {
+                            self.range_bounds[j] = self.range_bounds[j - 1];
+                            self.range_shadows.swap(j - 1, j);
+                        }
+                        self.range_bounds[0] = b;
+                    }
+                    let shadow = self.range_shadows[0].as_ref().unwrap().clone();
+                    let hit_n = SPAN_MEMO_RANGE_HITS.fetch_add(1, Ordering::Relaxed);
+                    if span_mode == SpanMemoMode::Verify && (hit_n & 63) == 0 {
+                        SPAN_MEMO_VERIFY_CHECKS.fetch_add(1, Ordering::Relaxed);
+                        let fresh = crate::shadow::find(address, len);
+                        let ok = fresh.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &shadow));
+                        if !ok {
+                            SPAN_MEMO_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                            static ONCE: std::sync::Once = std::sync::Once::new();
+                            ONCE.call_once(|| {
+                                tracing::warn!("span_memo verify: cached span disagreed with shadow::find");
+                            });
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                        let fresh = crate::shadow::find(address, len);
+                        resolved_check::compare(
+                            asker.words(),
+                            "the draw state's span memo",
+                            address,
+                            len,
+                            self.seq,
+                            None,
+                            Some((&shadow, address, len)),
+                            fresh.as_ref().map(|f| (f, address, len)),
+                        );
+                    }
+                    shadow.used_again();
+                    return Some(shadow);
+                }
+            }
+        }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
@@ -1321,6 +1541,9 @@ impl Memo {
             && *a == address
             && *l == len
         {
+            if span_mode != SpanMemoMode::Off {
+                SPAN_MEMO_SLOT_HITS.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -1347,6 +1570,31 @@ impl Memo {
             },
             1,
         );
+        if span_mode != SpanMemoMode::Off {
+            SPAN_MEMO_MISSES.fetch_add(1, Ordering::Relaxed);
+            let (found, from, until, entry_end) = crate::shadow::find_with_span(address, len)?;
+            if until > from.saturating_add(1) {
+                let limit = if self.range_count < MEMO_RANGES {
+                    let c = self.range_count;
+                    self.range_count = c + 1;
+                    c
+                } else {
+                    MEMO_RANGES - 1
+                };
+                for j in (1..=limit).rev() {
+                    self.range_bounds[j] = self.range_bounds[j - 1];
+                    self.range_shadows.swap(j - 1, j);
+                }
+                self.range_bounds[0] = (from, until, entry_end);
+                self.range_shadows[0] = Some(found.clone());
+                return Some(found);
+            }
+            if self.slots[i].is_none() {
+                self.filled += 1;
+            }
+            self.slots[i] = Some((address, len, found.clone()));
+            return Some(found);
+        }
         let found = crate::shadow::find(address, len);
         if let Some(shadow) = &found {
             if self.slots[i].is_none() {
@@ -1510,6 +1758,9 @@ impl State {
         self.host_vb_count = 0;
         self.host_ib = None;
         self.last_list_view = (0, 0, 0);
+        self.byte_views.clear();
+        self.own_cache_list = 0;
+        self.own_table_cache.clear();
         self.kept_psos.clear();
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
@@ -2569,6 +2820,73 @@ struct Picked {
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
+/// Compact inline set of up to 7 descriptor slot indices, spilling to a
+/// `BTreeSet<u32>` only when a watched range exceeds 7 slots.
+enum WatchSlots {
+    Inline { len: u8, items: [u32; 7] },
+    Many(std::collections::BTreeSet<u32>),
+}
+
+impl Default for WatchSlots {
+    fn default() -> Self {
+        Self::Inline { len: 0, items: [0; 7] }
+    }
+}
+
+impl WatchSlots {
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                if items[..n].contains(&slot) {
+                    return;
+                }
+                if n < items.len() {
+                    items[n] = slot;
+                    *len += 1;
+                } else {
+                    let mut set: std::collections::BTreeSet<u32> = items.iter().copied().collect();
+                    set.insert(slot);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(slot);
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: &u32) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                if let Some(pos) = items[..n].iter().position(|x| x == slot) {
+                    items[pos] = items[n - 1];
+                    *len -= 1;
+                }
+            }
+            Self::Many(set) => {
+                set.remove(slot);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+
+    fn extend_into(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Inline { len, items } => out.extend_from_slice(&items[..*len as usize]),
+            Self::Many(set) => out.extend(set.iter().copied()),
+        }
+    }
+}
+
+/// The slots of each watched range.
 #[derive(Default)]
 struct Picks {
     passes: u64,
@@ -2583,7 +2901,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::host::FastMap<(u64, u64), WatchSlots>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -3250,6 +3568,9 @@ impl State {
             input_copies,
             vertex_set_mask,
             last_list_view,
+            byte_views,
+            own_cache_list,
+            own_table_cache,
             kept_psos,
             needs_clear,
             clear_gen,
@@ -3336,6 +3657,9 @@ impl State {
         *host_ib = None;
         input_copies.clear();
         *last_list_view = (0, 0, 0);
+        byte_views.clear();
+        *own_cache_list = 0;
+        own_table_cache.clear();
         kept_psos.clear();
         *needs_clear = false;
     }
@@ -3642,6 +3966,25 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        if fast_stage_on() {
+            let mut changed = false;
+            for (i, v) in views.iter().enumerate() {
+                let idx = start as usize + i;
+                if let Some(slot) = self.vertex.get_mut(idx) {
+                    if *slot != *v || (self.vertex_set_mask & (1u32 << idx)) == 0 {
+                        *slot = *v;
+                        self.vertex_set_mask |= 1u32 << idx;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.input_vertex = None;
+            } else {
+                FAST_STAGE_VB_SKIPS.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         self.input_vertex = None;
         for (i, v) in views.iter().enumerate() {
             let idx = start as usize + i;
@@ -3664,8 +4007,13 @@ impl State {
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        let next = view.copied().unwrap_or_default();
+        if fast_stage_on() && self.index == next {
+            FAST_STAGE_IB_SKIPS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        self.index = next;
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -3902,6 +4250,9 @@ impl State {
         self.host_vb_count = 0;
         self.host_ib = None;
         self.last_list_view = (0, 0, 0);
+        self.byte_views.clear();
+        self.own_cache_list = 0;
+        self.own_table_cache.clear();
         self.kept_psos.clear();
         // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): a compute-type
         // list takes no render targets and no fixed-function state. Under
@@ -5074,7 +5425,7 @@ impl State {
                     let changes = joined(changes);
                     for (watch, at) in &picks.by_watch {
                         if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                            at.extend_into(&mut slots);
                         }
                     }
                 }
@@ -6414,33 +6765,45 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    let _t = crate::hostcalls::issue(crate::hostcalls::Call::Dispatch);
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
+        let ran = self.prepare_for(list, false, true) && {
+            let l6 = if fast_stage_on() {
+                None
+            } else {
+                list.list.cast::<ID3D12GraphicsCommandList6>().ok()
             };
+            if fast_stage_on() || l6.is_some() {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| self.program_text("mesh"));
+                #[cfg(feature = "diagnostics")]
+                self.draw_bytes(list, None);
+                #[cfg(feature = "diagnostics")]
+                let cells = self.cells_before(list);
+                #[cfg(feature = "diagnostics")]
+                let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                let _t = crate::hostcalls::issue(crate::hostcalls::Call::Dispatch);
+                // SAFETY: an open list with everything set; `list.list7` inherits
+                // `ID3D12GraphicsCommandList6::DispatchMesh`.
+                unsafe {
+                    if let Some(l6) = l6 {
+                        l6.DispatchMesh(x, 1, 1);
+                    } else {
+                        list.list7.DispatchMesh(x, 1, 1);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6627,6 +6990,17 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let fast_mode = fast_stage_mode();
+        let fast_enabled = fast_mode != FastStageMode::Off && !crate::tablereuse::on();
+        let list_id = list.id();
+        let live_serial = self.live.serial();
+        let cur_shifts_gen = if fast_enabled { crate::descriptor::host::shifts_gen() } else { 0 };
+        if fast_enabled && self.own_cache_list != list_id {
+            self.own_cache_list = list_id;
+            self.own_table_cache.clear();
+        }
+        let single_table_stage = plan.tables.len() == 1;
+        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -6690,12 +7064,111 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
+            let mut verify_expected: Option<(usize, u64, usize)> = None;
+            if fast_enabled {
+                let writes = match described {
+                    Described::Persistent(i) => crate::tablefill::writes(i),
+                    _ => 0,
+                };
+                let part = self.part;
+                #[cfg(feature = "diagnostics")]
+                let check_constants = !table_plan.constant_reads.is_empty();
+                #[cfg(not(feature = "diagnostics"))]
+                let check_constants = false;
+                if let Some(built) = self.built_mut_opt(compute, at)
+                    && !check_constants
+                    && built.made
+                    && built.part == part
+                    && built.list == list_id
+                    && built.live == live_serial
+                    && built.heap == heap_key
+                    && built.writes == writes
+                    && built.counts == now
+                    && built.shifts_gen == cur_shifts_gen
+                    && table_plan.half_dwords.is_empty()
+                    && reach as usize <= built.words.len()
+                    && !(t.replaced && built.has_packed_shifts)
+                    && (built.owed == 0
+                        || (built.found.is_empty()
+                            && (0..built.owing.len().min(table_plan.named_bits.len()))
+                                .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
+                            && picks.iter().all(|&k| !built.owes(k))))
+                {
+                    let needs_byte_views = !built.bytes.is_empty()
+                        && (table_plan.every_slot || !table_plan.slot_bits.is_empty())
+                        && built.bytes.iter().any(|&k| {
+                            let in_slot = table_plan.every_slot
+                                || table_plan
+                                    .slot_bits
+                                    .get(k as usize / 64)
+                                    .is_some_and(|w| w & (1u64 << (k % 64)) != 0);
+                            in_slot && reads.has(k)
+                        });
+                    let b_chunk = built.chunk;
+                    let b_offset = built.offset;
+                    let b_len = built.words.len();
+                    let b_owed = built.owed;
+                    let cached_own = if cfg!(not(feature = "diagnostics"))
+                        && needs_byte_views
+                        && single_table_stage
+                        && picks.is_empty()
+                    {
+                        self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr)).copied()
+                    } else {
+                        None
+                    };
+                    if !needs_byte_views || cached_own.is_some() {
+                        let hit_n = FAST_STAGE_HITS.fetch_add(1, Ordering::Relaxed);
+                        let sample_verify = fast_mode == FastStageMode::Verify && !needs_byte_views && (hit_n & 63) == 0;
+                        if sample_verify {
+                            verify_expected = Some((b_chunk, b_offset, b_len));
+                        } else {
+                            if let Some(built) = self.built_mut_opt(compute, at) {
+                                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                                if b_owed == 0 {
+                                    built.found.clear();
+                                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                                }
+                            }
+                            if let Some((own_chunk, own_offset, own_len)) = cached_own {
+                                FAST_STAGE_OWN_HITS.fetch_add(1, Ordering::Relaxed);
+                                starts.push(Placed {
+                                    slot,
+                                    source: Source::Table(at),
+                                    len: own_len,
+                                    chunk: own_chunk,
+                                    offset: own_offset,
+                                });
+                            } else {
+                                starts.push(Placed {
+                                    slot,
+                                    source: Source::Table(at),
+                                    len: b_len,
+                                    chunk: b_chunk,
+                                    offset: b_offset,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+                FAST_STAGE_SLOW.fetch_add(1, Ordering::Relaxed);
+            }
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, records, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            if let Some((exp_chunk, exp_offset, exp_len)) = verify_expected {
+                let built = self.built_ref(compute, at);
+                FAST_STAGE_VERIFY_CHECKS.fetch_add(1, Ordering::Relaxed);
+                if (built.chunk, built.offset, built.words.len()) != (exp_chunk, exp_offset, exp_len) {
+                    FAST_STAGE_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                    once!(slot, "fast_stage verify: standing-table fast path disagreed with stand()");
+                }
+            }
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             let mut twins = std::mem::take(&mut self.scratch_twins);
@@ -6770,6 +7243,18 @@ impl State {
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+                if fast_enabled
+                    && cfg!(not(feature = "diagnostics"))
+                    && single_table_stage
+                    && twins.is_empty()
+                    && !viewed.is_empty()
+                    && !needs_unpacked
+                    && picks.is_empty()
+                    && reach as usize <= len
+                {
+                    let b = self.built_ref(compute, at);
+                    last_own_cache_key = Some((b.chunk, b.offset, table_plan_ptr));
+                }
             }
             twins.clear();
             viewed.clear();
@@ -6810,6 +7295,13 @@ impl State {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
+            }
+            if fast_enabled
+                && cfg!(not(feature = "diagnostics"))
+                && starts.len() == 1
+                && let Some(key) = last_own_cache_key
+            {
+                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
             }
         }
         // One chunk: that of the stage's own lists, written just now, else
@@ -7738,6 +8230,21 @@ impl State {
         }
     }
 
+    /// The list at `at` if already allocated for this generation (no resize).
+    fn built_mut_opt(&mut self, compute: bool, at: At) -> Option<&mut Built> {
+        match at {
+            At::Slot(slot) => {
+                let clear_gen = self.clear_gen;
+                let entry = self.table_slots[usize::from(compute)].get_mut(usize::from(slot))?;
+                if entry.table_gen != clear_gen {
+                    return None;
+                }
+                Some(&mut entry.built)
+            }
+            At::Persistent(i) => self.persistent.get_mut(i as usize).map(Box::as_mut),
+        }
+    }
+
     /// The list at `at` (a root slot's of graphics or of compute, or a
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
@@ -8235,6 +8742,31 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let mode = fast_stage_mode();
+        let cache_key = if mode != FastStageMode::Off && handle != 0 {
+            let kind_tag = match kind {
+                ResourceType::Srv => 0u8,
+                ResourceType::Uav => 1,
+                ResourceType::Cbv => 2,
+                _ => 3,
+            };
+            let key = (heap_key, crate::descriptor::read_record::<3>(handle), kind_tag);
+            if let Some(&cached) = self.byte_views.get(&key) {
+                let hit_n = FAST_STAGE_BYTE_HITS.fetch_add(1, Ordering::Relaxed);
+                if mode == FastStageMode::Verify && (hit_n & 63) == 0 {
+                    FAST_STAGE_VERIFY_CHECKS.fetch_add(1, Ordering::Relaxed);
+                    if crate::descriptor::view(handle).is_none() {
+                        FAST_STAGE_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                        once!("fast_stage verify: byte_views hit for null descriptor record");
+                    }
+                }
+                return Some(cached);
+            }
+            FAST_STAGE_BYTE_MISSES.fetch_add(1, Ordering::Relaxed);
+            Some(key)
+        } else {
+            None
+        };
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -8244,6 +8776,9 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        if let Some(key) = cache_key {
+            self.byte_views.insert(key, index);
+        }
         Some(index)
     }
 
@@ -10150,5 +10685,56 @@ pub(crate) mod bench_walk {
         per_entry.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
         std::hint::black_box((fresh, sink));
         (per_entry[per_entry.len() / 2], per_entry[per_entry.len() / 2] * n as f64)
+    }
+}
+
+#[cfg(test)]
+mod fast_stage_and_span_tests {
+    use super::*;
+
+    #[test]
+    fn fast_stage_mode_defaults_off_and_parses_values() {
+        assert_eq!(parse_fast_stage_mode(None), FastStageMode::Off);
+        assert_eq!(parse_fast_stage_mode(Some("")), FastStageMode::Off);
+        assert_eq!(parse_fast_stage_mode(Some("0")), FastStageMode::Off);
+        assert_eq!(parse_fast_stage_mode(Some("1")), FastStageMode::On);
+        assert_eq!(parse_fast_stage_mode(Some("on")), FastStageMode::On);
+        assert_eq!(parse_fast_stage_mode(Some("verify")), FastStageMode::Verify);
+        assert_eq!(parse_fast_stage_mode(Some("report")), FastStageMode::Verify);
+    }
+
+    #[test]
+    fn span_memo_mode_defaults_off_and_parses_values() {
+        assert_eq!(parse_span_memo_mode(None), SpanMemoMode::Off);
+        assert_eq!(parse_span_memo_mode(Some("0")), SpanMemoMode::Off);
+        assert_eq!(parse_span_memo_mode(Some("1")), SpanMemoMode::On);
+        assert_eq!(parse_span_memo_mode(Some("verify")), SpanMemoMode::Verify);
+        assert_eq!(parse_span_memo_mode(Some("report")), SpanMemoMode::Verify);
+    }
+
+    #[test]
+    fn watch_slots_inline_dedup_remove_and_spill() {
+        let mut ws = WatchSlots::default();
+        assert!(ws.is_empty());
+        for s in 0..7 {
+            ws.insert(s);
+            ws.insert(s);
+        }
+        assert!(matches!(ws, WatchSlots::Inline { len: 7, .. }));
+        ws.remove(&3);
+        let mut out = Vec::new();
+        ws.extend_into(&mut out);
+        out.sort_unstable();
+        assert_eq!(out, vec![0, 1, 2, 4, 5, 6]);
+        ws.insert(3);
+        ws.insert(7);
+        assert!(matches!(ws, WatchSlots::Many(_)));
+        out.clear();
+        ws.extend_into(&mut out);
+        assert_eq!(out, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        for s in 0..8 {
+            ws.remove(&s);
+        }
+        assert!(ws.is_empty());
     }
 }
